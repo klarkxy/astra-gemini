@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test test/bridge.test.mjs",
+    "test": "node --test test/bridge.test.mjs test/repo-hygiene.test.mjs",
     "rendezvous": "node src/rendezvous.mjs",
     "deploy:vps": "node deploy/vps.mjs"
   },

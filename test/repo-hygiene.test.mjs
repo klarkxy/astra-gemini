@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('root package.json stays zero-dependency', () => {
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'));
+  assert.equal(Object.keys(pkg.dependencies ?? {}).length, 0, 'root package.json must have zero dependencies');
+});
+
+test('web/package.json pins exact dependency versions', () => {
+  const webPkg = JSON.parse(readFileSync(resolve(ROOT, 'web/package.json'), 'utf8'));
+  for (const field of ['dependencies', 'devDependencies']) {
+    for (const [name, version] of Object.entries(webPkg[field] ?? {})) {
+      assert.doesNotMatch(
+        version,
+        /^[\^~]/,
+        `web/package.json ${field}.${name} (${version}) must use an exact pinned version`,
+      );
+    }
+  }
+});
+
+test('src/ui.html is the only HTML asset under src/', () => {
+  const htmlFiles = readdirSync(resolve(ROOT, 'src')).filter((f) => f.endsWith('.html'));
+  assert.deepEqual(htmlFiles, ['ui.html']);
+});
+
+test('README and AGENTS relative links resolve to existing files', () => {
+  const linkRe = /!?\[[^\]]*\]\(([^)\s]+)\)/g;
+  for (const rel of ['README.md', 'AGENTS.md']) {
+    const abs = resolve(ROOT, rel);
+    const text = readFileSync(abs, 'utf8').replace(/```[\s\S]*?```/g, '');
+    for (const m of text.matchAll(linkRe)) {
+      const target = m[1];
+      if (/^(https?:|mailto:|#)/.test(target)) continue;
+      const filePart = target.split('#')[0];
+      if (!filePart) continue;
+      assert.ok(existsSync(resolve(dirname(abs), filePart)), `${rel}: broken link -> ${target}`);
+    }
+  }
+});
