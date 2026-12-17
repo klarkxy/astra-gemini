@@ -19,7 +19,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BRIDGE_ROOT = path.resolve(__dirname, "..");
 const UI_HTML_PATH = path.join(__dirname, "ui.html");
 
-const SUPPORTED_MCP_VERSIONS = ["2025-06-18", "2025-03-26"];
+const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_MCP_VERSION = "2025-03-26";
 const SERVER_INFO = { name: "astra-gemini", version: "0.1.0" };
 const ADMIN_WINDOW_MS = 10 * 60 * 1000;
@@ -179,9 +179,17 @@ function isJsonContentType(headerVal) {
   return mediaType === "application/json" || (mediaType.startsWith("application/") && mediaType.endsWith("+json"));
 }
 
+function extractSafeMcpSessionId(headers) {
+  const raw = headers?.["mcp-session-id"];
+  const sid = String(Array.isArray(raw) ? raw[0] : raw || "").trim();
+  if (!sid || sid.length > 128 || /[^\x21-\x7E]/.test(sid)) return "";
+  return sid;
+}
+
 function sendJson(req, res, status, obj, extraHeaders = {}) {
   const rawBuf = Buffer.from(JSON.stringify(obj), "utf8");
   const acceptEnc = String(req?.headers?.["accept-encoding"] || "");
+  const isHead = req?.method === "HEAD";
   if (rawBuf.length > 1024 && /\bgzip\b/i.test(acceptEnc)) {
     const gz = zlib.gzipSync(rawBuf, { level: 6 });
     res.writeHead(
@@ -196,7 +204,8 @@ function sendJson(req, res, status, obj, extraHeaders = {}) {
         extraHeaders
       )
     );
-    res.end(gz);
+    if (isHead) res.end();
+    else res.end(gz);
     return;
   }
   res.writeHead(
@@ -209,7 +218,8 @@ function sendJson(req, res, status, obj, extraHeaders = {}) {
       extraHeaders
     )
   );
-  res.end(rawBuf);
+  if (isHead) res.end();
+  else res.end(rawBuf);
 }
 
 function sendRaw(req, res, status, bodyText, extraHeaders = {}) {
@@ -220,6 +230,7 @@ function sendRaw(req, res, status, bodyText, extraHeaders = {}) {
   }
   const rawBuf = Buffer.from(String(bodyText), "utf8");
   const acceptEnc = String(req?.headers?.["accept-encoding"] || "");
+  const isHead = req?.method === "HEAD";
   if (rawBuf.length > 1024 && /\bgzip\b/i.test(acceptEnc)) {
     const gz = zlib.gzipSync(rawBuf, { level: 6 });
     res.writeHead(
@@ -234,7 +245,8 @@ function sendRaw(req, res, status, bodyText, extraHeaders = {}) {
         extraHeaders
       )
     );
-    res.end(gz);
+    if (isHead) res.end();
+    else res.end(gz);
     return;
   }
   res.writeHead(
@@ -247,7 +259,8 @@ function sendRaw(req, res, status, bodyText, extraHeaders = {}) {
       extraHeaders
     )
   );
-  res.end(rawBuf);
+  if (isHead) res.end();
+  else res.end(rawBuf);
 }
 
 async function readBody(req, maxBytes = 10 * 1024 * 1024) {
@@ -331,7 +344,9 @@ export function createBridgeServer(options = {}) {
   const recentLogs = [];
   const adminFailures = [];
   let adminLockUntil = 0;
-  const tunnel = createTunnelManager(port, () => loadSettings(bridgeRoot).tunnel);
+  let serverRef = null;
+  let warnedNoJoinToken = false;
+  let warnedPublicBaseFallback = false;
 
   if (authMode === "bearer" && !authToken) {
     throw new Error("AUTH_MODE=bearer requires ASTRA_TOKEN (or KIMI_BRIDGE_TOKEN) to be set.");
@@ -345,6 +360,12 @@ export function createBridgeServer(options = {}) {
     });
     if (recentLogs.length > 60) recentLogs.length = 60;
   }
+
+  const tunnel = createTunnelManager(
+    () => serverRef?.address?.()?.port || port,
+    () => loadSettings(bridgeRoot).tunnel,
+    { onLog: recordLog, ...(options.tunnelDeps || {}) }
+  );
 
   const nodesFilePath = path.join(bridgeRoot, "nodes.json");
   function loadNodeBindings() {
@@ -406,13 +427,25 @@ export function createBridgeServer(options = {}) {
     return configured ? configured.replace(/\/+$/, "") : "";
   }
 
+  function effectivePublicUrl() {
+    const configured = configuredPublicUrl();
+    if (configured) return configured;
+    const tUrl = tunnel.status().publicUrl;
+    return tUrl ? String(tUrl).replace(/\/+$/, "") : "";
+  }
+
   function mcpOriginAllowed(req) {
     const origin = req?.headers?.origin;
     if (origin === undefined) return true;
-    const allowed = new Set(["https://gemini.google.com"]);
-    const pub = configuredPublicUrl();
-    if (pub && URL.canParse(pub)) {
-      allowed.add(new URL(pub).origin);
+    const allowed = new Set([
+      "https://gemini.google.com",
+      "https://aistudio.google.com",
+      "https://developers.google.com"
+    ]);
+    for (const candidate of [configuredPublicUrl(), effectivePublicUrl()]) {
+      if (candidate && URL.canParse(candidate)) {
+        allowed.add(new URL(candidate).origin);
+      }
     }
     const extraOrigins = Array.isArray(options.mcpAllowedOrigins)
       ? options.mcpAllowedOrigins
@@ -427,7 +460,8 @@ export function createBridgeServer(options = {}) {
   function mcpCorsHeaders(req) {
     const headers = {
       "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-Secret-Key",
+      "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
       "Access-Control-Max-Age": "86400",
       Vary: "Origin"
     };
@@ -438,7 +472,7 @@ export function createBridgeServer(options = {}) {
   }
 
   // 公网控制台：options 优先，settings.publicConsole 次之，最后回退 ASTRA_PUBLIC_CONSOLE=1；
-  // 同时需已配置公网地址。
+  // 同时需已显式配置固定公网地址（不随临时隧道自动开放）。
   function publicConsoleUrl() {
     const s = loadSettings(bridgeRoot);
     const enabled =
@@ -479,8 +513,8 @@ export function createBridgeServer(options = {}) {
   }
 
   function getPublicBase(req) {
-    const configured = configuredPublicUrl();
-    if (configured) return configured;
+    const activePub = effectivePublicUrl();
+    if (activePub) return activePub;
     const host = String(req?.headers?.host || "localhost");
     const fwd = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
     let proto = fwd === "http" || fwd === "https" ? fwd : null;
@@ -520,10 +554,6 @@ export function createBridgeServer(options = {}) {
     if (!token || !joinToken) return false;
     return tokenEqual(joinToken, token);
   }
-
-  let serverRef = null;
-  let warnedNoJoinToken = false;
-  let warnedPublicBaseFallback = false;
 
   const tree = createTreeManager({
     getNodeId: () => fixedNodeId || loadSettings(bridgeRoot).nodeId,
@@ -585,24 +615,30 @@ export function createBridgeServer(options = {}) {
     }
     const id = hasId ? msg.id : null;
     const { method, params } = msg;
+    const sessionId = extractSafeMcpSessionId(headers);
+    const sessionEchoHeaders = method !== "initialize" && sessionId ? { "Mcp-Session-Id": sessionId } : {};
     const mcpProtocolVersion = headers["mcp-protocol-version"];
     if (method !== "initialize" && mcpProtocolVersion !== undefined && !SUPPORTED_MCP_VERSIONS.includes(mcpProtocolVersion)) {
-      return respond(400, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32600, message: `Unsupported MCP-Protocol-Version: ${mcpProtocolVersion}` }
-      });
+      return respond(
+        400,
+        {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32600, message: `Unsupported MCP-Protocol-Version: ${mcpProtocolVersion}` }
+        },
+        sessionEchoHeaders
+      );
     }
     const isClientResponse =
       !Object.hasOwn(msg, "method") && (Object.hasOwn(msg, "result") || Object.hasOwn(msg, "error"));
     if (isClientResponse) {
-      return { status: 202, headers: {}, bodyText: "" };
+      return { status: 202, headers: sessionEchoHeaders, bodyText: "" };
     }
     if (typeof method !== "string" || !method) {
-      return respond(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } });
+      return respond(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } }, sessionEchoHeaders);
     }
     if (!hasId) {
-      return { status: 202, headers: {}, bodyText: "" };
+      return { status: 202, headers: sessionEchoHeaders, bodyText: "" };
     }
     try {
       if (method === "initialize") {
@@ -621,10 +657,10 @@ export function createBridgeServer(options = {}) {
         });
       }
       if (method === "ping") {
-        return respond(200, { jsonrpc: "2.0", id, result: {} });
+        return respond(200, { jsonrpc: "2.0", id, result: {} }, sessionEchoHeaders);
       }
       if (method === "tools/list") {
-        return respond(200, { jsonrpc: "2.0", id, result: { tools: TOOLS } });
+        return respond(200, { jsonrpc: "2.0", id, result: { tools: TOOLS } }, sessionEchoHeaders);
       }
       if (method === "tools/call") {
         const toolName = params?.name;
@@ -633,38 +669,54 @@ export function createBridgeServer(options = {}) {
         try {
           const data = await tree.routeToolCall(toolName, toolArgs);
           const isPlainObj = data !== null && typeof data === "object" && !Array.isArray(data);
-          return respond(200, {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-              ...(isPlainObj ? { structuredContent: data } : {}),
-              isError: data?.ok === false
-            }
-          });
+          return respond(
+            200,
+            {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+                ...(isPlainObj ? { structuredContent: data } : {}),
+                isError: data?.ok === false
+              }
+            },
+            sessionEchoHeaders
+          );
         } catch (toolErr) {
           recordLog("调用失败", `${toolName}: ${toolErr.message}`);
-          return respond(200, {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify({ ok: false, error: toolErr.message }) }],
-              isError: true
-            }
-          });
+          return respond(
+            200,
+            {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: false, error: toolErr.message }) }],
+                isError: true
+              }
+            },
+            sessionEchoHeaders
+          );
         }
       }
-      return respond(200, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: `Method not found: ${method}` }
-      });
+      return respond(
+        200,
+        {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` }
+        },
+        sessionEchoHeaders
+      );
     } catch (err) {
-      return respond(500, {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32603, message: err.message }
-      });
+      return respond(
+        500,
+        {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32603, message: err.message }
+        },
+        sessionEchoHeaders
+      );
     }
   }
 
@@ -676,7 +728,7 @@ export function createBridgeServer(options = {}) {
       url = new URL(req.url || "/", "http://localhost");
     }
 
-    if (req.method === "GET" && url.pathname === "/health") {
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
       sendJson(req, res, 200, {
         ok: true,
         ...SERVER_INFO,
@@ -805,6 +857,8 @@ export function createBridgeServer(options = {}) {
               hasToken: Boolean(settings.tunnel?.token)
             }
           };
+          const configuredPub = configuredPublicUrl();
+          const activePub = effectivePublicUrl();
           sendJson(req, res, 200, {
             ok: true,
             server: SERVER_INFO,
@@ -815,12 +869,12 @@ export function createBridgeServer(options = {}) {
             joinToken,
             hasJoinToken: Boolean(joinToken) || authMode === "none",
             publicUrl: getPublicBase(req),
-            publicMcpUrl: configuredPublicUrl() ? `${configuredPublicUrl()}/mcp` : null,
+            publicMcpUrl: configuredPub ? `${configuredPub}/mcp` : null,
             mcpPathToken,
             mcpPathEnabled: safeSettings.mcpPathEnabled !== false,
             publicGeminiMcpUrl:
-              configuredPublicUrl() && mcpPathToken.length >= 32 && safeSettings.mcpPathEnabled !== false
-                ? `${configuredPublicUrl()}/mcp/${encodeURIComponent(mcpPathToken)}`
+              activePub && mcpPathToken.length >= 32 && safeSettings.mcpPathEnabled !== false
+                ? `${activePub}/mcp/${encodeURIComponent(mcpPathToken)}`
                 : null,
             publicConsole: Boolean(publicConsoleUrl()),
             rotatable: {
@@ -1058,6 +1112,7 @@ export function createBridgeServer(options = {}) {
 
     const trimmedPath = url.pathname.replace(/\/+$/, "") || "/";
     const isBearerMcp = trimmedPath === "/mcp";
+    const mcpSecretActive = loadSettings(bridgeRoot).mcpPathEnabled !== false && mcpPathToken.length >= 32;
     let isPathSecretMcp = false;
 
     if (!isBearerMcp && trimmedPath.startsWith("/mcp/")) {
@@ -1069,8 +1124,7 @@ export function createBridgeServer(options = {}) {
         } catch {
           decoded = "";
         }
-        const pathEnabled = loadSettings(bridgeRoot).mcpPathEnabled !== false;
-        if (pathEnabled && mcpPathToken.length >= 32 && tokenEqual(mcpPathToken, decoded)) {
+        if (mcpSecretActive && tokenEqual(mcpPathToken, decoded)) {
           isPathSecretMcp = true;
         }
       }
@@ -1092,10 +1146,39 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
-    if (isBearerMcp && !isClientAuthorized(req)) {
+    const presentedMcpSecret = isBearerMcp
+      ? (url.searchParams.get("secret-key") ??
+        url.searchParams.get("key") ??
+        (typeof req.headers["x-secret-key"] === "string" ? req.headers["x-secret-key"].trim() : null))
+      : null;
+    const isQuerySecretAuthorized =
+      presentedMcpSecret !== null && mcpSecretActive && tokenEqual(mcpPathToken, presentedMcpSecret);
+    const hasExplicitWrongQuerySecret =
+      presentedMcpSecret !== null && !isQuerySecretAuthorized && !bearerToken(req);
+    const preAuthorized = isPathSecretMcp || isQuerySecretAuthorized;
+
+    if (hasExplicitWrongQuerySecret || (!preAuthorized && !isClientAuthorized(req))) {
       sendJson(req, res, 401, { error: "Unauthorized" }, {
-        "WWW-Authenticate": `Bearer realm="astra-gemini"`
+        "WWW-Authenticate": `Bearer realm="astra-gemini"`,
+        ...mcpCorsHeaders(req)
       });
+      return;
+    }
+
+    if (req.method === "HEAD") {
+      res.writeHead(
+        200,
+        mergeHeadersWithVary(
+          {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "Content-Length": 0
+          },
+          mcpCorsHeaders(req)
+        )
+      );
+      res.end();
       return;
     }
 
@@ -1128,12 +1211,22 @@ export function createBridgeServer(options = {}) {
     const mcpRes = await handleMcp({
       headers: req.headers,
       bodyText: mcpBody,
-      preAuthorized: isPathSecretMcp
+      preAuthorized
     });
-    sendRaw(req, res, mcpRes.status, mcpRes.bodyText, mergeHeadersWithVary(mcpCorsHeaders(req), mcpRes.headers));
+    const mcpTransportHeaders = mergeHeadersWithVary(
+      {
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+        ...mcpCorsHeaders(req)
+      },
+      mcpRes.headers
+    );
+    sendRaw(req, res, mcpRes.status, mcpRes.bodyText, mcpTransportHeaders);
   });
 
   serverRef = server;
+  server.keepAliveTimeout = options.keepAliveTimeoutMs ?? 65_000;
+  server.headersTimeout = options.headersTimeoutMs ?? 66_000;
 
   const remote = createRemoteManager({
     identity: loadIdentity(bridgeRoot),

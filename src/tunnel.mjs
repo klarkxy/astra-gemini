@@ -1,5 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 
+const QUIC_FAILURE_RE = /failed to dial (?:a )?quic|quic:\s*timeout|no recent network activity|udp.*blocked/i;
+const QUICK_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
+const QUICK_RATE_LIMIT_RE =
+  /(?:\bHTTP(?:\/[\d.]+)?\s+|\bstatus(?:[_\s-]*code)?[=:\s"]*)429\b|Too\s+Many\s+Requests|error\s+code:\s*1015/i;
+
 export function checkEnvironment() {
   const probe = (cmd, args = ["--version"]) => {
     const needsShell = process.platform === "win32" && ["npm", "pnpm"].includes(cmd);
@@ -19,87 +24,261 @@ export function checkEnvironment() {
   };
 }
 
-export function createTunnelManager(port, getTunnelConfig = () => null) {
+function formatTunnelExitError(code, tail, isNamed = false) {
+  if (!isNamed && QUICK_RATE_LIMIT_RE.test(tail)) {
+    return "Cloudflare 临时隧道触发限流 (429)，请稍后重试或改用命名隧道";
+  }
+  const lines = tail.trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length > 0) {
+    return lines.slice(-3).join(" | ").slice(0, 500);
+  }
+  return `cloudflared 异常退出 (code=${code ?? 1})`;
+}
+
+export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, deps = {}) {
+  const {
+    spawnFn = spawn,
+    fetchFn = globalThis.fetch,
+    onLog = null,
+    probeIntervalMs = 1500,
+    probeTimeoutMs = 4000,
+    maxProbeAttempts = 6
+  } = deps;
+
   let child = null;
   let publicUrl = null;
   let lastError = null;
   let stderrTail = "";
   let intentionalStop = false;
+  let verified = false;
+  let verifying = false;
+  let activeProtocol = "auto";
+  let triedHttp2Fallback = false;
+  let sawQuicFailure = false;
+  let registered = false;
+  let runGeneration = 0;
+  let probeTimer = null;
+  let probeAbort = null;
 
-  function stop() {
-    if (child) {
-      intentionalStop = true;
+  function resolveLocalPort() {
+    return typeof portOrGetter === "function" ? portOrGetter() : portOrGetter;
+  }
+
+  function cancelProbe() {
+    if (probeTimer) {
+      clearTimeout(probeTimer);
+      probeTimer = null;
+    }
+    if (probeAbort) {
       try {
-        child.kill();
+        probeAbort.abort();
       } catch {
         // ignore
       }
-      child = null;
+      probeAbort = null;
     }
-    publicUrl = null;
-    return { running: false, publicUrl: null };
+    verifying = false;
   }
 
-  function start() {
+  function stop() {
+    runGeneration += 1;
+    intentionalStop = true;
+    cancelProbe();
     if (child) {
-      return { ok: true, running: true, publicUrl };
+      const proc = child;
+      child = null;
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    publicUrl = null;
+    verified = false;
+    activeProtocol = "auto";
+    return { running: false, publicUrl: null, verified: false, verifying: false };
+  }
+
+  function schedulePublicProbe(gen, targetUrl, isNamed, attempt = 1) {
+    if (gen !== runGeneration || typeof fetchFn !== "function") return;
+    verifying = true;
+    const ac = new AbortController();
+    probeAbort = ac;
+    const timeoutId = setTimeout(() => ac.abort(), probeTimeoutMs);
+    timeoutId.unref?.();
+
+    Promise.resolve()
+      .then(() =>
+        fetchFn(`${targetUrl}/health`, {
+          method: "GET",
+          headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+          signal: ac.signal
+        })
+      )
+      .then(async (res) => {
+        if (!res || !res.ok) throw new Error(`HTTP ${res?.status ?? 0}`);
+        const body = await res.json().catch(() => null);
+        if (!body || body.ok !== true || body.name !== "astra-gemini") {
+          throw new Error("unexpected health payload");
+        }
+        if (gen !== runGeneration) return;
+        verified = true;
+        verifying = false;
+        lastError = null;
+        onLog?.("隧道就绪", `${targetUrl} (${activeProtocol})`);
+      })
+      .catch(() => {
+        if (gen !== runGeneration) return;
+        if (!isNamed && sawQuicFailure && !registered && !triedHttp2Fallback) {
+          triedHttp2Fallback = true;
+          onLog?.("隧道回退", "检测到 QUIC 受阻，自动切换 HTTP/2 重连");
+          launchTunnel("http2");
+          return;
+        }
+        if (attempt < maxProbeAttempts && child) {
+          probeTimer = setTimeout(() => {
+            probeTimer = null;
+            schedulePublicProbe(gen, targetUrl, isNamed, attempt + 1);
+          }, probeIntervalMs);
+          probeTimer.unref?.();
+          return;
+        }
+        verifying = false;
+        const msg = "公网回连自检超时，请确认隧道域名可在公网访问";
+        lastError = msg;
+        onLog?.("隧道自检超时", msg);
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
+        if (probeAbort === ac) probeAbort = null;
+      });
+  }
+
+  function launchTunnel(protocolOverride = "") {
+    runGeneration += 1;
+    const gen = runGeneration;
+    cancelProbe();
+    if (child) {
+      const prev = child;
+      child = null;
+      try {
+        prev.kill();
+      } catch {
+        // ignore
+      }
     }
     lastError = null;
     publicUrl = null;
     stderrTail = "";
     intentionalStop = false;
+    verified = false;
+    sawQuicFailure = false;
+    registered = false;
+
     const cfg = getTunnelConfig() || {};
     const isNamed = cfg.mode === "named";
     if (isNamed && !cfg.token) {
       lastError = "命名隧道模式需要先保存 Tunnel Token";
       return { ok: false, running: false, error: lastError };
     }
+    const requestedProto = protocolOverride || (typeof cfg.protocol === "string" ? cfg.protocol.trim().toLowerCase() : "");
+    const protoArg = requestedProto === "http2" || requestedProto === "quic" ? requestedProto : "";
+    activeProtocol = protoArg || "auto";
+    const localPort = resolveLocalPort();
+
+    const args = isNamed
+      ? ["tunnel", "--no-autoupdate", ...(protoArg ? ["--protocol", protoArg] : []), "run"]
+      : ["tunnel", "--no-autoupdate", ...(protoArg ? ["--protocol", protoArg] : []), "--url", `http://127.0.0.1:${localPort}`];
+
+    let proc;
     try {
-      child = isNamed
-        ? spawn("cloudflared", ["tunnel", "--no-autoupdate", "run"], {
-            env: { ...process.env, TUNNEL_TOKEN: cfg.token },
-            stdio: ["ignore", "pipe", "pipe"],
-            windowsHide: true
-          })
-        : spawn("cloudflared", ["tunnel", "--url", `http://127.0.0.1:${port}`], {
-            stdio: ["ignore", "pipe", "pipe"],
-            windowsHide: true
-          });
+      proc = spawnFn(
+        "cloudflared",
+        args,
+        isNamed
+          ? {
+              env: { ...process.env, TUNNEL_TOKEN: cfg.token },
+              stdio: ["ignore", "pipe", "pipe"],
+              windowsHide: true
+            }
+          : {
+              stdio: ["ignore", "pipe", "pipe"],
+              windowsHide: true
+            }
+      );
     } catch (err) {
       lastError = err.message;
       return { ok: false, running: false, error: lastError };
     }
+    child = proc;
+
     if (isNamed && cfg.publicUrl) {
       publicUrl = cfg.publicUrl.replace(/\/+$/, "");
+      schedulePublicProbe(gen, publicUrl, true, 1);
     }
 
-    const scan = (chunk) => {
+    const onChunk = (chunk) => {
+      if (gen !== runGeneration) return;
       const text = chunk.toString("utf8");
-      const m = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
-      if (m) publicUrl = m[0];
+      stderrTail = (stderrTail + text).slice(-4096);
+      if (text.includes("Registered tunnel connection")) {
+        registered = true;
+      }
+      if (QUIC_FAILURE_RE.test(text)) {
+        sawQuicFailure = true;
+        if (!isNamed && !registered && !triedHttp2Fallback) {
+          triedHttp2Fallback = true;
+          onLog?.("隧道回退", "检测到 QUIC 受阻，自动切换 HTTP/2 重连");
+          launchTunnel("http2");
+          return;
+        }
+      }
+      if (!isNamed) {
+        const m = text.match(QUICK_URL_RE);
+        if (m && publicUrl !== m[0]) {
+          publicUrl = m[0];
+          schedulePublicProbe(gen, publicUrl, false, 1);
+        }
+      }
     };
-    if (isNamed) {
-      child.stdout.on("data", () => {});
-      child.stderr.on("data", (c) => {
-        stderrTail = (stderrTail + c.toString("utf8")).slice(-2048);
-      });
-    } else {
-      child.stdout.on("data", scan);
-      child.stderr.on("data", scan);
-    }
-    child.on("error", (err) => {
+
+    proc.stdout?.on("data", onChunk);
+    proc.stderr?.on("data", onChunk);
+
+    proc.on("error", (err) => {
+      if (gen !== runGeneration) return;
+      cancelProbe();
       lastError = err.message;
       child = null;
+      publicUrl = null;
+      verified = false;
     });
-    child.on("close", () => {
+
+    proc.on("close", (code) => {
+      if (gen !== runGeneration) return;
+      cancelProbe();
       child = null;
       publicUrl = null;
-      if (isNamed && !intentionalStop && stderrTail.trim()) {
-        lastError = stderrTail.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(" | ").slice(0, 500);
+      verified = false;
+      if (intentionalStop) return;
+      if (!isNamed && sawQuicFailure && !registered && !triedHttp2Fallback) {
+        triedHttp2Fallback = true;
+        onLog?.("隧道回退", "QUIC 连接失败退出，自动切换 HTTP/2 重试");
+        launchTunnel("http2");
+        return;
       }
+      lastError = formatTunnelExitError(code, stderrTail, isNamed);
     });
 
     return { ok: true, running: true, publicUrl };
+  }
+
+  function start() {
+    if (child) {
+      return { ok: true, running: true, publicUrl };
+    }
+    triedHttp2Fallback = false;
+    return launchTunnel("");
   }
 
   function status() {
@@ -107,6 +286,9 @@ export function createTunnelManager(port, getTunnelConfig = () => null) {
       running: Boolean(child),
       publicUrl,
       mcpUrl: publicUrl ? `${publicUrl}/mcp` : null,
+      verified,
+      verifying,
+      protocol: activeProtocol,
       lastError
     };
   }
