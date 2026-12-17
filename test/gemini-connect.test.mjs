@@ -300,7 +300,7 @@ test("Quick Tunnel auto-populates publicGeminiMcpUrl and dynamic Origin allowlis
   }
 });
 
-test("createTunnelManager automatically retries with --protocol http2 on QUIC failure and surfaces 429 rate-limit errors", async () => {
+test("createTunnelManager automatically retries with --protocol http2 on QUIC failure and surfaces Quick-only 429 rate-limit errors", async () => {
   const calls = [];
   const logs = [];
   const mgr = createTunnelManager(3939, () => ({ mode: "quick" }), {
@@ -344,6 +344,63 @@ test("createTunnelManager automatically retries with --protocol http2 on QUIC fa
     mgr.stop();
   }
 
+  // In-process QUIC retry after Quick URL emission and probe exhaustion (without process close)
+  const inProcCalls = [];
+  const inProcMgr = createTunnelManager(3939, () => ({ mode: "quick" }), {
+    probeIntervalMs: 10,
+    probeTimeoutMs: 200,
+    maxProbeAttempts: 2,
+    spawnFn: (_cmd, args) => {
+      const proc = makeFakeProc();
+      inProcCalls.push({ args, proc });
+      if (!args.includes("http2")) {
+        queueMicrotask(() => {
+          proc.stderr.emit("data", Buffer.from("2026-12-17T11:05:00.100Z INF https://stuck-quic.trycloudflare.com\n"));
+        });
+      } else {
+        queueMicrotask(() => {
+          proc.stderr.emit("data", Buffer.from("INF Registered tunnel connection\n"));
+          proc.stderr.emit("data", Buffer.from("INF https://http2-inproc-recovered.trycloudflare.com\n"));
+        });
+      }
+      return proc;
+    },
+    fetchFn: async (url) => {
+      if (url.includes("stuck-quic")) {
+        return { ok: false, status: 530, json: async () => null };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, name: "astra-gemini" })
+      };
+    }
+  });
+
+  try {
+    inProcMgr.start();
+    const probesExhausted = await waitUntil(
+      () => inProcMgr.status().verifying === false && Boolean(inProcMgr.status().lastError)
+    );
+    assert.equal(probesExhausted, true);
+    assert.equal(inProcCalls.length, 1);
+
+    inProcCalls[0].proc.stderr.emit(
+      "data",
+      Buffer.from("2026-12-17T11:05:08.429Z ERR failed to dial a quic connection: quic: timeout (no recent network activity)\n")
+    );
+
+    const recovered = await waitUntil(() => inProcMgr.status().verified === true);
+    assert.equal(recovered, true);
+    assert.equal(inProcCalls[0].proc.killed, true);
+    assert.equal(inProcCalls.length, 2);
+    assert.deepEqual(inProcCalls[1].args.slice(0, 4), ["tunnel", "--no-autoupdate", "--protocol", "http2"]);
+    assert.equal(inProcMgr.status().publicUrl, "https://http2-inproc-recovered.trycloudflare.com");
+    assert.equal(inProcMgr.status().protocol, "http2");
+  } finally {
+    inProcMgr.stop();
+  }
+
   // Quick-mode 429 error capture
   const rateLimitedMgr = createTunnelManager(3939, () => ({ mode: "quick" }), {
     spawnFn: () => {
@@ -360,8 +417,62 @@ test("createTunnelManager automatically retries with --protocol http2 on QUIC fa
     rateLimitedMgr.start();
     const exited = await waitUntil(() => !rateLimitedMgr.status().running && Boolean(rateLimitedMgr.status().lastError));
     assert.equal(exited, true);
-    assert.match(rateLimitedMgr.status().lastError || "", /429/);
+    assert.match(rateLimitedMgr.status().lastError || "", /临时隧道触发限流 \(429\)/);
   } finally {
     rateLimitedMgr.stop();
+  }
+
+  // .429Z timestamps and :429xx metrics ports do not false-match 429 rate limiting
+  const timestampMgr = createTunnelManager(3939, () => ({ mode: "quick" }), {
+    spawnFn: () => {
+      const proc = makeFakeProc();
+      queueMicrotask(() => {
+        proc.stderr.emit(
+          "data",
+          Buffer.from(
+            "2026-12-17T11:05:04.429Z INF Starting metrics server on 127.0.0.1:42915/metrics\n" +
+              "2026-12-17T11:05:05.100Z ERR dial tcp: lookup region1.v2.argotunnel.com: no such host\n"
+          )
+        );
+        proc.emit("close", 1);
+      });
+      return proc;
+    },
+    fetchFn: async () => ({ ok: false, status: 503 })
+  });
+  try {
+    timestampMgr.start();
+    const exited = await waitUntil(() => !timestampMgr.status().running && Boolean(timestampMgr.status().lastError));
+    assert.equal(exited, true);
+    assert.doesNotMatch(timestampMgr.status().lastError || "", /触发限流/);
+    assert.match(timestampMgr.status().lastError || "", /no such host/);
+  } finally {
+    timestampMgr.stop();
+  }
+
+  // Named tunnel exits never emit Quick Tunnel 429 messaging
+  const namedExitMgr = createTunnelManager(
+    3939,
+    () => ({ mode: "named", token: "named-tok", publicUrl: "https://astra.example.com" }),
+    {
+      spawnFn: () => {
+        const proc = makeFakeProc();
+        queueMicrotask(() => {
+          proc.stderr.emit("data", Buffer.from("2026-12-17T11:05:04.429Z ERR Invalid tunnel secret (status_code=429)\n"));
+          proc.emit("close", 1);
+        });
+        return proc;
+      },
+      fetchFn: async () => ({ ok: false, status: 503 })
+    }
+  );
+  try {
+    namedExitMgr.start();
+    const exited = await waitUntil(() => !namedExitMgr.status().running && Boolean(namedExitMgr.status().lastError));
+    assert.equal(exited, true);
+    assert.doesNotMatch(namedExitMgr.status().lastError || "", /临时隧道触发限流/);
+    assert.match(namedExitMgr.status().lastError || "", /Invalid tunnel secret/);
+  } finally {
+    namedExitMgr.stop();
   }
 });

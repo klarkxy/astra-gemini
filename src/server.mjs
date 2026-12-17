@@ -795,7 +795,7 @@ export function createBridgeServer(options = {}) {
           return;
         }
         const fwdHeaders = {};
-        for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version", "mcp-session-id"]) {
+        for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version"]) {
           if (req.headers[h] !== undefined) fwdHeaders[h] = req.headers[h];
         }
         const remoteRes = await remote.proxyRequest(decodeURIComponent(targetMatch[1]), fwdHeaders, remoteBody);

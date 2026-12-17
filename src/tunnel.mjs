@@ -2,6 +2,8 @@ import { spawn, spawnSync } from "node:child_process";
 
 const QUIC_FAILURE_RE = /failed to dial (?:a )?quic|quic:\s*timeout|no recent network activity|udp.*blocked/i;
 const QUICK_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
+const QUICK_RATE_LIMIT_RE =
+  /(?:\bHTTP(?:\/[\d.]+)?\s+|\bstatus(?:[_\s-]*code)?[=:\s"]*)429\b|Too\s+Many\s+Requests|error\s+code:\s*1015/i;
 
 export function checkEnvironment() {
   const probe = (cmd, args = ["--version"]) => {
@@ -22,8 +24,8 @@ export function checkEnvironment() {
   };
 }
 
-function formatTunnelExitError(code, tail) {
-  if (/429|Too Many Requests/i.test(tail)) {
+function formatTunnelExitError(code, tail, isNamed = false) {
+  if (!isNamed && QUICK_RATE_LIMIT_RE.test(tail)) {
     return "Cloudflare 临时隧道触发限流 (429)，请稍后重试或改用命名隧道";
   }
   const lines = tail.trim().split(/\r?\n/).filter(Boolean);
@@ -219,11 +221,17 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
       if (gen !== runGeneration) return;
       const text = chunk.toString("utf8");
       stderrTail = (stderrTail + text).slice(-4096);
-      if (QUIC_FAILURE_RE.test(text)) {
-        sawQuicFailure = true;
-      }
       if (text.includes("Registered tunnel connection")) {
         registered = true;
+      }
+      if (QUIC_FAILURE_RE.test(text)) {
+        sawQuicFailure = true;
+        if (!isNamed && !registered && !triedHttp2Fallback) {
+          triedHttp2Fallback = true;
+          onLog?.("隧道回退", "检测到 QUIC 受阻，自动切换 HTTP/2 重连");
+          launchTunnel("http2");
+          return;
+        }
       }
       if (!isNamed) {
         const m = text.match(QUICK_URL_RE);
@@ -259,7 +267,7 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
         launchTunnel("http2");
         return;
       }
-      lastError = formatTunnelExitError(code, stderrTail);
+      lastError = formatTunnelExitError(code, stderrTail, isNamed);
     });
 
     return { ok: true, running: true, publicUrl };

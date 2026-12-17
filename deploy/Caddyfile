@@ -1,5 +1,5 @@
 astra.example.com {
-	log_skip /mcp/*
+	log_skip /mcp*
 	reverse_proxy 127.0.0.1:3939 {
 		flush_interval -1
 	}
