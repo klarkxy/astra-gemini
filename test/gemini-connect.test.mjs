@@ -1,0 +1,367 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createBridgeServer } from "../src/server.mjs";
+import { createTunnelManager } from "../src/tunnel.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+function makeTempBridgeRoot(tmpBase, name) {
+  const dir = path.join(tmpBase, name);
+  fs.cpSync(path.join(REPO_ROOT, "sdks"), path.join(dir, "sdks"), { recursive: true });
+  fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(dir, "src"), "junction");
+  fs.writeFileSync(path.join(dir, "projects.json"), "{}", "utf8");
+  return dir;
+}
+
+function listenLoopback(server) {
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+}
+
+function rawHttp(port, reqPath, { method = "GET", headers = {}, body = "" } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(body, "utf8");
+    const reqHeaders = { ...headers };
+    if (payload.length > 0 && reqHeaders["Content-Length"] === undefined) {
+      reqHeaders["Content-Length"] = payload.length;
+    }
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path: reqPath, method, headers: reqHeaders },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          resolve({ status: res.statusCode, headers: res.headers, rawBytes: buf.length, text: buf.toString("utf8") });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (payload.length > 0) req.write(payload);
+    req.end();
+  });
+}
+
+function makeFakeProc() {
+  const proc = new EventEmitter();
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.killed = false;
+  proc.kill = () => {
+    if (!proc.killed) {
+      proc.killed = true;
+      proc.emit("close", 0);
+    }
+  };
+  return proc;
+}
+
+async function waitUntil(fn, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return false;
+}
+
+test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-body probe, and query secret aliases", async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-gemini25-"));
+  const bridgeRoot = makeTempBridgeRoot(tmpBase, "bridge");
+  const secret = "a".repeat(64);
+  fs.writeFileSync(path.join(bridgeRoot, "mcp-path.txt"), secret, "utf8");
+
+  const server = createBridgeServer({
+    bridgeRoot,
+    nodeId: "gemini-node",
+    authMode: "bearer",
+    authToken: "bearer-tok",
+    mcpPathToken: secret,
+    upnp: false
+  });
+  await listenLoopback(server);
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    assert.equal(server.keepAliveTimeout, 65_000);
+    assert.equal(server.headersTimeout, 66_000);
+
+    // 1. HEAD probes return exact status codes with zero wire body bytes (RFC 9110)
+    const headHealth = await rawHttp(port, "/health", { method: "HEAD" });
+    assert.equal(headHealth.status, 200);
+    assert.equal(headHealth.rawBytes, 0);
+    assert.ok(Number(headHealth.headers["content-length"]) > 0);
+
+    const headUnauth = await rawHttp(port, "/mcp", { method: "HEAD" });
+    assert.equal(headUnauth.status, 401);
+    assert.equal(headUnauth.rawBytes, 0);
+    assert.equal(headUnauth.headers["www-authenticate"], `Bearer realm="astra-gemini"`);
+
+    const headWrongCap = await rawHttp(port, `/mcp/${"f".repeat(64)}`, { method: "HEAD" });
+    assert.equal(headWrongCap.status, 404);
+    assert.equal(headWrongCap.rawBytes, 0);
+
+    const headValidCap = await rawHttp(port, `/mcp/${secret}`, { method: "HEAD" });
+    assert.equal(headValidCap.status, 200);
+    assert.equal(headValidCap.rawBytes, 0);
+    assert.equal(headValidCap.headers["x-accel-buffering"], "no");
+
+    const headValidQuery = await rawHttp(port, `/mcp?secret-key=${secret}`, { method: "HEAD" });
+    assert.equal(headValidQuery.status, 200);
+    assert.equal(headValidQuery.rawBytes, 0);
+
+    // 2. Full MCP 2025-11-25 handshake over Capability URL and ?secret-key= / ?key= / X-Secret-Key
+    for (const [url, extraHeaders] of [
+      [`${base}/mcp/${secret}`, {}],
+      [`${base}/mcp?secret-key=${secret}`, {}],
+      [`${base}/mcp?key=${secret}`, {}],
+      [`${base}/mcp`, { "X-Secret-Key": secret }]
+    ]) {
+      const initRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Origin: "https://gemini.google.com",
+          ...extraHeaders
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            clientInfo: { name: "gemini-connected-apps", version: "1.0.0" }
+          }
+        })
+      });
+      assert.equal(initRes.status, 200);
+      assert.equal(initRes.headers.get("x-accel-buffering"), "no");
+      assert.equal(initRes.headers.get("cache-control"), "no-store");
+      assert.match(initRes.headers.get("access-control-expose-headers") || "", /Mcp-Session-Id/);
+      const initJson = await initRes.json();
+      assert.equal(initJson.result.protocolVersion, "2025-11-25");
+
+      const notifRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": "2025-11-25",
+          "Mcp-Session-Id": "gem_sid_12345",
+          ...extraHeaders
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
+      });
+      assert.equal(notifRes.status, 202);
+      assert.equal(notifRes.headers.get("mcp-session-id"), "gem_sid_12345");
+      assert.equal(await notifRes.text(), "");
+
+      const toolsRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": "2025-11-25",
+          "Mcp-Session-Id": "gem_sid_12345",
+          Origin: "https://developers.google.com",
+          ...extraHeaders
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
+      });
+      assert.equal(toolsRes.status, 200);
+      assert.equal(toolsRes.headers.get("mcp-session-id"), "gem_sid_12345");
+      assert.equal(toolsRes.headers.get("access-control-allow-origin"), "https://developers.google.com");
+      const toolsJson = await toolsRes.json();
+      assert.equal(toolsJson.result.tools.length, 5);
+    }
+
+    // Wrong query secret fails closed with 401
+    const badQuery = await fetch(`${base}/mcp?secret-key=${"b".repeat(64)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+    });
+    assert.equal(badQuery.status, 401);
+    await badQuery.text();
+
+    // Disabling mcpPathEnabled disables both path and query secret immediately
+    await fetch(`${base}/api/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Astra-Admin": "bearer-tok" },
+      body: JSON.stringify({ mcpPathEnabled: false })
+    });
+    assert.equal(
+      (
+        await fetch(`${base}/mcp?secret-key=${secret}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+        })
+      ).status,
+      401
+    );
+  } finally {
+    server.close();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("Quick Tunnel auto-populates publicGeminiMcpUrl and dynamic Origin allowlist without hiding Overview tunnel card", async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-qtunnel-"));
+  const bridgeRoot = makeTempBridgeRoot(tmpBase, "bridge");
+  const secret = "c".repeat(64);
+  fs.writeFileSync(path.join(bridgeRoot, "mcp-path.txt"), secret, "utf8");
+
+  const spawned = [];
+  const probedUrls = [];
+  const server = createBridgeServer({
+    bridgeRoot,
+    nodeId: "qt-node",
+    authMode: "bearer",
+    authToken: "qt-tok",
+    mcpPathToken: secret,
+    upnp: false,
+    tunnelDeps: {
+      probeIntervalMs: 20,
+      probeTimeoutMs: 500,
+      spawnFn: (cmd, args) => {
+        const proc = makeFakeProc();
+        spawned.push({ cmd, args, proc });
+        queueMicrotask(() => {
+          proc.stderr.emit("data", Buffer.from("INF Registered tunnel connection\n"));
+          proc.stderr.emit("data", Buffer.from("INF |  https://astra-quick-demo.trycloudflare.com  |\n"));
+        });
+        return proc;
+      },
+      fetchFn: async (url) => {
+        probedUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, name: "astra-gemini" })
+        };
+      }
+    }
+  });
+  await listenLoopback(server);
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const adminHeaders = { "X-Astra-Admin": "qt-tok", "Content-Type": "application/json" };
+
+  try {
+    const stBefore = await fetch(`${base}/api/status`, { headers: adminHeaders }).then((r) => r.json());
+    assert.equal(stBefore.publicMcpUrl, null);
+    assert.equal(stBefore.publicGeminiMcpUrl, null);
+
+    const startRes = await fetch(`${base}/api/tunnel/start`, { method: "POST", headers: adminHeaders }).then((r) => r.json());
+    assert.equal(startRes.ok, true);
+    assert.equal(spawned.length, 1);
+    assert.ok(spawned[0].args.includes("--no-autoupdate"));
+    assert.ok(spawned[0].args.includes(`http://127.0.0.1:${port}`));
+
+    const ready = await waitUntil(async () => {
+      const st = await fetch(`${base}/api/status`, { headers: adminHeaders }).then((r) => r.json());
+      return st.tunnel?.verified === true;
+    });
+    assert.equal(ready, true);
+    assert.deepEqual(probedUrls, ["https://astra-quick-demo.trycloudflare.com/health"]);
+
+    const stActive = await fetch(`${base}/api/status`, { headers: adminHeaders }).then((r) => r.json());
+    assert.equal(stActive.publicMcpUrl, null, "publicMcpUrl stays null so Overview tunnel controls stay visible");
+    assert.equal(stActive.publicUrl, "https://astra-quick-demo.trycloudflare.com");
+    assert.equal(stActive.publicGeminiMcpUrl, `https://astra-quick-demo.trycloudflare.com/mcp/${secret}`);
+    assert.equal(stActive.publicConsole, false, "ephemeral Quick Tunnel never opens /ui publicly");
+
+    const sameTunnelOrigin = await fetch(`${base}/mcp/${secret}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://astra-quick-demo.trycloudflare.com"
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+    });
+    assert.equal(sameTunnelOrigin.status, 200);
+    await sameTunnelOrigin.text();
+
+    await fetch(`${base}/api/tunnel/stop`, { method: "POST", headers: adminHeaders });
+    const stStopped = await fetch(`${base}/api/status`, { headers: adminHeaders }).then((r) => r.json());
+    assert.equal(stStopped.tunnel.running, false);
+    assert.equal(stStopped.publicGeminiMcpUrl, null);
+  } finally {
+    server.close();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("createTunnelManager automatically retries with --protocol http2 on QUIC failure and surfaces 429 rate-limit errors", async () => {
+  const calls = [];
+  const logs = [];
+  const mgr = createTunnelManager(3939, () => ({ mode: "quick" }), {
+    probeIntervalMs: 20,
+    probeTimeoutMs: 500,
+    onLog: (ev, detail) => logs.push(`${ev}:${detail}`),
+    spawnFn: (_cmd, args) => {
+      const proc = makeFakeProc();
+      calls.push({ args, proc });
+      if (!args.includes("http2")) {
+        queueMicrotask(() => {
+          proc.stderr.emit("data", Buffer.from("ERR failed to dial a quic connection: quic: timeout\n"));
+          proc.emit("close", 1);
+        });
+      } else {
+        queueMicrotask(() => {
+          proc.stderr.emit("data", Buffer.from("INF Registered tunnel connection\n"));
+          proc.stderr.emit("data", Buffer.from("INF https://http2-recovered.trycloudflare.com\n"));
+        });
+      }
+      return proc;
+    },
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, name: "astra-gemini" })
+    })
+  });
+
+  try {
+    mgr.start();
+    const ok = await waitUntil(() => mgr.status().verified === true);
+    assert.equal(ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].args.includes("http2"), false);
+    assert.deepEqual(calls[1].args.slice(0, 4), ["tunnel", "--no-autoupdate", "--protocol", "http2"]);
+    assert.equal(mgr.status().publicUrl, "https://http2-recovered.trycloudflare.com");
+    assert.equal(mgr.status().protocol, "http2");
+    assert.ok(logs.some((l) => l.includes("HTTP/2")));
+  } finally {
+    mgr.stop();
+  }
+
+  // Quick-mode 429 error capture
+  const rateLimitedMgr = createTunnelManager(3939, () => ({ mode: "quick" }), {
+    spawnFn: () => {
+      const proc = makeFakeProc();
+      queueMicrotask(() => {
+        proc.stderr.emit("data", Buffer.from("ERR failed to unmarshal quick Tunnel: 429 Too Many Requests\n"));
+        proc.emit("close", 1);
+      });
+      return proc;
+    },
+    fetchFn: async () => ({ ok: false, status: 503 })
+  });
+  try {
+    rateLimitedMgr.start();
+    const exited = await waitUntil(() => !rateLimitedMgr.status().running && Boolean(rateLimitedMgr.status().lastError));
+    assert.equal(exited, true);
+    assert.match(rateLimitedMgr.status().lastError || "", /429/);
+  } finally {
+    rateLimitedMgr.stop();
+  }
+});
