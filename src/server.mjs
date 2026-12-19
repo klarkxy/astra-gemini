@@ -538,13 +538,20 @@ export function createBridgeServer(options = {}) {
 
   const oauth = createOAuthServer({
     getIssuer: (req) => getPublicBase(req),
+    hasExplicitIssuer: () => Boolean(effectivePublicUrl()),
+    isDirectLocalRequest: (req) => isDirectLocalhost(req),
     statePath: path.join(bridgeRoot, "oauth-state.json"),
     verifyPassword: (pw) => tokenEqual(authToken, pw),
     getAuthFingerprint: () => crypto.createHash("sha256").update(`astra-oauth-v1\0${authToken}`, "utf8").digest("hex"),
     onLog: recordLog,
     maxClients: options.oauthMaxClients,
+    maxTokensPerClient: options.oauthMaxTokensPerClient,
     registerLimit: options.oauthRegisterLimit,
     registerWindowMs: options.oauthRegisterWindowMs,
+    failLimit: options.oauthFailLimit,
+    failWindowMs: options.oauthFailWindowMs,
+    tokenLimit: options.oauthTokenLimit,
+    tokenWindowMs: options.oauthTokenWindowMs,
     codeTtlMs: options.oauthCodeTtlMs,
     accessTokenTtlMs: options.oauthAccessTokenTtlMs,
     refreshTokenTtlMs: options.oauthRefreshTokenTtlMs

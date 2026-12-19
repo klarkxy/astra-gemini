@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { SECRET_FILES } from '../src/secure-file.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -27,6 +28,18 @@ test('web/package.json pins exact dependency versions', () => {
 test('src/ui.html is the only HTML asset under src/', () => {
   const htmlFiles = readdirSync(resolve(ROOT, 'src')).filter((f) => f.endsWith('.html'));
   assert.deepEqual(htmlFiles, ['ui.html']);
+});
+
+test('.gitignore covers every runtime secret file in SECRET_FILES', () => {
+  const lines = new Set(
+    readFileSync(resolve(ROOT, '.gitignore'), 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#')),
+  );
+  for (const secretFile of SECRET_FILES) {
+    assert.equal(lines.has(secretFile), true, `.gitignore must ignore ${secretFile}`);
+  }
 });
 
 test('README and AGENTS relative links resolve to existing files', () => {
