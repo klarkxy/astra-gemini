@@ -79,7 +79,7 @@ async function mcpPost(base, token, reqPath = "/mcp") {
       "Content-Type": "application/json",
       ...(token ? { Authorization: `Bearer ${token}` } : {})
     },
-    body: JSON.stringify({ jsonrpc: "2.0\", id: 1, method: \"tools/list", params: {} })
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
   });
   return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
 }
