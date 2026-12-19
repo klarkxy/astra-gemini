@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -9,7 +10,8 @@ export const SECRET_FILES = [
   "mcp-path.txt",
   "identity.json",
   "settings.json",
-  "nodes.json"
+  "nodes.json",
+  "oauth-state.json"
 ];
 
 let cachedSid;
@@ -60,9 +62,19 @@ export function restrictToOwner(filePath) {
 }
 
 export function writeSecretFile(filePath, content) {
-  const existed = fs.existsSync(filePath);
-  fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
-  if (!existed) restrictToOwner(filePath);
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    restrictToOwner(tmpPath);
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 export function hardenSecretFiles(bridgeRoot) {

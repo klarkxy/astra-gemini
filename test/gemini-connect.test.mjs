@@ -102,7 +102,7 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
     const headUnauth = await rawHttp(port, "/mcp", { method: "HEAD" });
     assert.equal(headUnauth.status, 401);
     assert.equal(headUnauth.rawBytes, 0);
-    assert.equal(headUnauth.headers["www-authenticate"], `Bearer realm="astra-gemini"`);
+    assert.equal(headUnauth.headers["www-authenticate"], `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp"`);
 
     const headWrongCap = await rawHttp(port, `/mcp/${"f".repeat(64)}`, { method: "HEAD" });
     assert.equal(headWrongCap.status, 404);
