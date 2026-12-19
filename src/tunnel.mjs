@@ -121,7 +121,7 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
         if (!body || body.ok !== true || body.name !== "astra-gemini") {
           throw new Error("unexpected health payload");
         }
-        if (gen !== runGeneration) return;
+        if (gen !== runGeneration || !child) return;
         verified = true;
         verifying = false;
         lastError = null;
@@ -129,6 +129,10 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
       })
       .catch(() => {
         if (gen !== runGeneration) return;
+        if (!child) {
+          verifying = false;
+          return;
+        }
         if (!isNamed && sawQuicFailure && !registered && !triedHttp2Fallback) {
           triedHttp2Fallback = true;
           onLog?.("隧道回退", "检测到 QUIC 受阻，自动切换 HTTP/2 重连");

@@ -9,7 +9,8 @@ export const SECRET_FILES = [
   "mcp-path.txt",
   "identity.json",
   "settings.json",
-  "nodes.json"
+  "nodes.json",
+  "oauth-state.json"
 ];
 
 let cachedSid;

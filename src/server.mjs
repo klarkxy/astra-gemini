@@ -13,6 +13,7 @@ import { checkEnvironment, createTunnelManager } from "./tunnel.mjs";
 import { createTreeManager, PROTOCOL_VERSION } from "./tree.mjs";
 import { loadIdentity } from "./identity.mjs";
 import { createRemoteManager } from "./remote.mjs";
+import { createOAuthServer } from "./oauth.mjs";
 import { hardenSecretFiles, writeSecretFile } from "./secure-file.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -530,6 +531,25 @@ export function createBridgeServer(options = {}) {
     return `${proto}://${host}`;
   }
 
+  function oauthChallenge(source) {
+    const reqLike = source && source.headers ? source : { headers: source || {} };
+    return `Bearer resource_metadata="${getPublicBase(reqLike)}/.well-known/oauth-protected-resource/mcp"`;
+  }
+
+  const oauth = createOAuthServer({
+    getIssuer: (req) => getPublicBase(req),
+    statePath: path.join(bridgeRoot, "oauth-state.json"),
+    verifyPassword: (pw) => tokenEqual(authToken, pw),
+    getAuthFingerprint: () => crypto.createHash("sha256").update(`astra-oauth-v1\0${authToken}`, "utf8").digest("hex"),
+    onLog: recordLog,
+    maxClients: options.oauthMaxClients,
+    registerLimit: options.oauthRegisterLimit,
+    registerWindowMs: options.oauthRegisterWindowMs,
+    codeTtlMs: options.oauthCodeTtlMs,
+    accessTokenTtlMs: options.oauthAccessTokenTtlMs,
+    refreshTokenTtlMs: options.oauthRefreshTokenTtlMs
+  });
+
   function tokenEqual(expected, actual) {
     const a = Buffer.from(String(expected ?? ""), "utf8");
     const b = Buffer.from(String(actual ?? ""), "utf8");
@@ -545,7 +565,7 @@ export function createBridgeServer(options = {}) {
     if (authMode === "none") return true;
     const token = bearerToken(req);
     if (!token) return false;
-    return tokenEqual(authToken, token);
+    return tokenEqual(authToken, token) || oauth.isAccessTokenValid(token);
   }
 
   function isJoinAuthorized(req) {
@@ -596,7 +616,7 @@ export function createBridgeServer(options = {}) {
     });
     if (!preAuthorized && !isClientAuthorized({ headers })) {
       return respond(401, { error: "Unauthorized" }, {
-        "WWW-Authenticate": `Bearer realm="astra-gemini"`
+        "WWW-Authenticate": oauthChallenge(headers)
       });
     }
     let msg;
@@ -726,6 +746,17 @@ export function createBridgeServer(options = {}) {
       url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     } catch {
       url = new URL(req.url || "/", "http://localhost");
+    }
+
+    if (url.pathname.startsWith("/.well-known/") || url.pathname.startsWith("/oauth/")) {
+      let handled = false;
+      try {
+        handled = await oauth.handleRequest(req, res, url);
+      } catch {
+        if (!res.headersSent) sendJson(req, res, 500, { error: "server_error" });
+      }
+      if (!handled && !res.headersSent) sendJson(req, res, 404, { error: "Not found." });
+      return;
     }
 
     if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
@@ -1159,7 +1190,7 @@ export function createBridgeServer(options = {}) {
 
     if (hasExplicitWrongQuerySecret || (!preAuthorized && !isClientAuthorized(req))) {
       sendJson(req, res, 401, { error: "Unauthorized" }, {
-        "WWW-Authenticate": `Bearer realm="astra-gemini"`,
+        "WWW-Authenticate": oauthChallenge(req),
         ...mcpCorsHeaders(req)
       });
       return;

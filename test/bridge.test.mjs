@@ -541,7 +541,7 @@ test("Astra Gemini token split: join token vs client token isolation", async () 
     });
     assert.equal(mcpRes.status, 401);
     const wwwAuth = mcpRes.headers.get("www-authenticate") || "";
-    assert.equal(wwwAuth, `Bearer realm="astra-gemini"`);
+    assert.equal(wwwAuth, `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp"`);
 
     await assert.rejects(
       () => connectWebSocket(`ws://127.0.0.1:${port}/ws/tree`, { headers: { Authorization: "Bearer client-tok" } }),
@@ -627,7 +627,7 @@ test("Astra Gemini nodeId TOFU binding: hijack rejected, admin reset allows re-b
   }
 });
 
-test("Astra Gemini MCP auth: Bearer-only, OAuth endpoints all 404", async () => {
+test("Astra Gemini MCP auth: Bearer works, unauthenticated /mcp advertises resource_metadata, well-known metadata served", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-mcpauth-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
@@ -644,24 +644,29 @@ test("Astra Gemini MCP auth: Bearer-only, OAuth endpoints all 404", async () => 
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    const unauth = await fetch(`${base}/mcp`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })
-    });
-    assert.equal(unauth.status, 401);
-    assert.equal(unauth.headers.get("www-authenticate"), `Bearer realm="astra-gemini"`);
+    const expectedChallenge = `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`;
+    for (const reqPath of ["/mcp", "/mcp/"]) {
+      const unauth = await fetch(`${base}${reqPath}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })
+      });
+      assert.equal(unauth.status, 401, reqPath);
+      assert.equal(unauth.headers.get("www-authenticate"), expectedChallenge, reqPath);
+      await unauth.text();
+    }
 
-    for (const [method, p] of [
-      ["GET", "/.well-known/oauth-authorization-server"],
-      ["GET", "/.well-known/oauth-protected-resource"],
-      ["GET", "/.well-known/oauth-protected-resource/mcp"],
-      ["POST", "/oauth/register"],
-      ["GET", "/oauth/authorize"],
-      ["POST", "/oauth/token"]
+    for (const p of [
+      "/.well-known/oauth-authorization-server",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+      "/.well-known/openid-configuration"
     ]) {
-      const r = await fetch(`${base}${p}`, { method });
-      assert.equal(r.status, 404, `${method} ${p} should be 404, got ${r.status}`);
+      const r = await fetch(`${base}${p}`);
+      assert.equal(r.status, 200, `${p} should be 200, got ${r.status}`);
+      const json = await r.json();
+      if (json.resource) assert.equal(json.resource, `${base}/mcp`);
+      else assert.equal(json.issuer, base);
     }
 
     const ok = await fetch(`${base}/mcp`, {
