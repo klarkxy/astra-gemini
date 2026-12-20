@@ -384,6 +384,10 @@ export function createOAuthServer({
 
   let state = loadState();
 
+  function snapshotState() {
+    return JSON.parse(JSON.stringify(state));
+  }
+
   function save() {
     pruneState();
     if (!statePath) return;
@@ -393,6 +397,7 @@ export function createOAuthServer({
     } catch (err) {
       const code = err && typeof err.code === "string" ? err.code : "ERR_WRITE";
       onLog("OAuth 状态持久化失败", `${path.basename(statePath)} (${code})`);
+      throw err;
     }
   }
 
@@ -459,27 +464,33 @@ export function createOAuthServer({
   }
 
   function issueTokens(clientId, scope = SCOPE, existingFamily = "") {
-    const now = Date.now();
-    const fp = currentFingerprint();
-    let family = existingFamily;
-    if (family) {
-      revokeFamilyAccessTokens(family);
-    } else {
-      enforceClientFamilyCap(clientId, now);
-      family = crypto.randomBytes(16).toString("base64url");
+    const before = snapshotState();
+    try {
+      const now = Date.now();
+      const fp = currentFingerprint();
+      let family = existingFamily;
+      if (family) {
+        revokeFamilyAccessTokens(family);
+      } else {
+        enforceClientFamilyCap(clientId, now);
+        family = crypto.randomBytes(16).toString("base64url");
+      }
+      const access = `astra_at_${crypto.randomBytes(32).toString("base64url")}`;
+      const refresh = `astra_rt_${crypto.randomBytes(32).toString("base64url")}`;
+      state.accessTokens[sha256hex(access)] = { client_id: clientId, exp: now + accessTokenTtlMs, scope, fp, family };
+      state.refreshTokens[sha256hex(refresh)] = { client_id: clientId, exp: now + refreshTokenTtlMs, scope, fp, family };
+      save();
+      return {
+        access_token: access,
+        token_type: "Bearer",
+        expires_in: Math.max(1, Math.floor(accessTokenTtlMs / 1000)),
+        refresh_token: refresh,
+        scope
+      };
+    } catch (err) {
+      state = before;
+      throw err;
     }
-    const access = `astra_at_${crypto.randomBytes(32).toString("base64url")}`;
-    const refresh = `astra_rt_${crypto.randomBytes(32).toString("base64url")}`;
-    state.accessTokens[sha256hex(access)] = { client_id: clientId, exp: now + accessTokenTtlMs, scope, fp, family };
-    state.refreshTokens[sha256hex(refresh)] = { client_id: clientId, exp: now + refreshTokenTtlMs, scope, fp, family };
-    save();
-    return {
-      access_token: access,
-      token_type: "Bearer",
-      expires_in: Math.max(1, Math.floor(accessTokenTtlMs / 1000)),
-      refresh_token: refresh,
-      scope
-    };
   }
 
   function protectedResourceMetadata(req) {
@@ -571,13 +582,13 @@ export function createOAuthServer({
       rejectBad("invalid_client_metadata", "Only public clients (token_endpoint_auth_method=none) are supported.");
       return;
     }
+    let victimIdx = -1;
     if (state.clients.length >= Math.max(1, maxClients)) {
-      const victimIdx = state.clients.findIndex((c) => !clientHasActiveTokens(c.client_id, now));
+      victimIdx = state.clients.findIndex((c) => !clientHasActiveTokens(c.client_id, now));
       if (victimIdx === -1) {
         sendRegisterError(req, res, 429, "temporarily_unavailable", "Client registry is full and all clients hold active tokens.");
         return;
       }
-      state.clients.splice(victimIdx, 1);
     }
 
     validBucket.push(now);
@@ -594,8 +605,17 @@ export function createOAuthServer({
       response_types: ["code"],
       created_at: now
     };
-    state.clients.push(client);
-    save();
+    const before = snapshotState();
+    try {
+      if (victimIdx !== -1) state.clients.splice(victimIdx, 1);
+      state.clients.push(client);
+      save();
+    } catch {
+      state = before;
+      onLog("OAuth 状态保存失败", "客户端注册");
+      sendRegisterError(req, res, 500, "server_error", "Failed to persist OAuth client registration.");
+      return;
+    }
     onLog("OAuth 客户端注册", clientId);
     sendJson(req, res, 201, {
       client_id: clientId,
@@ -935,8 +955,17 @@ export function createOAuthServer({
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "PKCE verification failed." });
         return;
       }
+      let tokens;
+      try {
+        tokens = issueTokens(record.clientId, record.scope || SCOPE);
+      } catch {
+        codes.set(code, record);
+        onLog("OAuth 状态保存失败", "令牌签发");
+        sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
+        return;
+      }
       onLog("OAuth 令牌签发", record.clientId);
-      sendJson(req, res, 200, issueTokens(record.clientId, record.scope || SCOPE));
+      sendJson(req, res, 200, tokens);
       return;
     }
 
@@ -948,8 +977,16 @@ export function createOAuthServer({
       const used = hash ? state.usedRefreshTokens[hash] : undefined;
       if (used) {
         if (used.exp > Date.now() && used.fp === fp) {
-          revokeFamily(used.family);
-          save();
+          const before = snapshotState();
+          try {
+            revokeFamily(used.family);
+            save();
+          } catch {
+            state = before;
+            onLog("OAuth 状态保存失败", "刷新重放吊销");
+            sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
+            return;
+          }
           onLog("OAuth 刷新重放吊销", used.client_id);
           sendJson(req, res, 400, {
             error: "invalid_grant",
@@ -962,8 +999,16 @@ export function createOAuthServer({
       const entry = hash ? state.refreshTokens[hash] : undefined;
       if (!entry || entry.exp <= Date.now() || entry.fp !== fp) {
         if (entry) {
-          delete state.refreshTokens[hash];
-          save();
+          const before = snapshotState();
+          try {
+            delete state.refreshTokens[hash];
+            save();
+          } catch {
+            state = before;
+            onLog("OAuth 状态保存失败", "刷新令牌清理");
+            sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
+            return;
+          }
         }
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "Invalid or expired refresh_token." });
         return;
@@ -972,15 +1017,25 @@ export function createOAuthServer({
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "Client mismatch." });
         return;
       }
-      delete state.refreshTokens[hash];
-      state.usedRefreshTokens[hash] = {
-        client_id: clientId,
-        family: entry.family,
-        exp: entry.exp,
-        fp: entry.fp
-      };
+      const before = snapshotState();
+      let tokens;
+      try {
+        delete state.refreshTokens[hash];
+        state.usedRefreshTokens[hash] = {
+          client_id: clientId,
+          family: entry.family,
+          exp: entry.exp,
+          fp: entry.fp
+        };
+        tokens = issueTokens(clientId, entry.scope || SCOPE, entry.family);
+      } catch {
+        state = before;
+        onLog("OAuth 状态保存失败", "令牌刷新");
+        sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
+        return;
+      }
       onLog("OAuth 令牌刷新", clientId);
-      sendJson(req, res, 200, issueTokens(clientId, entry.scope || SCOPE, entry.family));
+      sendJson(req, res, 200, tokens);
       return;
     }
 

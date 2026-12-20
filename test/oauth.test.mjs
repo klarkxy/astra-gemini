@@ -704,7 +704,8 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
       limited.close();
     }
 
-    // Persistence error logging: when statePath points to a directory (EISDIR), save() logs via onLog without crashing in-memory registration.
+    // Persistence error handling: when statePath points to a directory (EISDIR), save() logs a sanitized
+    // failure and registration fails closed with 500 instead of returning an unpersisted client_id.
     const logged = [];
     const dirAsFile = path.join(tmpBase, "unwritable-dir");
     fs.mkdirSync(dirAsFile);
@@ -721,14 +722,20 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
       { method: "POST", headers: { "content-type": "application/json" }, socket: { remoteAddress: "127.0.0.1" } }
     );
     let capturedStatus = 0;
+    let capturedBody = "";
     const fakeRes = {
       writeHead(s) {
         capturedStatus = s;
       },
-      end() {}
+      end(chunk) {
+        if (chunk) capturedBody += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      }
     };
     await memOAuth.handleRequest(fakeReq, fakeRes, new URL("https://astra.example.com/oauth/register"));
-    assert.equal(capturedStatus, 201);
+    assert.equal(capturedStatus, 500);
+    const capturedJson = JSON.parse(capturedBody);
+    assert.equal(capturedJson.error, "server_error");
+    assert.equal(capturedJson.client_id, undefined);
     assert.equal(logged.some((e) => e.event === "OAuth 状态持久化失败" && e.detail.includes("unwritable-dir")), true);
   } finally {
     server.close();
@@ -768,6 +775,151 @@ test("AUTH_MODE=none stays open and OAuth authorize still fails closed without a
     const denied = await postAuthorize(base, { ...authParams, csrf: page.csrf, password: "anything" });
     assert.equal(denied.status, 401);
     assert.equal(denied.location, null);
+  } finally {
+    server.close();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("OAuth persistence failures fail closed with rollback, and persisted state survives restart", async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-persist-"));
+  const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
+  const clientToken = "persist-client-tok";
+  fs.writeFileSync(path.join(bridgeState, "token.txt"), clientToken, "utf8");
+  const redirectUri = "https://client.example.com/cb";
+  const statePath = path.join(bridgeState, "oauth-state.json");
+  const blockWrites = () => {
+    fs.rmSync(statePath, { recursive: true, force: true });
+    fs.mkdirSync(statePath);
+  };
+  const unblockWrites = () => {
+    fs.rmSync(statePath, { recursive: true, force: true });
+  };
+
+  let server = createBridgeServer({
+    bridgeRoot: bridgeState,
+    nodeId: "oauth-persist",
+    authMode: "bearer",
+    authToken: clientToken,
+    oauthMaxClients: 1
+  });
+  await listenOn(server);
+  let base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // Client A occupies the only slot and is persisted.
+    const regA = await registerClient(base, { client_name: "A", redirect_uris: [redirectUri] });
+    assert.equal(regA.status, 201);
+    const clientA = regA.body.client_id;
+    assert.equal(fs.existsSync(statePath), true);
+
+    // 1. Registration write failure must not evict A, must not return a client_id, and must not leave B in memory.
+    blockWrites();
+    const regB = await registerClient(base, { client_name: "B", redirect_uris: ["https://other.example.com/cb"] });
+    assert.equal(regB.status, 500);
+    assert.equal(regB.body.error, "server_error");
+    assert.equal(regB.body.client_id, undefined);
+    unblockWrites();
+
+    const { verifier, challenge } = pkcePair();
+    const authParams = {
+      client_id: clientA,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "persist"
+    };
+    const page1 = await getAuthorize(base, authParams);
+    assert.equal(page1.status, 200);
+    const auth1 = await postAuthorize(base, { ...authParams, csrf: page1.csrf, password: clientToken });
+    assert.equal(auth1.status, 302);
+    const code1 = new URL(auth1.location).searchParams.get("code");
+    const tokenFields = {
+      grant_type: "authorization_code",
+      code: code1,
+      client_id: clientA,
+      redirect_uri: redirectUri,
+      code_verifier: verifier
+    };
+
+    // 2. Token write failure returns server_error, no tokens, rolls back memory, and keeps the code retryable.
+    blockWrites();
+    const failedToken = await postToken(base, tokenFields);
+    assert.equal(failedToken.status, 500);
+    assert.equal(failedToken.body.error, "server_error");
+    assert.equal(failedToken.body.access_token, undefined);
+    assert.equal(failedToken.body.refresh_token, undefined);
+    unblockWrites();
+
+    const tokenRes = await postToken(base, tokenFields);
+    assert.equal(tokenRes.status, 200);
+    const access1 = tokenRes.body.access_token;
+    const refresh1 = tokenRes.body.refresh_token;
+    assert.ok(access1);
+    assert.ok(refresh1);
+    assert.equal(fs.existsSync(statePath), true);
+    const stateAfterToken = fs.readFileSync(statePath, "utf8");
+    assert.equal(stateAfterToken.includes(access1), false);
+    assert.equal(stateAfterToken.includes(refresh1), false);
+    assert.ok(stateAfterToken.includes(clientA));
+
+    // 3. Restart consistency: persisted client and token work after restart.
+    server.close();
+    server = createBridgeServer({
+      bridgeRoot: bridgeState,
+      nodeId: "oauth-persist",
+      authMode: "bearer",
+      authToken: clientToken,
+      oauthMaxClients: 1
+    });
+    await listenOn(server);
+    base = `http://127.0.0.1:${server.address().port}`;
+    assert.equal((await mcpPost(base, access1)).status, 200);
+    assert.equal((await getAuthorize(base, authParams)).status, 200);
+
+    // 4. Refresh write failure returns server_error and preserves the old refresh token for retry.
+    blockWrites();
+    const failedRefresh = await postToken(base, {
+      grant_type: "refresh_token",
+      client_id: clientA,
+      refresh_token: refresh1
+    });
+    assert.equal(failedRefresh.status, 500);
+    assert.equal(failedRefresh.body.error, "server_error");
+    assert.equal(failedRefresh.body.access_token, undefined);
+    assert.equal(failedRefresh.body.refresh_token, undefined);
+    unblockWrites();
+
+    const refreshed = await postToken(base, {
+      grant_type: "refresh_token",
+      client_id: clientA,
+      refresh_token: refresh1
+    });
+    assert.equal(refreshed.status, 200);
+    assert.ok(refreshed.body.access_token);
+    assert.ok(refreshed.body.refresh_token);
+    assert.notEqual(refreshed.body.refresh_token, refresh1);
+
+    // 5. Restart again: rotated token persisted, consumed refresh token still rejected.
+    server.close();
+    server = createBridgeServer({
+      bridgeRoot: bridgeState,
+      nodeId: "oauth-persist",
+      authMode: "bearer",
+      authToken: clientToken,
+      oauthMaxClients: 1
+    });
+    await listenOn(server);
+    base = `http://127.0.0.1:${server.address().port}`;
+    assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 200);
+    const oldRefreshReplay = await postToken(base, {
+      grant_type: "refresh_token",
+      client_id: clientA,
+      refresh_token: refresh1
+    });
+    assert.equal(oldRefreshReplay.status, 400);
+    assert.equal(oldRefreshReplay.body.error, "invalid_grant");
   } finally {
     server.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
