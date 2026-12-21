@@ -96,7 +96,10 @@ export function retentionPlan(records, verify, reserve = false) {
       record.folders = [];
       continue;
     }
-    const failedPreparation = m.status === "failed" && (m.ready === undefined || m.ready === false) &&
+    // A patch cannot start until ready is durable. Recheck this initial snapshot under the writer lock.
+    const initialPatch = m.kind === "patch" && m.status === "pending" && m.ready === undefined &&
+      m.entries.every(entry => entry.after === undefined);
+    const failedPreparation = (initialPatch || (m.status === "failed" && (m.ready === undefined || m.ready === false))) &&
       m.progress === undefined && m.moving === undefined && !m.recoveryId && !m.retained?.length;
     if (m.progress || m.moving || (m.status !== "completed" && !failedPreparation)) {
       for (const id of [m.progress?.recoveryId, m.moving?.recoveryId, m.recoveryId]) if (id) protectedIds.add(id);
@@ -130,6 +133,7 @@ export function retentionPlan(records, verify, reserve = false) {
     if (folders.isSubsetOf(expected)) {
       record.owned = owned.filter(file => files.has(file));
       record.failedPreparation = failedPreparation;
+      record.initialPatch = initialPatch;
       record.folders = [...folders].sort((a, b) => b.length - a.length);
     }
   }
@@ -142,7 +146,7 @@ export function retentionPlan(records, verify, reserve = false) {
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
     if (!record.owned || protectedIds.has(record.view.backupId)) continue;
-    if (!reserve && !record.deleting && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
+    if (!reserve && !record.deleting && !record.initialPatch && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
         bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
     selected.push(record);
     eligibleBytes += record.bytes;

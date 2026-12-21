@@ -310,3 +310,46 @@ test('staged manifest can be reclaimed after publication fails but unexpected pa
   assert.equal(cleanupBackups(base, backupPage(base).revision).removed, 1);
   assert.deepEqual(fs.readdirSync(path.dirname(dirs[0])), [path.basename(dirs[0])]);
 });
+
+for (const code of ['ENOSPC', 'EDQUOT']) {
+  test(`cleanup after ready and failed writes both hit ${code} preserves ready backups`, t => {
+    const { base, cfg, dirs, file, manifest } = fixture(t, 2);
+    t.mock.restoreAll();
+    const interrupted = JSON.parse(fs.readFileSync(manifest(dirs[1])));
+    interrupted.status = 'pending';
+    assert.equal(interrupted.ready, true);
+    fs.writeFileSync(manifest(dirs[1]), JSON.stringify(interrupted));
+    const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n';
+    const writes = [];
+    const rename = fs.renameSync;
+    const fault = t.mock.method(fs, 'renameSync', (src, dest) => {
+      if (path.basename(dest) === 'manifest.json') {
+        const m = JSON.parse(fs.readFileSync(src));
+        writes.push([m.status, m.ready]);
+        if (writes.length > 1) throw Object.assign(new Error('disk full'), { code });
+      }
+      return rename(src, dest);
+    });
+    const result = applyPatch(base, cfg, { patch });
+    fault.mock.restore();
+    assert.equal(result.ok, false);
+    assert.match(result.error, new RegExp(code));
+    assert.deepEqual(writes, [['pending', undefined], ['pending', true], ['failed', undefined]]);
+    const dir = path.join(path.dirname(dirs[0]), result.backupId);
+    const initial = JSON.parse(fs.readFileSync(manifest(dir)));
+    assert.equal(initial.status, 'pending');
+    assert.equal(initial.ready, undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+    const page = backupPage(base);
+    assert.equal(page.eligible, 1);
+    fs.writeFileSync(manifest(dir), JSON.stringify({ ...initial, ready: true }));
+    assert.throws(() => cleanupBackups(base, page.revision), /刷新/);
+    assert.equal(backupPage(base, 1, true).eligible, 0);
+    fs.writeFileSync(manifest(dir), JSON.stringify(initial));
+    assert.equal(cleanupBackups(base, backupPage(base).revision).removed, 1);
+    assert.equal(fs.existsSync(dir), false);
+    assert.ok(dirs.every(d => fs.existsSync(manifest(d))));
+    assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+    assert.ok(applyPatch(base, cfg, { patch }).ok);
+  });
+}
