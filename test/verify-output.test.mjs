@@ -154,6 +154,37 @@ test("exec_verify includes diagnostic arrays nested under a middle wrapper key",
   assert.deepEqual(JSON.parse(out.result).data.rows, [{ id: 1, path: "a" }, { id: 2, path: "b" }]);
 });
 
+for (const limit of [16, 32]) {
+  test(`exec_verify shares ${limit} bytes between string endpoints`, async t => {
+    const out = await verify(t, `return ["x".repeat(500), "y".repeat(${limit === 16 ? 1 : 500})]`, limit);
+    const pair = JSON.parse(out.result);
+    assert.equal(pair.length, 2);
+    assert.match(pair[0], /x/);
+    assert.match(pair[1], /y/);
+    if (limit === 16) assert.equal(pair[1], "y");
+  });
+}
+
+test("exec_verify shares escaped UTF-8 bytes without splitting endpoint characters", async t => {
+  const out = await verify(t, `return ["🌍".repeat(500), '"'.repeat(500)]`, 21);
+  assert.deepEqual(JSON.parse(out.result), ["🌍", '"']);
+});
+
+for (const limit of [64, 80, 96, 112, 128]) {
+  test(`exec_verify prioritizes nested row endpoints over edge objects at ${limit} bytes`, async t => {
+    const rows = [{ id: 1, path: "src/first.js" }, { id: 2, path: "src/last.js" }];
+    const script = `const edge = { id: "debug", path: "debug/extra", text: "x".repeat(500) };
+      return { a: edge, b: edge, data: { rows: ${JSON.stringify(rows)} }, c: edge, d: edge };`;
+    const out = await verify(t, script, limit);
+    assert.equal(out.truncated, true);
+    const sampled = JSON.parse(out.result).data.rows;
+    assert.deepEqual(sampled.map(row => row.id), [1, 2]);
+    if (Buffer.byteLength(JSON.stringify(JSON.stringify({ data: { rows } }))) <= limit) {
+      assert.deepEqual(sampled, rows);
+    }
+  });
+}
+
 test("exec_verify rolls back rejected array slots at the empty container budget", async t => {
   const out = await verify(t, 'return ["x".repeat(500), "y".repeat(500)]', 4);
   assert.equal(out.truncated, true);

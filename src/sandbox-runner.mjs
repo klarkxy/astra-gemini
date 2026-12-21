@@ -7,14 +7,20 @@ function structuredPreview(value, limit) {
   const container = item => Array.isArray(item) ? [] : Object.create(null);
   const root = container(value);
   const diagnostics = ["id", "path", "url", "file"];
-  const fits = () => jsonBytes(JSON.stringify(root)) <= limit;
+  // Keep endpoint indices stable between passes, but never encode an omitted slot as null.
+  const encode = () => JSON.stringify(root, (_, item) =>
+    Array.isArray(item) && !(0 in item) ? item.slice(1) : item);
+  const fits = () => jsonBytes(encode()) <= limit;
 
-  function visit(source, target, priority, depth) {
+  function visit(source, target, phase, depth, inRows = false) {
+    const priority = phase !== "sample";
     const array = Array.isArray(source);
     const keys = array ? [] : Object.keys(source);
     const edges = keys.length <= 4 ? keys : [keys[0], keys.at(-1), keys[1], keys.at(-2)];
     if (!array && priority) {
-      for (const key of diagnostics) {
+      const fields = phase === "fields" ? diagnostics : inRows ? [phase] : [];
+      for (const key of fields) {
+        if (Object.hasOwn(target, key)) continue;
         const item = source[key];
         if (typeof item !== "string" && typeof item !== "number") continue;
         target[key] = item;
@@ -35,10 +41,27 @@ function structuredPreview(value, limit) {
       if (nested && depth < 4) {
         const child = target[slot] ?? container(item);
         target[slot] = child;
-        visit(item, child, priority, depth + 1);
+        visit(item, child, phase, depth + 1, inRows || array);
         if (Object.keys(child).length) continue;
       } else if (!priority && !Object.hasOwn(target, slot)) {
-        target[slot] = nested ? "…" : typeof item === "string" ? preview(item, Math.max(16, Math.floor(limit / 8))) : item;
+        if (array && typeof item === "string") {
+          target[slot] = "";
+          let available = limit - jsonBytes(encode());
+          if (index === 0 && selected.length === 2 && typeof source.at(-1) === "string") {
+            // Reserve the comma, escaped quotes and a fair share for the other endpoint.
+            const shared = available - 5;
+            available = shared - Math.min(Math.floor(shared / 2), jsonBytes(JSON.stringify(source.at(-1))) - 6);
+          }
+          let size = 0;
+          for (const char of item) {
+            available -= jsonBytes(JSON.stringify(char)) - 6;
+            if (available < 0) break;
+            size += char.length;
+          }
+          target[slot] = item.slice(0, size);
+        } else {
+          target[slot] = nested ? "…" : typeof item === "string" ? preview(item, Math.max(16, Math.floor(limit / 8))) : item;
+        }
         if (fits()) continue;
       } else {
         continue;
@@ -46,16 +69,15 @@ function structuredPreview(value, limit) {
       delete target[slot];
       if (array) target.length = previousLength;
     }
-    if (array && !priority && source.length > 2 && target.length === 2) {
+    if (array && !priority && source.length > 2 && target.length === 2 && 0 in target) {
       target.splice(1, 0, "…");
       if (!fits()) target.splice(1, 1);
     }
   }
 
   // Charge every candidate against the full wrapper, including JSON string escaping.
-  visit(value, root, true, 0);
-  visit(value, root, false, 0);
-  return JSON.stringify(root);
+  for (const phase of ["id", "path", "fields", "sample"]) visit(value, root, phase, 0);
+  return encode();
 }
 
 function formatLogArg(arg) {
