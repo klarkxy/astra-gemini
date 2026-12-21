@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { prepareDataRoot } from "../src/data-root.mjs";
+import { execVerify } from "../src/sdk-loader.mjs";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -45,4 +47,27 @@ test("bundled and user SDKs respect project overrides and global switches", asyn
   assert.deepEqual((await listSdks(data, project)).sdks.map(s => s.name), ["custom"]);
   assert.equal(fs.existsSync(path.join(app, "settings.json")), false);
   assert.deepEqual((await listGlobalSdkCatalog(app)).sdks.map(s => s.name), ["fs_read", "git", "worktree"]);
+});
+
+test("migration drops historical stock Git but keeps a custom SDK and a user override", async t => {
+  const base = fs.mkdtempSync(path.join(repo, ".sdk-migration-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }));
+  const legacy = path.join(base, "legacy");
+  const global = path.join(legacy, "sdks/global");
+  addSdk(legacy, "global/custom.mjs", "custom");
+  addSdk(legacy, "global/npm.mjs", "user npm");
+  const original = fs.readFileSync(path.join(repo, "test/fixtures/git-c653def.mjs.txt"), "utf8");
+  for (const [format, eol] of [["lf", "\n"], ["crlf", "\r\n"]]) {
+    fs.writeFileSync(path.join(global, "git.mjs"), original.replace(/\r?\n/g, eol));
+    const snapshot = () => fs.readdirSync(global).map(name => [name, fs.readFileSync(path.join(global, name))]);
+    const before = snapshot();
+    const data = prepareDataRoot({ env: { ASTRA_BRIDGE_ROOT: path.join(base, format), ASTRA_MIGRATE_FROM: legacy, PORT: "0" } });
+    assert.deepEqual(fs.readdirSync(path.join(data, "sdks/global")).sort(), ["custom.mjs", "npm.mjs"]);
+    const project = { id: "demo", root: base, mode: "direct", sdks: ["git", "npm", "custom"] };
+    const run = await execVerify(data, project, {
+      script: "return [typeof sdk.git.blame, await sdk.custom.title(), await sdk.npm.title()];"
+    });
+    assert.deepEqual(run.result, ["function", "custom", "user npm"]);
+    assert.deepEqual(snapshot(), before);
+  }
 });

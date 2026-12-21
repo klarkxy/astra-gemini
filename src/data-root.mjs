@@ -1,4 +1,5 @@
 import { bundledSdks } from "./bundled-sdks.mjs";
+import { isStockSdk } from "./stock-sdk-history.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -81,9 +82,12 @@ function inventory(root) {
       for (const child of fs.readdirSync(file).sort()) visit(path.join(rel, child));
     } else if (entry.isFile()) {
       if (rel === path.join("sdks", "projects", ".gitkeep")) return;
-      if (path.dirname(rel) === path.join("sdks", "global") && rel.endsWith(".mjs") &&
-          bundledSdks.has(path.basename(rel, ".mjs")) && stat(path.join(program, rel)) &&
-          sameFile(file, path.join(program, rel))) return;
+      if (path.dirname(rel) === path.join("sdks", "global") && rel.endsWith(".mjs")) {
+        const name = path.basename(rel, ".mjs");
+        const current = path.join(program, rel);
+        if (bundledSdks.has(name) && stat(current)?.isFile() &&
+            (isStockSdk(file, name) || (file !== current && sameFile(file, current)))) return;
+      }
       files.push(rel);
     } else throw new Error("迁移遇到链接或特殊文件，请选择普通文件副本");
   }
