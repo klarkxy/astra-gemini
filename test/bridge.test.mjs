@@ -36,7 +36,7 @@ function fillRecentBackups(base, sourceId) {
     const backupId = "other-" + i;
     fs.mkdirSync(path.join(root, backupId));
     fs.writeFileSync(path.join(root, backupId, "manifest.json"), JSON.stringify({
-      ...m, backupId, createdAt: "2099-01-01T00:00:00Z", progress: undefined
+      ...m, backupId, createdAt: "2099-01-01T00:00:00Z", progress: undefined, status: undefined
     }));
   }
 }
@@ -130,7 +130,7 @@ test("rollback: Windows case variants share one backup entry", { skip: process.p
   const applied = applyPatch(base, cfg, { patch });
   assert.equal(applied.ok, true, applied.error);
   assert.equal(read("a"), "C\n");
-  assert.deepEqual(applied.files, ["a"]);
+  assert.deepEqual(applied.files, ["A"]);
   assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
   assert.equal(read("a"), "B\n");
 });
@@ -195,6 +195,7 @@ test("rollback: failed recovery copy stops writes, interrupted restore records p
   const damaged = JSON.parse(saved);
   damaged.entries = damaged.entries.filter(e => e.path !== "a");
   fs.writeFileSync(recoveryPath, JSON.stringify(damaged));
+  assert.throws(() => rollbackBackup(base, cfg, result.recoveryId));
   assert.throws(() => rollback());
   assert.equal(fs.existsSync(file("old")), false);
   fs.writeFileSync(recoveryPath, saved);
@@ -324,6 +325,17 @@ test("rollback: metadata-only empty file participates in conflict detection and 
   assert.equal(read("a"), "C\n");
   assert.equal(rollbackBackup(base, cfg, applied.backupId, blocked.confirmation).ok, true);
   assert.equal(fs.existsSync(file("empty")), false);
+});
+
+test("rollback: Git quoted UTF-8 paths use the decoded filename exactly once", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.writeFileSync(file("中.txt"), "original\n");
+  const patch = '--- "a/\\344\\270\\255.txt"\n+++ "b/\\344\\270\\255.txt"\n@@ -1 +1 @@\n-original\n+edited\n';
+  const result = applyPatch(base, cfg, { patch });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.files, ["中.txt"]);
+  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, true);
+  assert.equal(read("中.txt"), "original\n");
 });
 
 function initTempGitRepo(dir, { largeFile = false } = {}) {

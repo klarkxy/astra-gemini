@@ -79,41 +79,6 @@ export function normalizeExpectedHashes(input) {
   throw new Error("Invalid expectedHashes: expected an array or plain object.");
 }
 
-export function parsePatchPaths(patchText) {
-  const paths = new Map();
-  const lines = patchText.split(/\r?\n/);
-  let removed = 0, added = 0;
-  for (const line of lines) {
-    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
-    if (hunk) {
-      removed = Number(hunk[1] ?? 1);
-      added = Number(hunk[2] ?? 1);
-      continue;
-    }
-    if (removed || added) {
-      const context = line === "" || line.startsWith(" ");
-      if (line.startsWith("-") || context) removed--;
-      if (line.startsWith("+") || context) added--;
-      continue;
-    }
-    if (line.startsWith("--- ") || line.startsWith("+++ ")) {
-      let raw = line.slice(4).trim();
-      const tabIdx = raw.indexOf("\t");
-      if (tabIdx !== -1) raw = raw.slice(0, tabIdx).trim();
-      if (raw === "/dev/null") continue;
-      if (raw.startsWith("a/") || raw.startsWith("b/")) {
-        raw = raw.slice(2);
-      }
-      if (raw) {
-        const rel = normalizeRelPath(raw);
-        const key = process.platform === "win32" ? rel.toLowerCase() : rel;
-        if (!paths.has(key)) paths.set(key, rel);
-      }
-    }
-  }
-  return Array.from(paths.values());
-}
-
 function getBackupRoot(bridgeRoot, projectId) {
   return path.join(bridgeRoot, ".bridge-backup", projectId);
 }
@@ -136,7 +101,12 @@ function fileHash(root, rel) {
   return fs.lstatSync(abs, { throwIfNoEntry: false }) ? hashBuffer(fs.readFileSync(abs)) : null;
 }
 
+function entryDigest(m) {
+  return hashBuffer(JSON.stringify([m.project, m.backupId, m.kind, m.identity, m.entries]));
+}
+
 function save(dir, manifest) {
+  manifest.entryDigest = entryDigest(manifest);
   const temp = path.join(dir, crypto.randomUUID() + ".tmp");
   try {
     fs.writeFileSync(temp, JSON.stringify(manifest, null, 2), { flag: "wx", flush: true });
@@ -209,6 +179,7 @@ function load(dir, project, backupId, listing = false) {
     }
   }
   if (m.status === undefined) return { ...m, progress: undefined, status: "legacy", kind: "patch" };
+  if (m.entryDigest !== entryDigest(m)) throw new Error("备份文件清单不完整");
   if (m.recoveryId !== undefined && (typeof m.recoveryId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(m.recoveryId))) {
     throw new Error("恢复点编号无效");
   }
@@ -371,14 +342,14 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   if (/^(?:rename from|rename to|copy from|copy to|old mode) /m.test(patch)) {
     throw new Error("请将重命名、复制或权限变更拆成普通文件内容补丁");
   }
-  const touchedPaths = parsePatchPaths(patch);
+  const touchedPaths = [];
   // Git also reports metadata-only additions and deletions with no unified headers.
   const stats = spawnSync("git", ["apply", "--numstat", "-z", "-"], {
     cwd: projectCfg.root, input: patch, encoding: "utf8"
   });
   if (stats.status !== 0) return { ok: false, dryRun, files: touchedPaths, error: stats.stderr || "git apply --numstat failed" };
   const key = rel => process.platform === "win32" ? rel.toLowerCase() : rel;
-  const seen = new Set(touchedPaths.map(key));
+  const seen = new Set();
   for (const record of stats.stdout.split("\0")) {
     if (!record) continue;
     const rel = record.replace(/^[^\t]+\t[^\t]+\t/, "");
