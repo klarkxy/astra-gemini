@@ -1,68 +1,61 @@
 import vm from "node:vm";
 import { jsonBytes, preview } from "./verify-preview.mjs";
 
-function sample(value, limit, depth = 0) {
-  const width = Math.max(16, Math.floor(limit / 8));
-  if (typeof value === "string") return preview(value, width);
-  if (!value || typeof value !== "object") return value;
-  if (depth >= 4) return "…";
-  const keys = Object.keys(value);
-  const edges = keys.length <= 4 ? keys : [...keys.slice(0, 2), ...keys.slice(-2)];
-  if (Array.isArray(value)) {
-    const items = edges.map(key => sample(value[key], limit, depth + 1));
-    if (keys.length > 4) items.splice(2, 0, "…");
-    if (jsonBytes(JSON.stringify(items)) <= limit) return items;
+function structuredPreview(value, limit) {
+  // At three bytes even the quoted empty container exceeds the wire budget.
+  if (limit < 4) return "0";
+  const container = item => Array.isArray(item) ? [] : Object.create(null);
+  const root = container(value);
+  const diagnostics = ["id", "path", "url", "file"];
+  const fits = () => jsonBytes(JSON.stringify(root)) <= limit;
 
-    // Reserve both endpoints before spending the shared JSON budget on other fields.
-    const ends = items.length === 1 ? items : [items[0], items.at(-1)];
-    const rows = ends.map(() => Object.create(null));
-    const kept = [...rows];
-    const fits = () => jsonBytes(JSON.stringify(kept)) <= limit;
-    function addField(index, key) {
-      rows[index][key] = ends[index][key];
-      if (!fits()) delete rows[index][key];
-    }
-    for (const key of ["id", "path", "url", "file"]) {
-      ends.forEach((row, index) => {
-        if (row && Object.hasOwn(row, key)) addField(index, key);
-      });
-    }
-    if (!rows.some(row => Object.keys(row).length)) return items;
-    if (items.length > 2) {
-      kept.splice(1, 0, "…");
-      if (!fits()) kept.splice(1, 1);
-    }
-    ends.forEach((row, index) => {
-      if (row && typeof row === "object" && !Array.isArray(row)) {
-        for (const key of Object.keys(row)) {
-          if (!Object.hasOwn(rows[index], key)) addField(index, key);
-        }
-      } else {
-        const position = index ? kept.length - 1 : 0;
-        kept[position] = row;
-        if (!fits()) kept[position] = rows[index];
+  function visit(source, target, priority, depth) {
+    const array = Array.isArray(source);
+    const keys = array ? [] : Object.keys(source);
+    const edges = keys.length <= 4 ? keys : [keys[0], keys.at(-1), keys[1], keys.at(-2)];
+    if (!array && priority) {
+      for (const key of diagnostics) {
+        const item = source[key];
+        if (typeof item !== "string" && typeof item !== "number") continue;
+        target[key] = item;
+        if (!fits()) delete target[key];
       }
-    });
-    return kept;
+    }
+    const selected = array ? (source.length > 1 ? [0, source.length - 1] : [...source.keys()]) : edges;
+    if (priority && !array && keys.length > 4) {
+      for (const key of keys.slice(2, -2)) {
+        if (source[key] && typeof source[key] === "object") selected.push(key);
+      }
+    }
+    for (const [index, key] of selected.entries()) {
+      const slot = array ? index : key;
+      const previousLength = target.length;
+      const item = source[key];
+      const nested = item && typeof item === "object";
+      if (nested && depth < 4) {
+        const child = target[slot] ?? container(item);
+        target[slot] = child;
+        visit(item, child, priority, depth + 1);
+        if (Object.keys(child).length) continue;
+      } else if (!priority && !Object.hasOwn(target, slot)) {
+        target[slot] = nested ? "…" : typeof item === "string" ? preview(item, Math.max(16, Math.floor(limit / 8))) : item;
+        if (fits()) continue;
+      } else {
+        continue;
+      }
+      delete target[slot];
+      if (array) target.length = previousLength;
+    }
+    if (array && !priority && source.length > 2 && target.length === 2) {
+      target.splice(1, 0, "…");
+      if (!fits()) target.splice(1, 1);
+    }
   }
-  const kept = Object.create(null);
-  function tryKeep(key, item) {
-    kept[key] = item;
-    // The structured preview itself travels as a JSON string.
-    if (jsonBytes(JSON.stringify(kept)) > limit) delete kept[key];
-  }
-  for (const key of ["id", "path", "url", "file"]) {
-    if (!Object.hasOwn(value, key)) continue;
-    const item = value[key];
-    if (typeof item === "string" || typeof item === "number") tryKeep(key, item);
-  }
-  if (!Object.keys(kept).length) {
-    return Object.fromEntries(edges.map(key => [key, sample(value[key], limit, depth + 1)]));
-  }
-  for (const key of edges) {
-    if (!Object.hasOwn(kept, key)) tryKeep(key, sample(value[key], limit, depth + 1));
-  }
-  return kept;
+
+  // Charge every candidate against the full wrapper, including JSON string escaping.
+  visit(value, root, true, 0);
+  visit(value, root, false, 0);
+  return JSON.stringify(root);
 }
 
 function formatLogArg(arg) {
@@ -177,8 +170,7 @@ async function run({ script, maxOutputBytes = 8192, sdkShape = {} }) {
     if (Buffer.byteLength(json) > limit) {
       truncated = true;
       if (serializedResult && typeof serializedResult === "object") {
-        const compact = JSON.stringify(sample(serializedResult, limit));
-        serializedResult = preview(compact, limit);
+        serializedResult = structuredPreview(serializedResult, limit);
       } else {
         serializedResult = preview(typeof serializedResult === "string" ? serializedResult : json, limit);
       }

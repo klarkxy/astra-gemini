@@ -132,6 +132,42 @@ test("exec_verify preserves complete array endpoints with two large fields per r
   assert.equal((await verify(t, script, 128)).result, out.result);
 });
 
+test("exec_verify budgets wrapped rows and debug fields together at 128 bytes", async t => {
+  const script = `const big = "中".repeat(500);
+    const rows = Array.from({ length: 100 }, (_, i) => ({ a: big, id: "ID-" + i, path: 'src/"' + i, b: big }));
+    return { debugA: big, rows, debugB: big };`;
+  const out = await verify(t, script, 128);
+  assert.equal(out.truncated, true);
+  const { rows } = JSON.parse(out.result);
+  assert.equal(rows[0].id, "ID-0");
+  assert.equal(rows[0].path, 'src/"0');
+  assert.equal(rows.at(-1).id, "ID-99");
+  assert.equal(rows.at(-1).path, 'src/"99');
+  assert.equal((await verify(t, script, 128)).result, out.result);
+});
+
+test("exec_verify includes diagnostic arrays nested under a middle wrapper key", async t => {
+  const out = await verify(t, `const big = "x".repeat(500);
+    const rows = [{ id: 1, path: "a" }, { id: 2, path: "b" }];
+    return { a: big, b: big, data: { rows }, c: big, d: big };`, 128);
+  assert.equal(out.truncated, true);
+  assert.deepEqual(JSON.parse(out.result).data.rows, [{ id: 1, path: "a" }, { id: 2, path: "b" }]);
+});
+
+test("exec_verify rolls back rejected array slots at the empty container budget", async t => {
+  const out = await verify(t, 'return ["x".repeat(500), "y".repeat(500)]', 4);
+  assert.equal(out.truncated, true);
+  assert.deepEqual(JSON.parse(out.result), []);
+});
+
+test("nested previews remain parseable when even one field exceeds the budget", async t => {
+  for (const limit of [3, 16, 64]) {
+    const out = await verify(t, 'return { nested: [{ text: "🌍".repeat(200) }], more: "x".repeat(100) }', limit);
+    assert.equal(out.truncated, true);
+    assert.doesNotThrow(() => JSON.parse(out.result));
+  }
+});
+
 test("exec_verify skips an oversized middle ID to retain a short path", async t => {
   const out = await verify(t, 'return { a: 1, b: 2, id: "x".repeat(500), path: "src/a", c: 3, d: 4 }', 40);
   assert.equal(out.truncated, true);
