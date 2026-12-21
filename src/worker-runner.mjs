@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SANDBOX_PATH = path.join(__dirname, "sandbox-runner.mjs");
+const PREVIEW_PATH = path.join(__dirname, "verify-preview.mjs");
 
 async function readStdin() {
   const chunks = [];
@@ -144,7 +145,7 @@ async function main() {
 
     const child = spawn(
       process.execPath,
-      ["--permission", `--allow-fs-read=${SANDBOX_PATH}`, SANDBOX_PATH],
+      ["--permission", `--allow-fs-read=${SANDBOX_PATH}`, `--allow-fs-read=${PREVIEW_PATH}`, SANDBOX_PATH],
       {
         cwd: projectCfg?.root || bridgeRoot,
         env: sandboxEnv,

@@ -20,6 +20,25 @@ async function verify(t, script, maxOutputBytes = 128) {
   return output;
 }
 
+for (const outer of [false, true]) {
+  test(`exec_verify caps ${outer ? "outer worker" : "sandbox"} timeout errors at 16 JSON bytes`, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "astra-timeout-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const dir = path.join(root, "sdks", "global");
+    fs.mkdirSync(dir, { recursive: true });
+    const stalled = "await new Promise(resolve => setTimeout(resolve, 30000));";
+    fs.writeFileSync(path.join(dir, "demo.mjs"), outer ? stalled : "export const createSdk = () => ({});");
+    const out = await execVerify(root, { root, mode: "direct", sdks: ["demo"] }, {
+      script: outer ? "return 1;" : stalled, timeoutMs: 1000, maxOutputBytes: 16
+    });
+    assert.equal(out.ok, false);
+    assert.equal(out.timedOut, true);
+    assert.equal(out.truncated, true);
+    assert.ok(out.error.length > 0);
+    assert.ok(Buffer.byteLength(JSON.stringify(out.error)) <= 16);
+  });
+}
+
 test("exec_verify preserves small JSON values and console formatting at the byte limit", async t => {
   const expected = { path: "目录/🌍", id: 7, data: [false, null] };
   const out = await verify(t, `

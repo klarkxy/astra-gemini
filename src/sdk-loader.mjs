@@ -2,6 +2,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { projectPermissions } from "./registry.mjs";
+import { preview } from "./verify-preview.mjs";
 import { loadSettings } from "./settings.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -121,16 +122,22 @@ export async function execVerify(bridgeRoot, projectCfg, opts = {}) {
   }
   const settings = loadSettings(bridgeRoot);
   const clampedTimeout = Math.max(1000, Math.min(Number(timeoutMs) || 30_000, 120_000));
-  return runWorker(
+  const limit = Number.isFinite(maxOutputBytes) ? Math.max(3, Math.floor(maxOutputBytes)) : 8192;
+  const output = await runWorker(
     {
       action: "exec",
       bridgeRoot,
       projectCfg,
       globalSdkEnabled: settings.globalSdkEnabled,
       script,
-      maxOutputBytes,
+      maxOutputBytes: limit,
       timeoutMs: clampedTimeout
     },
     { cwd: projectCfg.root, timeoutMs: clampedTimeout + 5_000, timeoutCapMs: 125_000 }
   );
+  if (typeof output.error === "string") {
+    const error = preview(output.error, limit);
+    if (error !== output.error) return { ...output, error, truncated: true };
+  }
+  return output;
 }
