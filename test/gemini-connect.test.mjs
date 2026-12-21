@@ -577,3 +577,12 @@ test("private stages ignore self-checks and RPC errors, redact inputs and reset 
   await change("https://new.example.com");
   assert.deepEqual((await status()).geminiStages, { reachable: false, initialized: false, discovered: false, called: false });
 });
+
+test("console applies status while remote hangs and accepts mixed-case HTTPS", async () => {
+  const { pollStatus, httpsAddress } = await import("../web/src/lib/poll.ts");
+  const api = { status: async () => "updated", remote: () => new Promise(() => {}) };
+  assert.equal(await pollStatus(api, () => assert.fail("unexpected remote result")), "updated");
+  assert.equal(httpsAddress("HtTpS://example.com/mcp/AbC"), "https://example.com/mcp/AbC");
+  assert.equal(httpsAddress("http://example.com/mcp/AbC"), null);
+  assert.equal(httpsAddress("https://"), null);
+});

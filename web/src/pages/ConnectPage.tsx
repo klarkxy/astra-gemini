@@ -1,3 +1,4 @@
+import { httpsAddress } from "../lib/poll";
 import { useState } from "react";
 import { toast } from "sonner";
 import { adminKeyRemembered, api, setAdminKey } from "@/lib/api";
@@ -85,8 +86,8 @@ export function ConnectPage() {
   );
   const { mcpPathEnabled, publicGeminiMcpUrl, geminiUnavailableReason } = status;
   const stages = updatingGemini || error ? null : status.geminiStages;
-  const geminiMcpUrl = mcpPathEnabled && stages?.reachable && !geminiUnavailableReason &&
-    publicGeminiMcpUrl?.startsWith("https://") ? publicGeminiMcpUrl : null;
+  const geminiMcpUrl = mcpPathEnabled && stages?.reachable && !geminiUnavailableReason
+    ? httpsAddress(publicGeminiMcpUrl) : null;
   const rotatingRow = SECRET_ROWS.find((r) => r.kind === rotating);
 
   async function doRotate() {

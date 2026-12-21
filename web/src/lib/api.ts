@@ -57,12 +57,13 @@ function clearAdminKey() {
   }
 }
 
-async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function req<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const adminKey = getAdminKey();
   let res: Response;
   try {
     res = await fetch(url, {
       method,
+      signal,
       headers: {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(adminKey ? { "X-Astra-Admin": adminKey } : {})
@@ -80,9 +81,9 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
-  status: () => req<StatusResponse>("GET", "/api/status"),
+  status: () => req<StatusResponse>("GET", "/api/status", undefined, AbortSignal.timeout(10000)),
   env: () => req<{ ok: boolean; env: Record<string, EnvItem> }>("GET", "/api/env"),
-  remote: () => req<RemoteStatus>("GET", "/api/remote"),
+  remote: () => req<RemoteStatus>("GET", "/api/remote", undefined, AbortSignal.timeout(10000)),
   toggleSdk: (name: string, enabled: boolean) =>
     req<ApiResult>("POST", "/api/sdks/toggle", { name, enabled }),
   saveProject: (body: {

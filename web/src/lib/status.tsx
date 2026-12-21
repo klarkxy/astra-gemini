@@ -1,3 +1,4 @@
+import { pollStatus } from "./poll";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type ApiResult } from "./api";
 import type { PageId, RemoteStatus, StatusResponse } from "./types";
@@ -28,7 +29,9 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     const id = ++request.current;
     active.current = true;
-    const [s, r] = await Promise.all([api.status(), api.remote()]);
+    const s = await pollStatus(api, r => {
+      if (id === request.current && r?.address) setRemote(r);
+    });
     if (id !== request.current) return;
     active.current = false;
     if (!saves.current) setUpdatingGemini(false);
@@ -43,7 +46,6 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     } else {
       setError(s?.error || "状态获取失败");
     }
-    if (r && r.address) setRemote(r);
   }, []);
 
   async function updateGemini(save: () => Promise<ApiResult>) {
