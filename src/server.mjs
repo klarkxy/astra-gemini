@@ -1076,7 +1076,7 @@ export function createBridgeServer(options = {}) {
         }
 
         if (req.method === "POST" && url.pathname === "/api/tunnel/start") {
-          const resStart = tunnel.start();
+          const resStart = await tunnel.start();
           recordLog("隧道启动", resStart.ok ? "正在拉起 cloudflared" : resStart.error);
           sendJson(req, res, 200, resStart);
           return;

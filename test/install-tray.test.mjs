@@ -54,7 +54,7 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
 
     // Keep the real event and WinForms loop. Replace the browser with a fresh HTTP client.
     const tray = fs.readFileSync("tray.ps1", "utf8");
-    const startup = tray.slice(0, tray.indexOf("function New-StatusIcon"))
+    const startup = tray
       .replace("AstraGeminiTrayOpen", "AstraTest" + path.basename(base))
       .replace('$DataRoot = &', '[IO.File]::AppendAllText((Join-Path $fixture "initializations"), "1"); $DataRoot = &')
       .replace("$Port = 3939", "$Port = " + port)
@@ -62,6 +62,7 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
 $fixture = Split-Path -Parent $PSScriptRoot
 $env:LOCALAPPDATA = Join-Path $fixture 'local'
 function Start-Process([string]$url) {
+  if ($Layout -eq 'installed' -and !$ExplicitRoot -and !(Test-Path (Join-Path $fixture 'warning'))) { throw 'browser unavailable' }
   $uri = [Uri]$url
   if ($uri.AbsolutePath -ne '/ui' -or -not $uri.Fragment.StartsWith('#k=')) { throw 'missing login handoff' }
   $headers = @{ 'X-Astra-Admin' = $uri.Fragment.Substring(3) }
@@ -69,25 +70,21 @@ function Start-Process([string]$url) {
   [IO.File]::AppendAllText((Join-Path $fixture 'opened'), "$PID $($response.StatusCode)" + [Environment]::NewLine)
 }
 if ($Layout)`)
-      .replace('[System.Windows.Forms.MessageBox]::Show($failure.Exception.Message, "Astra Gemini") | Out-Null', 'throw $failure');
-    assert.ok(startup.includes("$openTimer.Add_Tick"));
-    fs.writeFileSync(path.join(app, "tray.ps1"), startup +
-      tray.slice(tray.indexOf("function Start-Bridge {"), tray.indexOf("$menu = New-Object")) + `
-function Update-TrayUi {}
-Start-Bridge
-try {
-[IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
-[IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
-$deadline = [DateTime]::UtcNow.AddSeconds(30)
-$openTimer.Add_Tick({
-  if ((Test-Path -LiteralPath (Join-Path $fixture 'stop')) -or [DateTime]::UtcNow -gt $deadline) {
-    [System.Windows.Forms.Application]::ExitThread()
-  }
-})
-$openTimer.Start()
-[System.Windows.Forms.Application]::Run()
-} finally { Stop-Bridge }
-`);
+      .replace('[System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null',
+        '[IO.File]::WriteAllText((Join-Path $fixture "warning"), $message)')
+      .replace('$notify.Visible = $true', '$notify.Visible = $false')
+      .replace(/^  +\$notify.ShowBalloonTip.*$/gm, '')
+      .replace('  $openTimer.Start()', `
+  [IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
+  [IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  $openTimer.Add_Tick({
+    if ((Test-Path -LiteralPath (Join-Path $fixture 'stop')) -or [DateTime]::UtcNow -gt $deadline) {
+      [System.Windows.Forms.Application]::ExitThread()
+    }
+  })
+  $openTimer.Start()`);
+    fs.writeFileSync(path.join(app, "tray.ps1"), startup);
     const link = path.join(base, "Astra Gemini.lnk");
     assert.ok(fs.existsSync(link));
     const launch = env => promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
@@ -116,6 +113,14 @@ $openTimer.Start()
       const pid = await Promise.race([waitFor("owner"), owner.then(() => assert.fail("tray exited before initialization"))]);
       assert.equal(read("roots"), expected);
       assert.equal((await fetch(`http://127.0.0.1:${port}/api/status`)).status, 401);
+      assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+      if (mode === "installed") {
+        assert.match(read("warning"), /浏览器/);
+        assert.ok(!fs.existsSync(path.join(base, "opened")));
+      } else {
+        assert.equal(read("opened"), pid + " 200");
+        fs.unlinkSync(path.join(base, "opened"));
+      }
       if (mode === "installed" || mode === "explicit") {
         const alternate = path.join(base, "unused");
         await launch({ ...clean, ASTRA_BRIDGE_ROOT: alternate, ASTRA_MIGRATE_FROM: alternate });

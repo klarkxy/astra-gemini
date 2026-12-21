@@ -43,11 +43,11 @@ function Open-BridgeConsole {
   $currentAdminKey = Get-OrCreateToken "admin-key.txt"
   Wait-BridgeReady $script:service.Process $Port $script:service.LaunchId 2000
   try { Start-Process "$UiUrl#k=$currentAdminKey" }
-  catch { throw "无法打开控制台。请设置默认浏览器后重试。" }
+  catch { Show-BridgeError "无法打开控制台。请设置默认浏览器后双击托盘图标重试。" }
 }
 
-function Show-BridgeError($failure) {
-  [System.Windows.Forms.MessageBox]::Show($failure.Exception.Message, "Astra Gemini") | Out-Null
+function Show-BridgeError([string]$message) {
+  [System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null
 }
 
 $createdNew = $false
@@ -76,7 +76,7 @@ try {
     else { [IO.File]::WriteAllText($projectsFile, "{}") }
   }
 } catch {
-  Show-BridgeError $_
+  Show-BridgeError $_.Exception.Message
   $openRequest.Dispose()
   exit 1
 }
@@ -84,7 +84,7 @@ try {
 $openTimer = New-Object System.Windows.Forms.Timer
 $openTimer.Interval = 250
 $openTimer.Add_Tick({
-  if ($openRequest.WaitOne(0)) { try { Open-BridgeConsole } catch { Show-BridgeError $_ } }
+  if ($openRequest.WaitOne(0)) { try { Open-BridgeConsole } catch { Show-BridgeError $_.Exception.Message } }
 })
 
 function New-StatusIcon([bool]$running) {
@@ -157,11 +157,11 @@ function Update-TrayUi {
   $itemToggle.Text = if ($running) { "停止服务" } else { "启动服务" }
 }
 
-$itemOpen.Add_Click({ try { Open-BridgeConsole } catch { Show-BridgeError $_ } })
+$itemOpen.Add_Click({ try { Open-BridgeConsole } catch { Show-BridgeError $_.Exception.Message } })
 $itemToggle.Add_Click({
   try {
     if ($script:service -and -not $script:service.Process.HasExited) { Stop-Bridge } else { Start-Bridge }
-  } catch { Show-BridgeError $_ }
+  } catch { Show-BridgeError $_.Exception.Message }
 })
 $itemCopyUrl.Add_Click({
   [System.Windows.Forms.Clipboard]::SetText($McpUrl)
@@ -181,7 +181,7 @@ $itemExit.Add_Click({
 })
 
 $notify.ContextMenuStrip = $menu
-$notify.Add_DoubleClick({ try { Open-BridgeConsole } catch { Show-BridgeError $_ } })
+$notify.Add_DoubleClick({ try { Open-BridgeConsole } catch { Show-BridgeError $_.Exception.Message } })
 
 try {
   Start-Bridge
@@ -195,7 +195,7 @@ try {
   [System.Windows.Forms.Application]::Run()
 } catch {
   Stop-Bridge
-  Show-BridgeError $_
+  Show-BridgeError $_.Exception.Message
   exit 1
 } finally {
   Stop-Bridge

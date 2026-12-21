@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 
 const QUIC_FAILURE_RE = /failed to dial (?:a )?quic|quic:\s*timeout|no recent network activity|udp.*blocked/i;
 const QUICK_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
@@ -40,6 +40,7 @@ function formatTunnelExitError(code, tail, isNamed = false) {
 export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, deps = {}) {
   const {
     spawnFn = spawn,
+    execFileFn = execFile,
     fetchFn = globalThis.fetch,
     onLog = null,
     probeIntervalMs = 1500,
@@ -47,6 +48,7 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
     maxProbeAttempts = 6
   } = deps;
 
+  let pending = null;
   let child = null;
   let publicUrl = null;
   let lastError = null;
@@ -85,6 +87,8 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
   function stop() {
     runGeneration += 1;
     intentionalStop = true;
+    pending?.controller.abort();
+    pending = null;
     cancelProbe();
     if (child) {
       const proc = child;
@@ -161,6 +165,15 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
   }
 
   function launchTunnel(protocolOverride = "") {
+    const controller = new AbortController();
+    const result = startProcess(protocolOverride, controller.signal).finally(() => {
+      if (pending?.controller === controller) pending = null;
+    });
+    pending = { controller, result };
+    return result;
+  }
+
+  async function startProcess(protocolOverride, signal) {
     runGeneration += 1;
     const gen = runGeneration;
     cancelProbe();
@@ -197,11 +210,23 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
       : ["tunnel", "--no-autoupdate", ...(protoArg ? ["--protocol", protoArg] : []), "--url", `http://127.0.0.1:${localPort}`];
 
     const executable = tunnelExecutable();
-    if (spawnFn === spawn && !probe(executable).available) {
-      lastError = process.env.ASTRA_CLOUDFLARED
-        ? "cloudflared 不可用，请重新解压完整发行包或修复安装。"
-        : "请安装 cloudflared，确认 cloudflared --version 可用后重启服务。";
-      return { ok: false, running: false, error: lastError };
+    if (spawnFn === spawn) {
+      try {
+        await new Promise((resolve, reject) => {
+          execFileFn(executable, ["--version"], {
+            windowsHide: true, timeout: 5000, killSignal: "SIGKILL", signal
+          }, error => error ? reject(error) : resolve());
+        });
+      } catch (error) {
+        if (gen !== runGeneration) return { ok: false, running: false, error: "隧道启动已取消" };
+        lastError = error.killed
+          ? "cloudflared 版本检查超时，请检查程序或修复安装后重试。"
+          : process.env.ASTRA_CLOUDFLARED
+            ? "cloudflared 不可用，请重新解压完整发行包或修复安装。"
+            : "请安装 cloudflared，确认 cloudflared --version 可用后重启服务。";
+        return { ok: false, running: false, error: lastError };
+      }
+      if (gen !== runGeneration) return { ok: false, running: false, error: "隧道启动已取消" };
     }
     let proc;
     try {
@@ -287,7 +312,8 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
     return { ok: true, running: true, publicUrl };
   }
 
-  function start() {
+  async function start() {
+    if (pending) return pending.result;
     if (child) {
       return { ok: true, running: true, publicUrl };
     }
