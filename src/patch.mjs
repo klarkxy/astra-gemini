@@ -226,57 +226,80 @@ function previewInputs(root, paths) {
   return { name: 'preview-' + crypto.randomUUID(), attributes: [...attributes] };
 }
 
-// Interrupted Git writes have no output hashes yet. Reproduce them from verified
-// inputs in a private directory, never by applying a patch to the user's project.
-function rebuildPreview(dir, manifest) {
-  const { name, attributes, patch } = manifest.preview;
-  const inputs = [
-    ...manifest.entries.filter(e => e.before !== null).map(e => [e.path, e.before, 'files']),
-    ...attributes.map(([rel, hash]) => [rel, hash, name])
-  ];
-  const base = path.resolve(dir, '../../..');
-  const bytes = inputs.reduce((sum, [rel, , source]) => {
-    checkBackupPath(rel);
-    return sum + patchBytes(resolveSafePath(dir, source + '/' + rel));
-  }, 0);
-  checkSpace(base, bytes * 2 + Buffer.byteLength(patch), base, []);
-  const work = path.join(base, 'preview-' + crypto.randomUUID());
-  fs.mkdirSync(work, { mode: 0o700 });
-  const outputs = new Map();
-  try {
-    for (const [rel, hash, source] of inputs) {
-      if (fileHash(dir, source + '/' + rel) !== hash) throw new Error('预演输入已变化');
-      const dest = resolveSafePath(work, rel);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(path.join(dir, source, rel), dest, fs.constants.COPYFILE_EXCL);
+// Recovery must work with only enough free space for a deletion receipt. Parse
+// unified hunks without invoking Git or materializing another working tree.
+function previewHunks(patch) {
+  const lines = patch.split('\n');
+  const changes = new Map();
+  let hunks;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
+      const target = lines[++i].slice(4).split('\t')[0];
+      const rel = target.slice(target.indexOf('/') + 1);
+      hunks = [];
+      if (target !== '/dev/null') {
+        if (changes.has(rel)) throw new Error('预演目标重复');
+        changes.set(rel, hunks);
+      }
+      continue;
     }
-    const result = spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '--no-index', '--whitespace=nowarn', '-'], {
-      cwd: work, input: patch, env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(work) }
-    });
-    if (result.status !== 0) throw new Error('无法验证中断的预演');
-    for (const e of manifest.entries) outputs.set(e.path, fileHash(work, e.path));
-    return outputs;
-  } finally {
-    // This directory was created exclusively for this invocation. Never recursively
-    // remove a recovered preview or any unexpected entries in the replay directory.
-    const replay = { preview: { name: path.basename(work), attributes },
-      entries: manifest.entries.map(e => ({ path: e.path, before: e.before, after: outputs.get(e.path) })) };
-    removePreview(base, replay);
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(lines[i]);
+    if (!match || !hunks) continue;
+    let removed = Number(match[2] ?? 1), added = Number(match[4] ?? 1);
+    const hunk = { start: Number(match[1]) - (removed ? 1 : 0), old: [], next: [] };
+    while (removed || added) {
+      const line = lines[++i];
+      const op = line?.[0] ?? ' ';
+      if (line === undefined || ![' ', '+', '-'].includes(op)) throw new Error('预演差异不完整');
+      const noLF = lines[i + 1]?.startsWith('\\ ');
+      const text = line.slice(1) + (noLF ? '' : '\n');
+      if (noLF) i++;
+      if (op !== '+') { hunk.old.push(text); removed--; }
+      if (op !== '-') { hunk.next.push(text); added--; }
+      if (removed < 0 || added < 0) throw new Error('预演行数不符');
+    }
+    hunks.push(hunk);
   }
+  return changes;
+}
+
+function expectedPreviewHash(dir, rel, before, hunks) {
+  if (!hunks?.length || fileHash(dir, 'files/' + rel) !== before) return null;
+  const source = before === null ? Buffer.alloc(0) : fs.readFileSync(path.join(dir, 'files', rel));
+  if (before !== null && hashBuffer(source) !== before) return null;
+  const hash = crypto.createHash('sha256');
+  let offset = 0, line = 0;
+  for (const hunk of hunks) {
+    if (hunk.start < line) return null;
+    const start = offset;
+    while (line < hunk.start) {
+      const lf = source.indexOf(10, offset);
+      if (lf < 0) return null;
+      offset = lf + 1;
+      line++;
+    }
+    hash.update(source.subarray(start, offset));
+    const original = Buffer.from(hunk.old.join(''));
+    if (!source.subarray(offset, offset + original.length).equals(original)) return null;
+    offset += original.length;
+    line += hunk.old.length;
+    hash.update(hunk.next.join(''));
+  }
+  return hash.update(source.subarray(offset)).digest('hex');
 }
 
 function previewFiles(dir, manifest) {
   const { name, attributes } = manifest.preview;
   if (!/^preview-[a-f0-9-]{36}$/.test(name)) throw new Error('预演目录无效');
   const inputs = [...manifest.entries, ...attributes.map(([path, before]) => ({ path, before }))];
-  let rebuilt;
+  let changes;
   return inputs.map(({ path: rel, before, after }) => {
     checkBackupPath(rel);
     const current = fileHash(dir, name + '/' + rel);
     if (current !== null && current !== before && current !== after) {
       if (after !== undefined || !manifest.preview.patch || manifest.ready !== undefined) throw new Error('预演文件已变化，请保留原件');
-      rebuilt ??= rebuildPreview(dir, manifest);
-      if (current !== rebuilt.get(rel)) throw new Error('预演文件已变化，请保留原件');
+      changes ??= previewHunks(manifest.preview.patch);
+      if (current !== expectedPreviewHash(dir, rel, before, changes.get(rel))) throw new Error('预演文件已变化，请保留原件');
     }
     return path.join(dir, name, rel);
   });

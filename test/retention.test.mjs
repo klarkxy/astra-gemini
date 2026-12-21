@@ -838,9 +838,10 @@ test('preview snapshot ENOSPC after the initial manifest still permits cleanup',
   assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
 });
 
-for (const modified of [false, true]) test(`Git preview exits before output hashes are saved (modified=${modified})`, t => {
+function interruptedPreview(t, patch = previewPatch, setup = () => {}) {
   const f = fixture(t, 1);
   t.mock.restoreAll();
+  setup(f);
   const originalBytes = backupPage(f.base).bytes;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import cp from 'node:child_process';
@@ -859,10 +860,18 @@ for (const modified of [false, true]) test(`Git preview exits before output hash
     syncBuiltinESMExports();
     const { applyPatch } = await import('./src/patch.mjs');
     applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] });
-  `, f.base, JSON.stringify(f.cfg), previewPatch], { encoding: 'utf8' });
+  `, f.base, JSON.stringify(f.cfg), patch], { encoding: 'utf8' });
   assert.equal(child.status, 77, child.stderr);
   fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  const roots = fs.readdirSync(f.base);
+  const low = t.mock.method(fs, 'statfsSync', () => ({ bsize: 1, bavail: 4096 }));
+  const copy = t.mock.method(fs, 'copyFileSync', () => { throw new Error('no replay space'); });
+  return { f, roots, low, copy, originalBytes };
+}
+
+for (const modified of [false, true]) test(`Git preview exits before output hashes are saved (modified=${modified})`, t => {
+  const { f, roots, low, copy, originalBytes } = interruptedPreview(t);
   const page = backupPage(f.base);
   assert.equal(page.eligible, 1);
   const parent = path.dirname(f.dirs[0]);
@@ -890,5 +899,59 @@ for (const modified of [false, true]) test(`Git preview exits before output hash
   assert.equal(page.eligibleBytes, page.bytes - originalBytes);
   assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
   assert.equal(backupPage(f.base).bytes, originalBytes);
+  assert.deepEqual(fs.readdirSync(f.base), roots);
+  assert.equal(copy.mock.callCount(), 0);
+  low.mock.restore();
+  copy.mock.restore();
   assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
+});
+
+test('low-space cleanup resumes after receipt publication without creating replay scratch', t => {
+  const { f, roots, copy, originalBytes } = interruptedPreview(t);
+  const page = backupPage(f.base);
+  const unlink = fs.unlinkSync;
+  const fault = t.mock.method(fs, 'unlinkSync', name => {
+    if (name.includes('.deleting-') && name.includes('preview-')) {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    }
+    return unlink(name);
+  });
+  assert.throws(() => cleanupBackups(f.base, page.revision), { code: 'EACCES' });
+  fault.mock.restore();
+  assert.deepEqual(fs.readdirSync(f.base), roots);
+  const retry = backupPage(f.base);
+  assert.equal(retry.eligible, 1);
+  assert.equal(cleanupBackups(f.base, retry.revision).removed, 1);
+  assert.equal(backupPage(f.base).bytes, originalBytes);
+  assert.deepEqual(fs.readdirSync(f.base), roots);
+  assert.equal(copy.mock.callCount(), 0);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+});
+
+test('low-space verification covers multiple targets and an added file without a final newline', t => {
+  const patch = previewPatch + '--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n\\ No newline at end of file\n';
+  const { f, roots, copy, originalBytes } = interruptedPreview(t, patch);
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(backupPage(f.base).bytes, originalBytes);
+  assert.deepEqual(fs.readdirSync(f.base), roots);
+  assert.equal(copy.mock.callCount(), 0);
+  assert.equal(fs.existsSync(path.join(f.cfg.root, 'new.txt')), false);
+});
+
+test('low-space verification hashes unchanged ranges between multiple hunks', t => {
+  const patch = previewPatch + '--- a/multi\n+++ b/multi\n@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n@@ -5,2 +5,2 @@\n five\n-six\n+SIX\n';
+  const source = 'one\ntwo\nthree\nfour\nfive\nsix\n';
+  const { f, copy } = interruptedPreview(t, patch, f => fs.writeFileSync(path.join(f.cfg.root, 'multi'), source));
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  const parent = path.dirname(f.dirs[0]);
+  const dir = path.join(parent, fs.readdirSync(parent).find(id => id !== f.id));
+  const output = path.join(dir, JSON.parse(fs.readFileSync(f.manifest(dir))).preview.name, 'multi');
+  fs.writeFileSync(output, 'ONE\ntwo\nTHREE\nfour\nfive\nSIX\n');
+  assert.throws(() => cleanupBackups(f.base, page.revision));
+  assert.equal(backupPage(f.base).eligible, 0);
+  assert.equal(fs.readFileSync(path.join(f.cfg.root, 'multi'), 'utf8'), source);
+  assert.equal(copy.mock.callCount(), 0);
 });
