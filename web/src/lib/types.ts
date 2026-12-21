@@ -43,13 +43,27 @@ export interface RollbackResult extends RollbackProgress {
 }
 
 export interface BackupInfo extends RollbackProgress {
-  status: "pending" | "completed" | "failed" | "legacy" | "corrupt";
+  status: "pending" | "completed" | "failed" | "legacy" | "corrupt" | "payload_missing";
   kind: "patch" | "recovery";
   recoverable?: boolean;
   project: string;
   backupId: string;
   createdAt: string;
   files?: string[];
+}
+
+export interface BackupPage {
+  ok: true;
+  backups: BackupInfo[];
+  total: number;
+  page: number;
+  pageSize: number;
+  bytes: number;
+  eligible: number;
+  eligibleBytes: number;
+  revision: string;
+  blocked: boolean;
+  blockedReason: "payload" | "manifest" | null;
 }
 
 export interface TunnelStatus {

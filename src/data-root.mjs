@@ -57,12 +57,12 @@ function validate(root, projectsConfigPath) {
       throw new Error(label + " 必须为普通文件");
     }
     const text = fs.readFileSync(file, "utf8");
-    if (!text.trim()) throw new Error(label + " 为空，请恢复");
+    if (!text.trim()) throw new Error(label + " 为空，请恢复可信副本后重启，保留原件以便排查");
     if (!name.endsWith(".json")) continue;
     let value;
-    try { value = JSON.parse(text); } catch { throw new Error(label + " 已损坏，请恢复"); }
+    try { value = JSON.parse(text); } catch { throw new Error(label + " 已损坏，请恢复可信副本后重启，保留原件以便排查"); }
     if (!value || typeof value !== "object" || (Array.isArray(value) && name !== "nodes.json")) {
-      throw new Error(label + " 格式错误，请恢复");
+      throw new Error(label + " 格式错误，请恢复可信副本后重启，保留原件以便排查");
     }
     if (name === "identity.json") validateIdentity(value);
     if (name === "settings.json" && Object.hasOwn(value, "nodeSecret") && !/^[a-f0-9]{64}$/i.test(value.nodeSecret)) {

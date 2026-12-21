@@ -63,10 +63,33 @@ export function restrictToOwner(filePath, { directory = false, strict = false } 
   }
 }
 
+export function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function readConfig(filePath, name, validate) {
+  try {
+    const entry = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!entry) return undefined;
+    if (!entry.isFile() && !(name === "projects.json" && entry.isSymbolicLink() && fs.statSync(filePath).isFile())) {
+      throw new Error();
+    }
+    const raw = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(filePath));
+    const config = JSON.parse(raw);
+    validate(config);
+    return config;
+  } catch {
+    // Parser and filesystem errors can contain credentials or private paths.
+    const error = new Error(`无法读取 ${name}，已停止配置写入。请保留原件，检查读取权限，修复文件或从可信备份恢复后重启。`);
+    error.code = "CONFIG_INVALID";
+    throw error;
+  }
+}
+
 export function writeSecretFile(filePath, content) {
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flush: true });
     restrictToOwner(tmpPath);
     fs.renameSync(tmpPath, filePath);
   } catch (err) {

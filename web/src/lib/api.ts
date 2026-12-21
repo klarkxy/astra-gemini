@@ -1,5 +1,6 @@
 import type {
   BackupInfo,
+  BackupPage,
   EnvItem,
   RemoteStatus,
   RollbackResult,
@@ -107,6 +108,10 @@ export const api = {
     req<ApiResult>("POST", "/api/tree/upstream", body),
   removeChild: (nodeId: string) =>
     req<ApiResult>("DELETE", `/api/tree/children/${encodeURIComponent(nodeId)}`),
+  backups: (page: number, signal: AbortSignal, reserve = false) =>
+    req<BackupPage | { ok: false; error: string }>("GET", `/api/backups?page=${page}${reserve ? "&reserve=1" : ""}`, undefined, signal),
+  cleanupBackups: (revision: string, reserve?: boolean) =>
+    req<{ ok: true; removed: number } | { ok: false; error: string }>("POST", "/api/backups/cleanup", { revision, reserve }),
   recovery: (project: string, backupId: string) =>
     req<{ ok: boolean; point?: BackupInfo; error?: string }>("POST", "/api/backups/recovery", { project, backupId }),
   rollback: (project: string, backupId: string, confirmation?: string) =>
