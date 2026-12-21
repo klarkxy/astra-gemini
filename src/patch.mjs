@@ -1,3 +1,4 @@
+import { inflateSync } from 'node:zlib';
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -239,6 +240,61 @@ function gitTarget(raw) {
   return raw.slice(raw.indexOf('/') + 1);
 }
 
+// A Git delta header describes the instruction stream, not the output. Read
+// the two little-endian varints from its bounded, inflated base85 payload.
+function deltaOutputSize(lines, start, length) {
+  const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~';
+  const chunks = [];
+  for (let i = start; lines[i]; i++) {
+    const line = lines[i];
+    const size = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'.indexOf(line[0]) + 1;
+    if (!size || line.length !== 1 + 5 * Math.ceil(size / 4)) throw new Error('二进制补丁编码无效');
+    const bytes = Buffer.alloc(Math.ceil(size / 4) * 4);
+    for (let p = 1, offset = 0; p < line.length; p += 5, offset += 4) {
+      let value = 0;
+      for (const c of line.slice(p, p + 5)) {
+        const digit = alphabet.indexOf(c);
+        if (digit < 0) throw new Error('二进制补丁编码无效');
+        value = value * 85 + digit;
+      }
+      bytes.writeUInt32BE(value, offset);
+    }
+    chunks.push(bytes.subarray(0, size));
+  }
+  const delta = inflateSync(Buffer.concat(chunks), { maxOutputLength: FILE_LIMIT });
+  if (delta.length !== length) throw new Error('二进制补丁长度无效');
+  let offset = 0;
+  function readSize() {
+    let n = 0;
+    for (let scale = 1; offset < delta.length && scale <= Number.MAX_SAFE_INTEGER; scale *= 128) {
+      const byte = delta[offset++];
+      n += (byte & 127) * scale;
+      if (!(byte & 128)) return n;
+    }
+    throw new Error('二进制补丁大小无效');
+  }
+  readSize();
+  return readSize();
+}
+
+function binaryOutputBytes(patch, binaryCount) {
+  if (!binaryCount && !patch.includes('GIT binary patch')) return 0;
+  const lines = patch.split(/\r?\n/);
+  let total = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] !== 'GIT binary patch') continue;
+    const header = /^(literal|delta) (\d+)$/.exec(lines[i + 1]);
+    if (!header) throw new Error('无法确认二进制补丁输出大小');
+    const length = Number(header[2]);
+    const size = header[1] === 'literal' ? length : deltaOutputSize(lines, i + 2, length);
+    if (!Number.isSafeInteger(size) || size > FILE_LIMIT) throw new Error('单文件超过 64 MiB，请拆分后重试');
+    total += size;
+    binaryCount--;
+  }
+  if (binaryCount > 0) throw new Error('无法确认二进制补丁输出大小');
+  return total;
+}
+
 function previewHunks(patch) {
   const lines = patch.split('\n');
   const changes = new Map();
@@ -249,12 +305,13 @@ function previewHunks(patch) {
       let j = i + 1;
       while (/^(new file mode|deleted file mode|old mode|new mode) /.test(lines[j])) j++;
       const index = /^index [a-f0-9]+\.\.([a-f0-9]{40}|[a-f0-9]{64})(?: |$)/.exec(lines[j]);
-      if (index && lines[j + 1] === 'GIT binary patch') {
+      const empty = lines[i + 1].startsWith('new file mode ') && !lines[j + 1]?.startsWith('--- ') && lines[j + 1] !== 'GIT binary patch';
+      if (empty || (index && lines[j + 1] === 'GIT binary patch')) {
         const header = lines[i].slice(11);
         const target = header.startsWith('"') ? header.match(/ ("(?:[^"\\]|\\.)*")$/)?.[1] : header.slice((header.length + 1) / 2);
         const rel = gitTarget(target);
         if (changes.has(rel)) throw new Error('预演目标重复');
-        changes.set(rel, { blob: index[1] });
+        changes.set(rel, empty ? { empty: true } : { blob: index[1] });
       }
       continue;
     }
@@ -271,11 +328,12 @@ function previewHunks(patch) {
     const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(lines[i]);
     if (!match || !hunks) continue;
     let removed = Number(match[2] ?? 1), added = Number(match[4] ?? 1);
-    const hunk = { start: Number(match[1]) - (removed ? 1 : 0), old: [], next: [] };
+    const hunk = { start: Math.max(0, Number(match[3]) - 1), old: [], next: [], end: true };
     while (removed || added) {
       const line = lines[++i];
       const op = line?.[0] ?? ' ';
       if (line === undefined || ![' ', '+', '-'].includes(op)) throw new Error('预演差异不完整');
+      hunk.end = op !== ' ';
       const noLF = lines[i + 1]?.startsWith('\\ ');
       const text = line.slice(1) + (noLF ? '' : '\n');
       if (noLF) i++;
@@ -290,6 +348,7 @@ function previewHunks(patch) {
 
 function expectedPreviewHash(dir, rel, before, hunks, output) {
   if (!hunks || fileHash(dir, 'files/' + rel) !== before) return null;
+  if (hunks.empty) return before === null ? hashBuffer(Buffer.alloc(0)) : null;
   if (hunks.blob) {
     patchBytes(output);
     const data = fs.readFileSync(output);
@@ -301,20 +360,22 @@ function expectedPreviewHash(dir, rel, before, hunks, output) {
   const source = before === null ? Buffer.alloc(0) : fs.readFileSync(path.join(dir, 'files', rel));
   if (before !== null && hashBuffer(source) !== before) return null;
   const hash = crypto.createHash('sha256');
-  let offset = 0, line = 0, shift = 0;
+  let offset = 0, line = 0;
   for (const hunk of hunks) {
     const original = Buffer.from(hunk.old.join(''));
-    const expected = hunk.start + shift;
+    const expected = hunk.start;
     if (expected < 0 || !Number.isSafeInteger(expected)) return null;
     let pos = offset, row = line, best = -1, distance = Infinity;
+    const tail = source.length - original.length;
+    const atEnd = hunk.end && tail >= offset && (tail === 0 || source[tail - 1] === 10) && source.subarray(tail).equals(original);
     // Git searches outward from the proposed line, preferring the forward match on ties.
-    while (pos <= source.length && row <= expected + distance) {
+    while (pos <= source.length && (atEnd || row <= expected + distance)) {
       const delta = Math.abs(row - expected);
-      if (delta <= distance && source.subarray(pos, pos + original.length).equals(original)) {
+      if ((atEnd ? pos === tail : delta <= distance) && source.subarray(pos, pos + original.length).equals(original)) {
         best = pos;
         distance = delta;
-        shift = row - hunk.start;
-        if (!distance) break;
+        line = row;
+        if (atEnd || !distance) break;
       }
       const lf = source.indexOf(10, pos);
       if (lf < 0) break;
@@ -324,9 +385,8 @@ function expectedPreviewHash(dir, rel, before, hunks, output) {
     if (best < 0) return null;
     hash.update(source.subarray(offset, best));
     offset = best;
-    line = hunk.start + shift;
     offset += original.length;
-    line += hunk.old.length;
+    line += hunk.next.length;
     hash.update(hunk.next.join(''));
   }
   return hash.update(source.subarray(offset)).digest('hex');
@@ -768,9 +828,11 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
     cwd: projectCfg.root, input: patch
   });
   if (stats.status !== 0) return { ok: false, dryRun, files: touchedPaths, error: stats.stderr?.toString() || "git apply --numstat failed" };
+  let binaryCount = 0;
   const seen = new Set();
   for (const record of new TextDecoder("utf-8", { fatal: true }).decode(stats.stdout).split("\0")) {
     if (!record) continue;
+    if (record.startsWith('-\t-\t')) binaryCount++;
     const rel = record.replace(/^[^\t]+\t[^\t]+\t/, "");
     checkBackupPath(rel);
     if (!seen.has(rel)) {
@@ -848,7 +910,8 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
     return { ok: true, dryRun: true, patchSha256: actualPatchSha256, files: touchedPaths };
   }
 
-  const previewBytes = writes.reduce((sum, [, size]) => sum + size, Buffer.byteLength(patch));
+  const binaryBytes = binaryOutputBytes(patch, binaryCount);
+  const previewBytes = writes.reduce((sum, [, size]) => sum + size, Buffer.byteLength(patch) + binaryBytes);
   const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths, writes, previewBytes, { patch });
   const { backupId } = manifest;
 
@@ -871,6 +934,7 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
       fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
       if (fileHash(preview, rel) !== hash) throw new Error('预演期间 Git 属性已变化');
     }
+    if (binaryBytes) checkSpace(dir, binaryBytes + Buffer.byteLength(patch), projectCfg.root, []);
     const context = gitContext(preview);
     const simulated = spawnSync("git", [...context, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
       cwd: preview, input: patch, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir }

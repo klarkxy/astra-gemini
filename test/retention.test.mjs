@@ -309,7 +309,9 @@ test('staged manifest can be reclaimed after publication fails but unexpected pa
   assert.throws(() => cleanupBackups(base, preview.revision));
   assert.equal(fs.readFileSync(unknown, 'utf8'), 'keep');
   fs.unlinkSync(unknown);
+  const noRename = t.mock.method(fs, 'renameSync', () => assert.fail('staging must be cleaned in place'));
   assert.equal(cleanupBackups(base, backupPage(base).revision).removed, 1);
+  assert.equal(noRename.mock.callCount(), 0);
   assert.deepEqual(fs.readdirSync(path.dirname(dirs[0])), [path.basename(dirs[0])]);
 });
 
@@ -859,7 +861,7 @@ function interruptedPreview(t, patch = previewPatch, setup = () => {}) {
     };
     syncBuiltinESMExports();
     const { applyPatch } = await import('./src/patch.mjs');
-    applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] });
+    console.error(applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] }).error);
   `, f.base, JSON.stringify(f.cfg), patch], { encoding: 'utf8' });
   assert.equal(child.status, 77, child.stderr);
   fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
@@ -1027,4 +1029,72 @@ test('orphan receipt after exit before rename is accounted and reclaimed', t => 
   assert.equal(fs.existsSync(receipt), false);
   assert.equal(backupPage(f.base).bytes, initial.bytes);
   assert.ok(fs.existsSync(f.dirs[0]));
+});
+
+for (const size of [8, 70]) test(`compressed Git binary ${size} MiB is rejected before preview`, t => {
+  const f = fixture(t, 1);
+  const file = path.join(f.cfg.root, 'binary');
+  const before = Buffer.from([0, 1, 2, 3]);
+  fs.writeFileSync(file, before);
+  assert.equal(spawnSync('git', ['add', 'binary'], { cwd: f.cfg.root }).status, 0);
+  fs.truncateSync(file, size * 1024 ** 2);
+  const diff = spawnSync('git', ['diff', '--binary', '--', 'binary'], { cwd: f.cfg.root, encoding: 'utf8' });
+  assert.equal(diff.status, 0);
+  assert.match(diff.stdout, /GIT binary patch/);
+  fs.writeFileSync(file, before);
+  t.mock.method(fs, 'statfsSync', () => ({ bsize: 1, bavail: (size === 8 ? 65 : 66) * 1024 ** 2 }));
+  const mkdir = fs.mkdirSync;
+  let preview = false;
+  t.mock.method(fs, 'mkdirSync', (name, ...args) => {
+    if (path.basename(name).startsWith('preview-')) preview = true;
+    return mkdir(name, ...args);
+  });
+  assert.throws(() => applyPatch(f.base, f.cfg, { patch: diff.stdout }), size === 8 ? /空间不足/ : /64 MiB/);
+  assert.equal(preview, false);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.equal(backupPage(f.base).total, 1);
+});
+
+for (const [kind, source, delta] of [
+  ['empty', null, 'new file mode 100644\nindex 0000000..e69de29\n'],
+  ['insert', 'a\nb\nc\n', '@@ -2,0 +3 @@\n+added\n'],
+  ['end', 'x\na\nb\na\nb\n', '@@ -2,2 +2,2 @@\n a\n-b\n+B\n'],
+  ['multi', 'x\nx\nx\na\nb\nc\nd\ne\nf\nd\ne\nf\n', '@@ -2,3 +2,3 @@\n a\n-b\n+B\n c\n@@ -7,3 +7,3 @@\n d\n-e\n+E\n f\n']
+]) test(`Git placement ${kind} survives interruption`, t => {
+  const patch = previewPatch + 'diff --git a/extra b/extra\n' + (source === null ? '' : '--- a/extra\n+++ b/extra\n') + delta;
+  const { f, copy, originalBytes } = interruptedPreview(t, patch, f => {
+    if (source !== null) fs.writeFileSync(path.join(f.cfg.root, 'extra'), source);
+  });
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  const parent = path.dirname(f.dirs[0]);
+  const dir = path.join(parent, fs.readdirSync(parent).find(id => id !== f.id));
+  const file = path.join(dir, JSON.parse(fs.readFileSync(f.manifest(dir))).preview.name, 'extra');
+  const expected = fs.readFileSync(file);
+  fs.writeFileSync(file, Buffer.alloc(expected.length || 1, 88));
+  assert.equal(backupPage(f.base, 1, true).eligible, 0);
+  fs.writeFileSync(file, expected);
+  assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
+  assert.equal(backupPage(f.base).bytes, originalBytes);
+  assert.equal(copy.mock.callCount(), 0);
+});
+
+test('Git binary delta reserves the reconstructed size before writing', t => {
+  const f = fixture(t, 1);
+  const file = path.join(f.cfg.root, 'delta');
+  const before = crypto.randomBytes(256 * 1024);
+  before[0] = 0;
+  fs.writeFileSync(file, before);
+  assert.equal(spawnSync('git', ['add', 'delta'], { cwd: f.cfg.root }).status, 0);
+  const after = Buffer.concat([before, before, before]);
+  fs.writeFileSync(file, after);
+  const diff = spawnSync('git', ['diff', '--binary', '--', 'delta'], { cwd: f.cfg.root, encoding: 'utf8' });
+  assert.match(diff.stdout, /GIT binary patch\ndelta /);
+  fs.writeFileSync(file, before);
+  const low = t.mock.method(fs, 'statfsSync', () => ({ bsize: 1, bavail: 64 * 1024 ** 2 + 1152 * 1024 }));
+  assert.throws(() => applyPatch(f.base, f.cfg, { patch: diff.stdout }), /空间不足/);
+  assert.equal(backupPage(f.base).total, 1);
+  low.mock.restore();
+  assert.ok(applyPatch(f.base, f.cfg, { patch: diff.stdout }).ok);
+  assert.deepEqual(fs.readFileSync(file), after);
 });

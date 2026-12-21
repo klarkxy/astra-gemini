@@ -243,7 +243,9 @@ export function retentionPlan(records, verify, reserve = false, previewFiles) {
 
 export function removeSelected({ selected, summary }, revision) {
   if (summary.blocked || summary.revision !== revision) throw new Error("备份已变化或损坏，请刷新并重新检查");
-  for (const { dir, deleting, owned, folders, plan, retry } of selected) {
+  for (const { dir, deleting, preparing, owned, folders, plan, retry } of selected) {
+    // Staged manifests are already isolated. Never derive a tombstone ID from their prefix.
+    if (preparing && !deleting) throw new Error('准备目录只能原地清理');
     if (retry?.orphan) {
       if (fs.lstatSync(dir.slice(0, -5), { throwIfNoEntry: false }) || !fs.lstatSync(dir).isFile() ||
           fs.readFileSync(dir, 'utf8') !== plan) throw new Error('清理收据已变化，请刷新重试');
