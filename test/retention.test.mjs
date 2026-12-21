@@ -696,10 +696,11 @@ for (const receipt of ['valid', 'missing', 'damaged', 'replaced']) {
       return info;
     });
     const page = backupPage(f.base);
-    assert.equal(page.bytes, before - originalSize + 1024 ** 3);
+    const receiptBytes = receipt === 'missing' ? 0 : fs.statSync(dir + '.json').size;
+    assert.equal(page.bytes, before - originalSize + 1024 ** 3 + receiptBytes);
     assert.equal(page.total, 2);
     assert.equal(page.blocked, false);
-    assert.equal(page.eligibleBytes, receipt === 'valid' || replaced ? knownBytes - originalSize : 0);
+    assert.equal(page.eligibleBytes, receipt === 'valid' || replaced ? knownBytes - originalSize + receiptBytes : 0);
     assert.throws(() => assertBackupCapacity(f.base, 1), /1 GiB/);
     assert.equal(cleanupBackups(f.base, page.revision).removed, receipt === 'valid' || replaced ? 1 : 0);
     assert.equal(fs.existsSync(known), receipt !== 'valid');
@@ -1097,4 +1098,67 @@ test('Git binary delta reserves the reconstructed size before writing', t => {
   low.mock.restore();
   assert.ok(applyPatch(f.base, f.cfg, { patch: diff.stdout }).ok);
   assert.deepEqual(fs.readFileSync(file), after);
+});
+
+test('loose files count toward the byte limit without becoming cleanup candidates', t => {
+  const f = fixture(t, 1);
+  const parent = path.dirname(f.dirs[0]);
+  const before = backupPage(f.base);
+  const files = [path.join(parent, 'unknown'), path.join(path.dirname(parent), 'other')];
+  for (const [i, file] of files.entries()) fs.writeFileSync(file, Buffer.alloc(1048576 >> i));
+  const page = backupPage(f.base, 1, true);
+  assert.equal(page.bytes, before.bytes + 1572864);
+  assert.equal(page.total, 1);
+  assert.equal(page.eligibleBytes, 0);
+  assert.throws(() => assertBackupCapacity(f.base, 1024 ** 3 - page.bytes + 1), /1 GiB/);
+  assert.doesNotThrow(() => assertBackupCapacity(f.base, 1024 ** 3 - page.bytes));
+  assert.equal(cleanupBackups(f.base, page.revision, true).removed, 0);
+  assert.ok(files.every(file => fs.existsSync(file)));
+});
+
+test('paired receipt bytes count exactly once and are reclaimed with the tombstone', t => {
+  const f = fixture(t, 2);
+  const before = backupPage(f.base).bytes;
+  const [dir] = interruptDeletion(t, f, f.dirs.slice(1));
+  const receipt = dir + '.json';
+  const bytes = before + fs.statSync(receipt).size;
+  const page = backupPage(f.base);
+  assert.equal(page.bytes, bytes);
+  assert.throws(() => assertBackupCapacity(f.base, 1024 ** 3 - bytes + 1), /1 GiB/);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(fs.existsSync(receipt), false);
+  assert.equal(backupPage(f.base).bytes, bytes - page.eligibleBytes);
+});
+
+for (const published of [false, true]) test(`first temporary manifest survives hard exit (published=${published})`, t => {
+  const f = fixture(t, 1);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { applyPatch } from './src/patch.mjs';
+    const rename = fs.renameSync;
+    fs.renameSync = (src, dest) => {
+      if (src.includes('.preparing-') && src.endsWith('.tmp')) process.exit(77);
+      return rename(src, dest);
+    };
+    applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] });
+  `, f.base, JSON.stringify(f.cfg), previewPatch], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
+  const parent = path.dirname(f.dirs[0]);
+  const dir = path.join(parent, fs.readdirSync(parent).find(n => n.startsWith('.preparing-')));
+  const temp = path.join(dir, fs.readdirSync(dir)[0]);
+  if (published) fs.copyFileSync(temp, f.manifest(dir));
+  const page = backupPage(f.base);
+  assert.equal(page.blocked, false);
+  assert.equal(page.eligible, 1);
+  const saved = fs.readFileSync(temp);
+  fs.writeFileSync(temp, 'unknown');
+  assert.throws(() => cleanupBackups(f.base, page.revision));
+  assert.equal(backupPage(f.base).blocked, false);
+  assert.equal(fs.readFileSync(temp, 'utf8'), 'unknown');
+  fs.writeFileSync(temp, saved);
+  assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
+  assert.equal(fs.existsSync(dir), false);
+  assert.ok(fs.existsSync(f.manifest(f.dirs[0])));
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
 });

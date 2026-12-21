@@ -502,8 +502,8 @@ function validHash(value) {
   return value === null || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
 }
 
-function load(dir, project, backupId, listing = false) {
-  const file = path.join(dir, "manifest.json");
+function load(dir, project, backupId, listing = false, filename = 'manifest.json') {
+  const file = path.join(dir, filename);
   if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(file).isFile()) throw new Error("备份目录或清单类型异常");
   const m = JSON.parse(fs.readFileSync(file, "utf8"));
   const sameDirectory = listing && typeof m.project === "string" && m.project !== project &&
@@ -542,17 +542,33 @@ function load(dir, project, backupId, listing = false) {
 
 function inventory(root, filter) {
   const records = [];
+  let looseBytes = 0;
   for (const entry of backupDirectories(root, filter)) {
+    if (entry.looseBytes !== undefined) {
+      looseBytes += entry.looseBytes;
+      continue;
+    }
     const { dir, project, backupId } = entry;
     try {
       if (entry.deleting || entry.preparing) {
         const view = { project, backupId, createdAt: "", status: "failed", kind: "patch", files: [] };
-        const manifest = entry.preparing && fs.readdirSync(dir).length ? load(dir, project, backupId, true) : null;
-        if (entry.preparing && manifest && (manifest.status !== 'pending' || manifest.ready !== undefined ||
-            manifest.progress || manifest.moving || manifest.retained || manifest.recoveryId || fs.readdirSync(dir).length !== 1)) {
-          throw new Error('准备目录状态异常');
+        let manifest, staged;
+        if (entry.preparing) {
+          const names = fs.readdirSync(dir);
+          try {
+            for (const name of names) {
+              if (name !== 'manifest.json' && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/.test(name)) throw new Error('未知暂存文件');
+              const m = load(dir, project, backupId, true, name);
+              if (m.status !== 'pending' || m.ready !== undefined || m.progress || m.moving || m.retained || m.recoveryId ||
+                  (manifest && manifest.entryDigest !== m.entryDigest)) throw new Error('暂存清单状态异常');
+              manifest = m;
+            }
+            staged = names.map(name => path.join(dir, name));
+          } catch {
+            view.status = 'corrupt';
+          }
         }
-        records.push({ dir, deleting: true, preparing: entry.preparing, retry: entry.retry, manifest, view });
+        records.push({ dir, deleting: true, preparing: entry.preparing, staged, retry: entry.retry, manifest, view });
         continue;
       }
       const m = load(dir, project, backupId, true);
@@ -565,12 +581,13 @@ function inventory(root, filter) {
       records.push({ dir, view: { project, backupId, createdAt: "", status: "corrupt", kind: "patch", files: [] } });
     }
   }
-  return records.sort((a, b) => Number(!!b.view.remaining) - Number(!!a.view.remaining) ||
+  records.sort((a, b) => Number(!!b.view.remaining) - Number(!!a.view.remaining) ||
     b.view.createdAt.localeCompare(a.view.createdAt) || b.view.backupId.localeCompare(a.view.backupId));
+  return { records, looseBytes };
 }
 
 export function listBackups(root, projectId = null) {
-  return inventory(root, projectId).slice(0, 50).map(r => r.view);
+  return inventory(root, projectId).records.slice(0, 50).map(r => r.view);
 }
 
 function intact(dir, m) {
@@ -579,15 +596,18 @@ function intact(dir, m) {
 }
 
 export function backupPage(root, page = 1, reserve = false) {
-  const records = inventory(root);
-  const { summary } = retentionPlan(records, intact, reserve, previewFiles);
+  const { records, looseBytes } = inventory(root);
+  const { summary } = retentionPlan(records, intact, reserve, previewFiles, looseBytes);
   const { pageSize } = summary;
-  page = Math.max(1, Math.min(Math.trunc(Number(page)) || 1, Math.ceil(records.length / pageSize)));
+  page = Math.max(1, Math.min(Math.trunc(Number(page)) || 1, Math.ceil(summary.total / pageSize)));
   return { ...summary, page, backups: records.slice((page - 1) * pageSize, page * pageSize).map(r => r.view) };
 }
 
 export function cleanupBackups(root, revision, reserve = false) {
-  return withBackupLock(root, () => removeSelected(retentionPlan(inventory(root), intact, reserve, previewFiles), revision));
+  return withBackupLock(root, () => {
+    const { records, looseBytes } = inventory(root);
+    return removeSelected(retentionPlan(records, intact, reserve, previewFiles, looseBytes), revision);
+  });
 }
 
 function requireWritable(projectCfg) {

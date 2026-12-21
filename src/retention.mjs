@@ -43,12 +43,13 @@ function deletionPlan(dir, project, id, files, folders) {
 function readDeletion(dir, project, id) {
   const sidecar = dir + '.json';
   const files = new Set(), folders = new Set();
-  const actualBytes = measure(dir, files, folders);
+  const receipt = fs.lstatSync(sidecar, { throwIfNoEntry: false });
+  const actualBytes = measure(dir, files, folders) + (receipt?.isFile() ? receipt.size : 0);
   // Unverified residue consumes bytes, but grants no deletion rights or backup slot.
   const fallback = files.size || folders.size
     ? { actualBytes, reclaimableBytes: 0, unverified: true }
     : { actualBytes, reclaimableBytes: 0, owned: [], folders: [] };
-  if (!fs.lstatSync(sidecar, { throwIfNoEntry: false })?.isFile()) return fallback;
+  if (!receipt?.isFile()) return fallback;
   let plan, parsed;
   try {
     plan = fs.readFileSync(sidecar, 'utf8');
@@ -62,7 +63,7 @@ function readDeletion(dir, project, id) {
   const matches = file => allowed.has(fingerprint(dir, file));
   const owned = [...files].filter(file => matches(file) && fs.lstatSync(file).isFile());
   const parents = [...folders].filter(matches).sort((a, b) => b.length - a.length);
-  const reclaimableBytes = owned.reduce((sum, file) => sum + fs.lstatSync(file).size, 0);
+  const reclaimableBytes = owned.reduce((sum, file) => sum + fs.lstatSync(file).size, receipt.size);
   return { owned, folders: parents, actualBytes, reclaimableBytes, sidecar, plan };
 }
 
@@ -87,13 +88,21 @@ export function* backupDirectories(root, filter) {
   for (const project of fs.readdirSync(base)) {
     if (filter && project !== filter && project.toLowerCase() !== filter.toLowerCase()) continue;
     const parent = path.join(base, project);
-    if (!fs.lstatSync(parent).isDirectory()) continue;
+    const parentStat = fs.lstatSync(parent);
+    if (parentStat.isFile()) yield { looseBytes: parentStat.size };
+    if (!parentStat.isDirectory()) continue;
     for (const backupId of fs.readdirSync(parent)) {
       const dir = path.join(parent, backupId);
       const stat = fs.lstatSync(dir);
-      if (stat.isFile() && backupId.startsWith(cleanupPrefix) && backupId.endsWith('.json')) {
-        const retry = orphanReceipt(dir, project, stat);
-        if (retry) yield { project, backupId, dir, deleting: true, retry };
+      if (stat.isFile()) {
+        if (backupId.startsWith(cleanupPrefix) && backupId.endsWith('.json')) {
+          const target = dir.slice(0, -5);
+          const id = path.basename(target).slice(cleanupPrefix.length).replace(/^[a-f0-9]{64}-/, '');
+          if (backupName.test(id) && fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) continue;
+          const retry = orphanReceipt(dir, project, stat);
+          if (retry) { yield { project, backupId, dir, deleting: true, retry }; continue; }
+        }
+        yield { looseBytes: stat.size };
       }
       if (!stat.isDirectory()) continue;
       if (backupId.startsWith(cleanupPrefix)) {
@@ -131,7 +140,8 @@ function measure(dir, files, folders) {
 export function assertBackupCapacity(root, additionalBytes) {
   let bytes = additionalBytes;
   let count = 1;
-  for (const { dir, retry } of backupDirectories(root)) {
+  for (const { dir, retry, looseBytes } of backupDirectories(root)) {
+    if (looseBytes !== undefined) { bytes += looseBytes; continue; }
     bytes += retry ? retry.actualBytes : measure(dir);
     if (!retry?.unverified && !retry?.orphan) count++;
   }
@@ -140,14 +150,14 @@ export function assertBackupCapacity(root, additionalBytes) {
   }
 }
 
-export function retentionPlan(records, verify, reserve = false, previewFiles) {
+export function retentionPlan(records, verify, reserve = false, previewFiles, looseBytes = 0) {
   const latest = new Set();
   const protectedIds = new Set();
   const referenced = new Set(records.flatMap(({ manifest: m }) =>
     [m?.recoveryId, m?.progress?.recoveryId, m?.moving?.recoveryId]).filter(Boolean));
   const slots = records.filter(r => !r.retry?.unverified && !r.retry?.orphan).length;
   let blockedReason = null;
-  let bytes = 0;
+  let bytes = looseBytes;
   for (const record of records) {
     const { dir, manifest: m } = record;
     if (record.retry) {
@@ -159,17 +169,14 @@ export function retentionPlan(records, verify, reserve = false, previewFiles) {
     const folders = new Set();
     record.actualBytes = measure(dir, files, folders);
     bytes += record.actualBytes;
-    if (record.preparing && !files.size && !folders.size) {
-      record.owned = [];
-      record.folders = [];
+    if (record.preparing) {
+      if (record.staged && !folders.size && files.size === record.staged.length && record.staged.every(file => files.has(file))) {
+        record.owned = record.staged;
+        record.folders = [];
+      }
       continue;
     }
     if (!m) { blockedReason = "manifest"; continue; }
-    if (record.preparing && !folders.size && files.size === 1 && files.has(path.join(dir, 'manifest.json'))) {
-      record.owned = [...files];
-      record.folders = [];
-      continue;
-    }
     // A patch cannot start until ready is durable. Recheck this initial snapshot under the writer lock.
     const initialPatch = m.kind === "patch" && m.status === "pending" && m.ready === undefined &&
       (m.preview !== undefined || m.entries.every(entry => entry.after === undefined));
@@ -235,7 +242,7 @@ export function retentionPlan(records, verify, reserve = false, previewFiles) {
     if (!record.orphan) releasedSlots++;
     eligibleBytes += record.reclaimableBytes ?? record.actualBytes;
   }
-  const revision = crypto.hash("sha256", JSON.stringify([reserve,
+  const revision = crypto.hash("sha256", JSON.stringify([reserve, looseBytes,
     records.map(r => [r.view.project, r.view.backupId, r.deleting, r.preparing, r.manifest, r.actualBytes, r.reclaimableBytes]),
     selected.map(r => [r.view.project, r.view.backupId, r.plan])]));
   return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, blockedReason, pageSize } };
