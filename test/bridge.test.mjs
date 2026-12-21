@@ -176,10 +176,10 @@ test("rollback: failed recovery copy stops writes, interrupted restore records p
   copy.mock.restore();
   assert.equal(read("a"), "B\n");
   assert.ok(listBackups(base).some(m => m.status === "failed"));
-  const rename = fs.renameSync;
-  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, "linkSync", (src, dest) => {
     if (dest === file("old")) throw new Error("ENOSPC");
-    return rename(src, dest);
+    return link(src, dest);
   });
   fs.writeFileSync(file("a"), "manual");
   const result = rollback(rollback().confirmation);
@@ -354,6 +354,30 @@ test("rollback: reject literal backslashes before applying any file", { skip: pr
   const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n--- /dev/null\n+++ "b/a\\\\b.txt"\n@@ -0,0 +1 @@\n+text\n';
   assert.throws(() => applyPatch(base, cfg, { patch }), /备份路径无效/);
   assert.equal(read("a"), "B\n");
+});
+
+test("rollback: preserve an edit made immediately before displacement", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (src === file("a")) fs.writeFileSync(src, "late save");
+    return rename(src, dest);
+  });
+  assert.equal(rollback().ok, false);
+  assert.equal(read("a"), "late save");
+});
+
+test("rollback: registered subdirectory is the root for all patch stages", t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  cfg.root = file("pkg");
+  fs.mkdirSync(cfg.root);
+  const patch = "--- /dev/null\n+++ b/pkg/new.txt\n@@ -0,0 +1 @@\n+content\n";
+  const result = applyPatch(base, cfg, { patch });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(fs.existsSync(file("pkg/pkg/new.txt")), true);
+  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, true);
+  assert.equal(fs.existsSync(file("pkg/pkg/new.txt")), false);
+  assert.equal(fs.existsSync(file("pkg/new.txt")), false);
 });
 
 function initTempGitRepo(dir, { largeFile = false } = {}) {

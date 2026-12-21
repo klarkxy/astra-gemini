@@ -289,23 +289,39 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     for (const e of changes) {
       const dest = resolveSafePath(cfg.root, e.path);
       if (identity(cfg.root) !== m.identity || fileHash(cfg.root, e.path) !== e.current) throw new Error("文件已变化: " + e.path);
-      if (e.target === null) {
-        fs.unlinkSync(dest);
-        removed.push(e.path);
-      } else {
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        const temp = path.join(path.dirname(dest), ".astra-" + crypto.randomUUID());
-        try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const temp = path.join(path.dirname(dest), ".astra-" + crypto.randomUUID());
+      const displaced = temp + ".previous";
+      let moved = false;
+      try {
+        if (e.target !== null) {
           fs.copyFileSync(path.join(dir, "files", e.path), temp, fs.constants.COPYFILE_EXCL);
-          if (hashBuffer(fs.readFileSync(temp)) !== e.target || fileHash(cfg.root, e.path) !== e.current) {
+          if (hashBuffer(fs.readFileSync(temp)) !== e.target) throw new Error("底稿已变化: " + e.path);
+        }
+        if (e.current !== null) {
+          fs.renameSync(dest, displaced);
+          moved = true;
+          if (!fs.lstatSync(displaced).isFile() || hashBuffer(fs.readFileSync(displaced)) !== e.current) {
             throw new Error("还原期间文件已变化: " + e.path);
           }
-          fs.renameSync(temp, dest);
-        } finally {
-          fs.rmSync(temp, { force: true });
         }
-        restored.push(e.path);
+        // Publishing via link fails if another writer has already recreated the destination.
+        if (e.target !== null) fs.linkSync(temp, dest);
+      } catch (error) {
+        if (moved) {
+          try {
+            fs.linkSync(displaced, dest);
+            fs.unlinkSync(displaced);
+          } catch {
+            throw new Error("请检查并保留原文件: " + path.relative(cfg.root, displaced));
+          }
+        }
+        throw error;
+      } finally {
+        fs.rmSync(temp, { force: true });
       }
+      if (moved) fs.unlinkSync(displaced);
+      (e.target === null ? removed : restored).push(e.path);
       processed.push(e.path);
       m.progress = progress();
       save(dir, m);
@@ -345,9 +361,11 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   if (/^(?:rename from|rename to|copy from|copy to|old mode) /m.test(patch)) {
     throw new Error("请将重命名、复制或权限变更拆成普通文件内容补丁");
   }
+  const repo = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: projectCfg.root, encoding: "utf8" });
+  const gitContext = root => repo.status === 0 ? ["--git-dir", repo.stdout.trim(), "--work-tree", root] : [];
   const touchedPaths = [];
   // Git also reports metadata-only additions and deletions with no unified headers.
-  const stats = spawnSync("git", ["apply", "--numstat", "-z", "-"], {
+  const stats = spawnSync("git", [...gitContext(projectCfg.root), "apply", "--numstat", "-z", "-"], {
     cwd: projectCfg.root, input: patch
   });
   if (stats.status !== 0) return { ok: false, dryRun, files: touchedPaths, error: stats.stderr?.toString() || "git apply --numstat failed" };
@@ -411,7 +429,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     }
   }
 
-  const check = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--check", "--whitespace=nowarn", "-"], {
+  const check = spawnSync("git", [...gitContext(projectCfg.root), "-c", "core.autocrlf=false", "apply", "--check", "--whitespace=nowarn", "-"], {
     cwd: projectCfg.root,
     input: patch,
     encoding: "utf8"
@@ -455,8 +473,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       if (!fs.existsSync(dest)) fs.copyFileSync(source, dest);
     }
-    const repo = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: projectCfg.root, encoding: "utf8" });
-    const context = repo.status === 0 ? ["--git-dir", repo.stdout.trim(), "--work-tree", preview] : [];
+    const context = gitContext(preview);
     const simulated = spawnSync("git", [...context, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
       cwd: preview, input: patch, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir }
     });
@@ -474,7 +491,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   }
   manifest.ready = true;
   save(dir, manifest);
-  const applied = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
+  const applied = spawnSync("git", [...gitContext(projectCfg.root), "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
     cwd: projectCfg.root,
     input: patch,
     encoding: "utf8"
