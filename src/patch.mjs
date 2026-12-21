@@ -269,7 +269,7 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
       if (recoveryTargets && i < paths.length) entry.after = recoveryTargets[i];
     }
     if (recoveryTargets) {
-      delete manifest.preparing;
+      // The copy is complete, but stays provisional until its source records the association.
       manifest.status = "completed";
       save(dir, manifest);
     }
@@ -332,7 +332,13 @@ function inventory(root, filter) {
     try {
       if (entry.deleting || entry.preparing) {
         const view = { project, backupId, createdAt: "", status: "failed", kind: "patch", files: [] };
-        const manifest = fs.readdirSync(dir).length ? load(dir, project, backupId, true) : null;
+        let manifest = null;
+        if (fs.readdirSync(dir).length) {
+          try { manifest = load(dir, project, backupId, true); }
+          catch (error) {
+            if (!entry.deleting) throw error;
+          }
+        }
         if (entry.preparing && manifest && (manifest.status !== 'pending' || manifest.ready !== undefined ||
             manifest.progress || manifest.moving || manifest.retained || manifest.recoveryId || fs.readdirSync(dir).length !== 1)) {
           throw new Error('准备目录状态异常');
@@ -343,7 +349,7 @@ function inventory(root, filter) {
       const m = load(dir, project, backupId, true);
       if (filter && filter !== m.project) continue;
       records.push({ dir, manifest: m, view: { project: m.project, backupId, createdAt: m.createdAt,
-        status: m.status, kind: m.kind, recoverable: interruptedPatch(m), files: m.entries.map(e => e.path),
+        status: m.preparing && m.status === "completed" ? "pending" : m.status, kind: m.kind, recoverable: interruptedPatch(m), files: m.entries.map(e => e.path),
         retained: m.retained, processed: m.progress?.processed, remaining: m.progress?.remaining,
         recoveryId: m.progress?.recoveryId ?? m.recoveryId } });
     } catch {
@@ -387,7 +393,7 @@ export function getRecoveryPoint(bridgeRoot, cfg, backupId) {
     throw new Error("恢复点不存在或无权访问");
   }
   const m = load(path.join(getBackupRoot(bridgeRoot, cfg.id), backupId), cfg.id, backupId);
-  if (m.kind !== "recovery" || m.status !== "completed" || m.identity !== identity(cfg.root) ||
+  if (m.kind !== "recovery" || m.preparing || m.status !== "completed" || m.identity !== identity(cfg.root) ||
       m.entries.some(e => isDeniedPath(e.path, cfg.deny))) throw new Error("恢复点不可用");
   return { project: cfg.id, backupId, kind: m.kind, status: m.status, createdAt: m.createdAt,
     files: m.entries.map(e => e.path), retained: m.retained };
@@ -402,7 +408,7 @@ function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
   requireWritable(cfg);
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
   const m = load(dir, cfg.id, backupId);
-  if (m.status !== "completed" && !interruptedPatch(m)) throw new Error("仅可还原已完成且归属明确的备份");
+  if (m.preparing || (m.status !== "completed" && !interruptedPatch(m))) throw new Error("仅可还原已完成且归属明确的备份");
   if (identity(cfg.root) !== m.identity) throw new Error("项目目录已变更，无法还原");
   const plan = m.entries.map(({ path: rel, before, after }) => {
     if (isDeniedPath(rel, cfg.deny)) throw new Error("受保护的路径: " + rel);
@@ -498,6 +504,10 @@ function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
     }
     m.progress = progress();
     save(dir, m);
+    if (recovery.preparing) {
+      delete recovery.preparing;
+      save(recoveryDir, recovery);
+    }
     for (const e of changes) {
       const dest = resolveSafePath(cfg.root, e.path);
       if (identity(cfg.root) !== m.identity || fileHash(cfg.root, e.path) !== e.current) throw new Error("文件已变化: " + e.path);

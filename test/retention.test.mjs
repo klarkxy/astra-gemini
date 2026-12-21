@@ -505,3 +505,63 @@ test('resumed recovery preparation keeps the prior point and its carried values'
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'C\n');
   assert.equal(fs.readFileSync(b, 'utf8'), 'manual\n');
 });
+
+test('space failure before recovery association cannot evict the source', t => {
+  const f = fixture(t, 1);
+  let checks = 0;
+  const stat = fs.statfsSync;
+  const fault = t.mock.method(fs, 'statfsSync', dir => ++checks === 3 ? { bavail: 0, bsize: 1 } : stat(dir));
+  const result = rollbackBackup(f.base, f.cfg, f.id);
+  fault.mock.restore();
+  assert.match(result.error, /空间不足/);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  const page = backupPage(f.base, 1, true);
+  assert.deepEqual(page.backups.filter(b => b.status === 'completed').map(b => b.backupId), [f.id]);
+  assert.equal(cleanupBackups(f.base, page.revision, true).removed, 1);
+  assert.ok(rollbackBackup(f.base, f.cfg, f.id).ok);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
+});
+
+test('nonempty tombstone retries after final rmdir failure and preserves active references', t => {
+  const f = fixture(t, 2);
+  const id = path.basename(f.dirs[1]);
+  const target = path.join(path.dirname(f.dirs[1]), '.deleting-' + id);
+  const remove = fs.rmdirSync;
+  const fault = t.mock.method(fs, 'rmdirSync', dir => {
+    if (dir === target) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return remove(dir);
+  });
+  assert.throws(() => cleanupBackups(f.base, backupPage(f.base).revision), { code: 'EACCES' });
+  fault.mock.restore();
+  fs.writeFileSync(path.join(target, 'residue'), 'partial');
+  const page = backupPage(f.base);
+  assert.equal(page.blocked, false);
+  assert.equal(page.eligible, 1);
+  const source = f.manifest(f.dirs[0]);
+  const saved = fs.readFileSync(source);
+  fs.writeFileSync(source, JSON.stringify({ ...JSON.parse(saved), recoveryId: id }));
+  assert.throws(() => cleanupBackups(f.base, page.revision));
+  assert.equal(backupPage(f.base, 1, true).eligible, 0);
+  fs.writeFileSync(source, saved);
+  assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
+  assert.ok(fs.existsSync(source));
+  assert.equal(fs.existsSync(target), false);
+});
+
+test('200 tombstones with missing or damaged manifests release quota', t => {
+  const f = fixture(t, 1);
+  const parent = path.dirname(f.dirs[0]);
+  for (let i = 0; i < 200; i++) {
+    const dir = path.join(parent, '.deleting-' + f.id.split('_')[0] + '_' + i.toString().padStart(12, '0'));
+    fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'files', 'a'), 'partial');
+    if (i % 2) fs.writeFileSync(f.manifest(dir), '{');
+  }
+  assert.throws(() => assertBackupCapacity(f.base, 1), /200/);
+  const page = backupPage(f.base);
+  assert.equal(page.blocked, false);
+  assert.equal(page.eligible, 200);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 200);
+  assert.doesNotThrow(() => assertBackupCapacity(f.base, 1));
+  assert.ok(rollbackBackup(f.base, f.cfg, f.id).ok);
+});

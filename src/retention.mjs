@@ -77,7 +77,8 @@ export function assertBackupCapacity(root, additionalBytes) {
 export function retentionPlan(records, verify, reserve = false) {
   const latest = new Set();
   const protectedIds = new Set();
-  const referenced = new Set(records.map(r => r.manifest?.recoveryId).filter(Boolean));
+  const referenced = new Set(records.flatMap(({ manifest: m }) =>
+    [m?.recoveryId, m?.progress?.recoveryId, m?.moving?.recoveryId]).filter(Boolean));
   let blockedReason = null;
   let bytes = 0;
   for (const record of records) {
@@ -86,9 +87,12 @@ export function retentionPlan(records, verify, reserve = false) {
     const folders = new Set();
     record.bytes = measure(dir, files, folders);
     bytes += record.bytes;
-    if (record.deleting && !files.size && !folders.size) {
-      record.owned = [];
-      record.folders = [];
+    if (record.deleting && !m) {
+      // Only a confirmed rename authorizes cleanup without a readable manifest.
+      if (record.preparing && (files.size || folders.size)) { blockedReason = "manifest"; continue; }
+      if (folders.has(path.join(dir, "retained")) || ![...files].every(file => fs.lstatSync(file).isFile())) continue;
+      record.owned = [...files];
+      record.folders = [...folders].sort((a, b) => b.length - a.length);
       continue;
     }
     if (!m) { blockedReason = "manifest"; continue; }
@@ -101,11 +105,11 @@ export function retentionPlan(records, verify, reserve = false) {
     const initialPatch = m.kind === "patch" && m.status === "pending" && m.ready === undefined &&
       m.entries.every(entry => entry.after === undefined);
     // Resumed recovery copies can already carry after hashes from the previous point.
-    const initialRecovery = m.kind === "recovery" && m.status === "pending" && m.preparing === true &&
-      m.ready === undefined && !referenced.has(m.backupId);
+    const initialRecovery = m.kind === "recovery" && m.preparing === true &&
+      (m.status === "pending" || m.status === "completed") && m.ready === undefined && !referenced.has(m.backupId);
     const failedPreparation = (initialPatch || initialRecovery || (m.status === "failed" && (m.ready === undefined || m.ready === false))) &&
       m.progress === undefined && m.moving === undefined && !m.recoveryId && !m.retained?.length;
-    if (m.progress || m.moving || (m.status !== "completed" && !failedPreparation)) {
+    if (m.progress || m.moving || ((m.preparing || m.status !== "completed") && !failedPreparation)) {
       for (const id of [m.progress?.recoveryId, m.moving?.recoveryId, m.recoveryId]) if (id) protectedIds.add(id);
       continue;
     }
@@ -148,7 +152,7 @@ export function retentionPlan(records, verify, reserve = false) {
   const priority = r => r.deleting ? 0 : r.failedPreparation ? 1 : 2;
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
-    if (!record.owned || protectedIds.has(record.view.backupId)) continue;
+    if (!record.owned || protectedIds.has(record.view.backupId) || (record.deleting && referenced.has(record.view.backupId))) continue;
     if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
         bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
     selected.push(record);
@@ -156,7 +160,7 @@ export function retentionPlan(records, verify, reserve = false) {
   }
   const revision = crypto.hash("sha256", JSON.stringify([reserve,
     records.map(r => [r.view.project, r.view.backupId, r.deleting, r.preparing, r.manifest, r.bytes]),
-    selected.map(r => [r.view.project, r.view.backupId])]));
+    selected.map(r => [r.view.project, r.view.backupId, r.deleting && !r.manifest ? [...r.owned, ...r.folders].map(p => path.relative(r.dir, p)) : null])]));
   return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, blockedReason, pageSize } };
 }
 
