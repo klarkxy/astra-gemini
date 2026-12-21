@@ -1,7 +1,21 @@
 // Usage: node verify.mjs <mcpUrl> <token> <project>
 // e.g.   node verify.mjs http://127.0.0.1:3939/mcp $ASTRA_TOKEN demo
 
-const [mcpUrl, token, project] = process.argv.slice(2);
+import { readFileSync } from 'node:fs';
+
+const readOnly = process.argv[2] === '--read-only';
+const [mcpUrl, token, project] = readOnly
+  ? ['http://127.0.0.1:3939/mcp', readFileSync('/data/token.txt', 'utf8').trim(), 'demo']
+  : process.argv.slice(2);
+
+if (readOnly) {
+  const response = await fetch(mcpUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+  });
+  if (response.status !== 401) throw new Error('Expected HTTP 401 without credentials');
+}
 if (!mcpUrl || !token || !project) {
   console.error("usage: node verify.mjs <mcpUrl> <token> <project>");
   process.exit(2);
@@ -71,6 +85,11 @@ console.log(`list_projects: ${names.join(", ") || "(empty)"}`);
 if (!names.includes(project)) {
   console.error(`FAIL: project "${project}" not in list_projects`);
   process.exit(1);
+}
+
+if (readOnly) {
+  console.log('Read-only verification passed');
+  process.exit(0);
 }
 
 const execRes = await callTool("exec_verify", {
