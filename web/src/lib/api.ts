@@ -82,6 +82,7 @@ async function req<T>(method: string, url: string, body?: unknown, signal?: Abor
 
 export interface ProjectUpdate {
   intent: "create" | "update";
+  expectedPermissions?: { mode: string; sdks: string[] | string };
   project: string;
   root?: string;
   mode?: string;

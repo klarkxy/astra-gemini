@@ -1,9 +1,8 @@
 {
   "demo": {
     "root": "/workspace/demo",
-    "mode": "direct",
-    "sdks": ["npm", "fs_read", "git"],
-    "allowedScripts": ["build", "test"],
+    "mode": "readonly",
+    "sdks": ["fs_read"],
     "description": "Docker demo project"
   }
 }

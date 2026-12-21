@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { writeSecretFile } from "./secure-file.mjs";
 
 export const DEFAULT_DENY_PATTERNS = [
@@ -119,6 +120,16 @@ export function saveProjectsConfig(configPath, cfg) {
   return cfg;
 }
 
+export function projectPermissions({ mode, sdks }) {
+  const declared = sdks === "*" || Array.isArray(sdks);
+  if (mode === "direct" && declared) return { mode, sdks };
+  return {
+    mode: "readonly",
+    sdks: Array.isArray(sdks) && !sdks.includes("fs_read") ? [] : ["fs_read"],
+    ...(mode !== "readonly" || !declared ? { needsPermissionReview: true } : {})
+  };
+}
+
 export function upsertProject(configPath, projectId, entry) {
   if (typeof projectId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId)) {
     throw new Error("项目别名只能包含字母、数字、短横线或下划线（1~64 字符）。");
@@ -133,9 +144,15 @@ export function upsertProject(configPath, projectId, entry) {
     if (exists && entry.intent === "create") throw new Error("项目别名已存在，请刷新后编辑。");
     if (!exists && entry.intent === "update") throw new Error("项目已移除，请刷新列表。");
   }
+  if (Object.hasOwn(entry, "expectedPermissions")) {
+    const current = exists && projectPermissions(cfg[projectId]);
+    if (!current || !isDeepStrictEqual(entry.expectedPermissions, { mode: current.mode, sdks: current.sdks })) {
+      throw new Error("项目权限已变更，请刷新并重新编辑。");
+    }
+  }
   const project = exists ? { ...cfg[projectId] } : {
-    mode: "direct",
-    sdks: ["git", "pnpm", "npm", "python", "cargo", "go", "http", "fs_read"],
+    mode: "readonly",
+    sdks: ["fs_read"],
     description: ""
   };
   if (Object.hasOwn(entry, "root")) {
@@ -144,6 +161,14 @@ export function upsertProject(configPath, projectId, entry) {
   }
   if (typeof project.root !== "string" || !project.root.trim()) {
     throw new Error("请填写有效的本地项目目录路径。");
+  }
+  const editingPermissions =
+    (Object.hasOwn(entry, "mode") && entry.mode !== project.mode) ||
+    (Object.hasOwn(entry, "sdks") && !isDeepStrictEqual(entry.sdks, project.sdks));
+  if (editingPermissions) {
+    const current = projectPermissions(project);
+    project.mode = current.mode;
+    project.sdks = current.sdks;
   }
   if (Object.hasOwn(entry, "mode")) {
     if (!["readonly", "direct"].includes(entry.mode)) {
@@ -172,8 +197,9 @@ export function upsertProject(configPath, projectId, entry) {
       project[key] = value;
     }
   }
+  if (editingPermissions) project.sdks = projectPermissions(project).sdks;
   saveProjectsConfig(configPath, { ...cfg, [projectId]: project });
-  return project;
+  return { ...project, ...projectPermissions(project) };
 }
 
 export function deleteProject(configPath, projectId) {
@@ -191,8 +217,7 @@ export function listProjects(configPath, { includeRoot = false } = {}) {
   return Object.entries(cfg).map(([id, entry]) => ({
     project: id,
     ...(includeRoot ? { root: entry.root || "" } : {}),
-    mode: entry.mode || "direct",
-    sdks: entry.sdks ?? ["git", "pnpm", "npm", "python", "cargo", "go", "http", "fs_read"],
+    ...projectPermissions(entry),
     allowedScripts: Array.isArray(entry.allowedScripts) ? entry.allowedScripts : null,
     exists: Boolean(entry.root && fs.existsSync(entry.root)),
     description: entry.description || ""
@@ -212,15 +237,14 @@ export function getProject(configPath, projectId) {
   if (!entry.root || !fs.existsSync(entry.root)) {
     throw new Error(`Project root does not exist for "${projectId}".`);
   }
-  const mode = entry.mode || "direct";
+  const mode = entry.mode || "readonly";
   if (!["readonly", "direct"].includes(mode)) {
     throw new Error(`Invalid mode "${mode}" for project "${projectId}". Use "readonly" or "direct".`);
   }
   return {
     id: projectId,
     root: path.resolve(entry.root),
-    mode,
-    sdks: entry.sdks ?? ["git", "pnpm", "npm", "python", "cargo", "go", "http", "fs_read"],
+    ...projectPermissions(entry),
     deny: Array.isArray(entry.deny) ? entry.deny : [],
     allowedScripts: Array.isArray(entry.allowedScripts) ? entry.allowedScripts : null,
     description: entry.description || ""

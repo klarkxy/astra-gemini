@@ -22,6 +22,8 @@ export function BackupsPage() {
     );
   }
   const backups = status.backups || [];
+  const writable = new Set(status.projects.filter(p => p.mode === "direct").map(p => p.project));
+  if (target && !writable.has(target.project)) setTarget(null);
 
   async function doRollback(b: BackupInfo) {
     const res = await api.rollback(b.project, b.backupId);
@@ -66,7 +68,10 @@ export function BackupsPage() {
                     <TableCell><strong>{b.project}</strong></TableCell>
                     <TableCell><code className="font-mono text-xs">{(b.files || []).join(", ")}</code></TableCell>
                     <TableCell>
-                      <Button variant="outline" size="sm" className="text-destructive" onClick={() => setTarget(b)}>一键还原</Button>
+                      <Button variant="outline" size="sm" className="text-destructive" disabled={!writable.has(b.project)} onClick={() => setTarget(b)}>一键还原</Button>
+                      {!writable.has(b.project) && (
+                        <p className="text-muted-foreground mt-1 text-xs">仅可写项目能还原。请在本地项目中检查授权。</p>
+                      )}
                     </TableCell>
                   </motion.tr>
                 ))}
@@ -83,7 +88,7 @@ export function BackupsPage() {
         description={`确定将项目 "${target?.project}" 还原到这次备份前的状态？`}
         confirmText="一键还原"
         onConfirm={() => {
-          if (target) void doRollback(target);
+          if (target && writable.has(target.project)) void doRollback(target);
           setTarget(null);
         }}
       />

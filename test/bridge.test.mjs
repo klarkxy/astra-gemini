@@ -1550,6 +1550,117 @@ async function projectFixture(t, entries) {
   };
 }
 
+test("legacy projects require review until permissions are explicit", async t => {
+  const f = await projectFixture(t, {
+    missing: {}, partial: { mode: "direct" }, wildcard: { sdks: "*" },
+    granted: { mode: "direct", sdks: ["npm"], allowedScripts: ["test"] },
+    empty: { mode: "direct", sdks: [] }
+  });
+  await f.save({ project: "missing", intent: "update", description: "edited" });
+  await f.restart();
+  const { projects } = await f.status();
+  for (const project of ["missing", "partial", "wildcard"]) {
+    const row = projects.find(p => p.project === project);
+    assert.equal(row.mode, "readonly");
+    assert.equal(row.needsPermissionReview, true);
+    assert.deepEqual(row.sdks, ["fs_read"]);
+    assert.equal((await f.call("exec_verify", { project, script: "return 1" })).isError, true);
+  }
+  assert.deepEqual(f.read().granted, f.initial.granted);
+  const script = 'return await sdk.npm.run("test")';
+  const run = await f.call("exec_verify", { project: "granted", script });
+  assert.equal(run.structuredContent.result.ok, true);
+  assert.match(run.structuredContent.result.tail, /ALL_TESTS_OK/);
+  assert.equal((await f.call("exec_verify", { project: "empty", script: "return 1" })).isError, true);
+  assert.equal((await f.save({ project: "wildcard", intent: "update", mode: "readonly", sdks: ["fs_read"] })).status, 200);
+  await f.restart();
+  assert.ok(!(await f.status()).projects.find(p => p.project === "wildcard").needsPermissionReview);
+});
+
+for (const forwarded of [false, true]) {
+  test("project grants apply on the next request via " + (forwarded ? "tree" : "local MCP"), async t => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-grants-"));
+    const root = path.join(tmp, "repo");
+    initTempGitRepo(root);
+    const file = path.join(root, "app.js");
+    const marker = path.join(root, "runs");
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node test.cjs", build: "node test.cjs" } }));
+    fs.writeFileSync(path.join(root, "test.cjs"), 'require("node:fs").appendFileSync("runs", "x")');
+    const servers = [];
+    t.after(async () => {
+      for (const server of servers.reverse()) await new Promise(resolve => server.close(resolve));
+      fs.rmSync(tmp, { recursive: true, force: true });
+    });
+    async function start(nodeId, upstream) {
+      const bridgeRoot = makeTempBridgeRoot(tmp, nodeId);
+      fs.writeFileSync(path.join(bridgeRoot, "projects.json"), "{}");
+      const server = createBridgeServer({ bridgeRoot, nodeId, authMode: "bearer", authToken: "client", joinToken: "join", upstream });
+      await listenOn(server);
+      servers.push(server);
+      return "http://127.0.0.1:" + server.address().port;
+    }
+    const parent = forwarded && await start("parent");
+    const target = await start("leaf", parent ? { enabled: true, url: parent.replace("http:", "ws:") + "/ws/tree", token: "join" } : undefined);
+    const project = forwarded ? "leaf/demo" : "demo";
+    const call = async (name, args = {}) => (await rpc(parent || target, "client", "tools/call", {
+      name, arguments: { project, ...args }
+    })).body.result;
+    async function save(fields, intent = "update") {
+      const res = await fetch(target + "/api/projects", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+        body: JSON.stringify({ intent, project: "demo", ...fields })
+      });
+      assert.equal(res.status, 200);
+    }
+    await save({ root }, "create");
+    if (parent) assert.ok(await waitUntil(async () => {
+      const list = await rpc(parent, "client", "tools/call", { name: "list_projects", arguments: {} });
+      return JSON.parse(list.body.result.content[0].text).some(p => p.project === project && p.online);
+    }));
+    const patch = (a, b) => call("apply_patch", { patch: `--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-export const answer = ${a};\n+export const answer = ${b};\n` });
+    const run = script => call("exec_verify", { script });
+    const testScript = 'return await sdk.npm.run("test")';
+    const names = async () => (await call("list_sdks")).structuredContent.sdks.map(s => s.name);
+    async function checkReadonly(value) {
+      assert.equal((await patch(value, value + 1)).isError, true);
+      assert.equal((await run("return 1")).isError, true);
+      assert.equal((await run(testScript)).isError, true);
+      assert.equal(fs.readFileSync(file, "utf8"), "export const answer = " + value + ";\n");
+      assert.ok((await call("pull_snapshot")).structuredContent.files.some(f => f.path === "app.js"));
+    }
+    assert.deepEqual(await names(), ["fs_read"]);
+    await checkReadonly(41);
+    assert.ok(!fs.existsSync(marker));
+    await save({ mode: "direct", sdks: ["npm", "fs_read"], allowedScripts: ["test"] });
+    const applied = (await patch(41, 42)).structuredContent;
+    assert.equal(applied.ok, true);
+    const restore = () => fetch(target + "/api/backups/rollback", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+      body: JSON.stringify({ project: "demo", backupId: applied.backupId })
+    });
+    assert.equal((await run(testScript)).structuredContent.result.ok, true);
+    assert.equal((await run('return await sdk.npm.run("build")')).structuredContent.result.ok, false);
+    await save({ mode: "readonly" });
+    await checkReadonly(42);
+    assert.equal((await restore()).status, 400);
+    assert.equal(fs.readFileSync(file, "utf8"), "export const answer = 42;\n");
+    assert.equal(fs.readFileSync(marker, "utf8"), "x");
+    await save({ mode: "direct" });
+    assert.equal((await (await restore()).json()).ok, true);
+    assert.equal(fs.readFileSync(file, "utf8"), "export const answer = 41;\n");
+    assert.deepEqual(await names(), ["fs_read"]);
+    await save({ sdks: [] });
+    const stale = await fetch(target + "/api/projects", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+      body: JSON.stringify({ intent: "update", project: "demo", mode: "readonly", sdks: ["fs_read"],
+        expectedPermissions: { mode: "direct", sdks: ["fs_read"] } })
+    });
+    assert.equal(stale.status, 400);
+    assert.equal((await run("return 1")).isError, true);
+    assert.deepEqual(await names(), []);
+  });
+}
+
 test("project save preserves restrictions on description edit", async t => {
   const f = await projectFixture(t, { demo: { mode: "readonly", deny: ["sample.py"], allowedScripts: ["lint"], sdks: ["git"] } });
   const { root, mode, sdks } = f.initial.demo;
@@ -1561,7 +1672,7 @@ test("project save preserves restrictions on description edit", async t => {
   const files = (await f.call("pull_snapshot", args)).structuredContent.files.map(file => file.path);
   assert.ok(files.includes("app.js"));
   assert.ok(!files.includes("sample.py"));
-  assert.deepEqual((await f.call("list_sdks", args)).structuredContent.sdks.map(s => s.name), ["git"]);
+  assert.deepEqual((await f.call("list_sdks", args)).structuredContent.sdks, []);
   const project = getProject(f.file, "demo");
   for (const createSdk of [createNpmSdk, createPnpmSdk]) {
     assert.deepEqual(createSdk({ project }).listScripts().allowed, ["lint"]);
@@ -1583,7 +1694,7 @@ test("project save patches successive aliases without materializing legacy defau
 test("project save distinguishes empty grants from restoring script defaults", async t => {
   const f = await projectFixture(t, {});
   const project = "new";
-  assert.equal((await f.save({ project, root: f.root, sdks: "*", deny: ["sample.py"], allowedScripts: ["test"] })).status, 200);
+  assert.equal((await f.save({ project, root: f.root, mode: "direct", sdks: "*", deny: ["sample.py"], allowedScripts: ["test"] })).status, 200);
   assert.equal(f.read().new.sdks, "*");
   assert.equal((await f.save({ project, sdks: [], deny: [], allowedScripts: [] })).status, 200);
   await f.restart();
