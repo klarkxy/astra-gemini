@@ -32,6 +32,9 @@ function readRecord(root) {
   let data;
   try { data = JSON.parse(fs.readFileSync(file, "utf8")); } catch { throw new Error("数据版本记录损坏，请恢复"); }
   if (data?.version !== version) throw new Error("数据版本不兼容，请升级程序或恢复备份");
+  if (data.migration?.identity && !stat(path.join(root, "identity.json"))) {
+    throw new Error("迁移的身份文件缺失，请从备份恢复 identity.json");
+  }
   return data;
 }
 
@@ -193,9 +196,6 @@ export function prepareDataRoot({ root, env = process.env, programRoot = program
   const explicit = root || env.ASTRA_BRIDGE_ROOT || env.KIMI_BRIDGE_ROOT;
   if (current) {
     if (!root && env.ASTRA_MIGRATE_FROM) throw new Error("迁移目标非空，请选择空目录；普通启动请清除 ASTRA_MIGRATE_FROM");
-    if (current.migration?.identity && !stat(path.join(target, "identity.json"))) {
-      throw new Error("迁移的身份文件缺失，请从备份恢复 identity.json");
-    }
     validate(target, activeProjects);
     return target;
   }

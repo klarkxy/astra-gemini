@@ -191,3 +191,27 @@ test("startup rejects a broken active project config and migration still validat
   assert.throws(boot, /projects.json/);
   assert.ok(!fs.existsSync(target));
 });
+
+test("re-migration requires the recorded identity before backup and preserves it after recovery", t => {
+  const { programRoot, base, boot } = fixture(t);
+  const address = loadIdentity(programRoot).address;
+  const projects = JSON.stringify({ demo: { root: base, mode: "readonly", sdks: [] } });
+  fs.writeFileSync(path.join(programRoot, "projects.json"), projects);
+  const a = boot();
+  const b = path.join(base, "B");
+  const migrate = () => prepareDataRoot({ env: { ASTRA_MIGRATE_FROM: a, ASTRA_BRIDGE_ROOT: b, PORT: "0" } });
+  const identity = path.join(a, "identity.json");
+  const saved = path.join(base, "saved.json");
+  fs.renameSync(identity, saved);
+  const before = fs.readdirSync(base).sort();
+  assert.throws(migrate, /身份文件缺失.*identity.json/);
+  assert.deepEqual(fs.readdirSync(base).sort(), before);
+  assert.ok(!fs.existsSync(b));
+  assert.ok(!fs.existsSync(identity));
+  assert.equal(fs.readFileSync(path.join(a, "projects.json"), "utf8"), projects);
+  fs.renameSync(saved, identity);
+  assert.equal(migrate(), b);
+  assert.equal(loadIdentity(prepareDataRoot({ root: b })).address, address);
+  assert.deepEqual(fs.readFileSync(path.join(b, "identity.json")), fs.readFileSync(identity));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(b, ".astra-data.json"), "utf8")).migration.identity, true);
+});
