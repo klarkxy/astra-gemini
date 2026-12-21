@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export const SECRET_FILES = [
+  "projects.json",
   "token.txt",
   "join-token.txt",
   "admin-key.txt",
@@ -37,16 +38,17 @@ function currentUserSid() {
   return cachedSid;
 }
 
-export function restrictToOwner(filePath) {
+export function restrictToOwner(filePath, { directory = false, strict = false } = {}) {
   if (process.platform === "win32") {
     try {
       const sid = currentUserSid();
       if (!sid) throw new Error("whoami /user 未返回当前用户 SID");
-      const res = spawnSync(ICACLS_EXE, [filePath, "/inheritance:r", "/grant:r", `*${sid}:F`], { shell: false });
+      const res = spawnSync(ICACLS_EXE, [filePath, "/inheritance:r", "/grant:r", `*${sid}:${directory ? "(OI)(CI)" : ""}F`], { shell: false });
       if (res.error || res.status !== 0) {
         throw new Error(String(res.stderr || res.stdout || res.error?.message || "icacls failed").trim());
       }
     } catch (err) {
+      if (strict) throw err;
       if (!warnedRestrict) {
         warnedRestrict = true;
         console.warn(`[astra] 无法收紧文件权限 ${filePath}: ${err.message}`);
@@ -55,9 +57,9 @@ export function restrictToOwner(filePath) {
     return;
   }
   try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // ignore
+    fs.chmodSync(filePath, directory ? 0o700 : 0o600);
+  } catch (err) {
+    if (strict) throw err;
   }
 }
 
@@ -77,9 +79,10 @@ export function writeSecretFile(filePath, content) {
   }
 }
 
-export function hardenSecretFiles(bridgeRoot) {
+export function hardenSecretFiles(bridgeRoot, projectsConfigPath = path.join(bridgeRoot, "projects.json")) {
   for (const name of SECRET_FILES) {
     const p = path.join(bridgeRoot, name);
-    if (fs.existsSync(p)) restrictToOwner(p);
+    if (name === "projects.json" && p !== projectsConfigPath) continue;
+    if (fs.lstatSync(p, { throwIfNoEntry: false })?.isFile()) restrictToOwner(p);
   }
 }

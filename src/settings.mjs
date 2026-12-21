@@ -87,17 +87,13 @@ export function loadSettings(bridgeRoot) {
           ...(raw.globalSdkEnabled || {})
         }
       };
-    } catch {
-      merged = mergedDefaults();
+    } catch (cause) {
+      throw new Error("无法读取 settings.json，请恢复设置后重试", { cause });
     }
   }
   if (typeof merged.nodeSecret !== "string" || !/^[0-9a-f]{64}$/i.test(merged.nodeSecret)) {
     merged.nodeSecret = crypto.randomBytes(32).toString("hex");
-    try {
-      writeSecretFile(filePath, JSON.stringify(merged, null, 2) + "\n");
-    } catch {
-      // ignore
-    }
+    writeSecretFile(filePath, JSON.stringify(merged, null, 2) + "\n");
   }
   return merged;
 }

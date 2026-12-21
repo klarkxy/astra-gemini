@@ -10,6 +10,7 @@ import { deleteProject, getProject, listProjects, upsertProject } from "./regist
 import { pullSnapshot } from "./snapshot.mjs";
 import { applyPatch, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
 import { execVerify, listGlobalSdkCatalog, listSdks } from "./sdk-loader.mjs";
+import { prepareDataRoot, resolveDataRoot, resolveProjectsConfigPath } from "./data-root.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
 import { checkEnvironment, createTunnelManager } from "./tunnel.mjs";
 import { createTreeManager, PROTOCOL_VERSION } from "./tree.mjs";
@@ -19,7 +20,6 @@ import { createOAuthServer } from "./oauth.mjs";
 import { hardenSecretFiles, writeSecretFile } from "./secure-file.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_BRIDGE_ROOT = path.resolve(__dirname, "..");
 const UI_HTML_PATH = path.join(__dirname, "ui.html");
 
 const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -327,10 +327,9 @@ async function executeLocalTool(bridgeRoot, projectsConfigPath, name, args = {})
 }
 
 export function createBridgeServer(options = {}) {
-  const bridgeRoot = path.resolve(options.bridgeRoot || process.env.ASTRA_BRIDGE_ROOT || process.env.KIMI_BRIDGE_ROOT || DEFAULT_BRIDGE_ROOT);
-  const projectsConfigPath = path.resolve(
-    options.projectsConfigPath || process.env.ASTRA_PROJECTS_CONFIG || process.env.KIMI_PROJECTS_CONFIG || path.join(bridgeRoot, "projects.json")
-  );
+  const root = options.bridgeRoot;
+  const projectsConfigPath = resolveProjectsConfigPath(resolveDataRoot({ root }), options.projectsConfigPath);
+  const bridgeRoot = prepareDataRoot({ root, projectsConfigPath });
   const port = Number(options.port || process.env.PORT || 3939);
   const authMode = options.authMode ?? process.env.AUTH_MODE ?? "bearer";
   let authToken = options.authToken ?? process.env.ASTRA_TOKEN ?? process.env.KIMI_BRIDGE_TOKEN ?? "";
@@ -342,7 +341,7 @@ export function createBridgeServer(options = {}) {
   }
   mcpPathToken = String(mcpPathToken || "").trim();
   const fixedNodeId = options.nodeId || null;
-  hardenSecretFiles(bridgeRoot);
+  hardenSecretFiles(bridgeRoot, projectsConfigPath);
   const startedAt = Date.now();
   const recentLogs = [];
   const adminFailures = [];
