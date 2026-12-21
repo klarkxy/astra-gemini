@@ -332,18 +332,12 @@ function inventory(root, filter) {
     try {
       if (entry.deleting || entry.preparing) {
         const view = { project, backupId, createdAt: "", status: "failed", kind: "patch", files: [] };
-        let manifest = null;
-        if (fs.readdirSync(dir).length) {
-          try { manifest = load(dir, project, backupId, true); }
-          catch (error) {
-            if (!entry.deleting) throw error;
-          }
-        }
+        const manifest = entry.preparing && fs.readdirSync(dir).length ? load(dir, project, backupId, true) : null;
         if (entry.preparing && manifest && (manifest.status !== 'pending' || manifest.ready !== undefined ||
             manifest.progress || manifest.moving || manifest.retained || manifest.recoveryId || fs.readdirSync(dir).length !== 1)) {
           throw new Error('准备目录状态异常');
         }
-        records.push({ dir, deleting: true, preparing: entry.preparing, manifest, view });
+        records.push({ dir, deleting: true, preparing: entry.preparing, retry: entry.retry, manifest, view });
         continue;
       }
       const m = load(dir, project, backupId, true);

@@ -1,4 +1,4 @@
-import { assertBackupCapacity } from '../src/retention.mjs';
+import { assertBackupCapacity, removeSelected, retentionPlan } from '../src/retention.mjs';
 import { createBridgeServer } from '../src/server.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -142,6 +142,7 @@ test('capacity counts all history before writes, then releases the oldest eligib
   const large = path.join(dirs[2], 'files', 'a');
   t.mock.method(fs, 'lstatSync', (name, ...args) => {
     const info = stat(name, ...args);
+    if (args[0]?.bigint) return info;
     if (name === large) info.size = 1024 ** 3;
     return info;
   });
@@ -261,6 +262,7 @@ test('960 MiB has a cleanup candidate before a 64 MiB write plus metadata', t =>
   const large = path.join(dirs[2], 'files', 'a');
   t.mock.method(fs, 'lstatSync', (name, ...args) => {
     const info = stat(name, ...args);
+    if (args[0]?.bigint) return info;
     if (name === large && info) info.size += 960 * 1024 ** 2 - current;
     return info;
   });
@@ -371,6 +373,7 @@ test('regular cleanup at 900 MiB reclaims ten recent failed preparations for a 2
   const stat = fs.lstatSync;
   t.mock.method(fs, 'lstatSync', (name, ...args) => {
     const info = stat(name, ...args);
+    if (args[0]?.bigint) return info;
     if (info && payloads.has(name)) {
       info.size += Math.floor(padding / failed.length);
       if (name === path.join(failed[0], 'files', 'a')) info.size += padding % failed.length;
@@ -522,46 +525,50 @@ test('space failure before recovery association cannot evict the source', t => {
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
 });
 
-test('nonempty tombstone retries after final rmdir failure and preserves active references', t => {
-  const f = fixture(t, 2);
-  const id = path.basename(f.dirs[1]);
-  const target = path.join(path.dirname(f.dirs[1]), '.deleting-' + id);
+test('unknown tombstone additions after final rmdir failure survive both cleanup modes', t => {
+  const f = fixture(t, 3);
+  const id = path.basename(f.dirs[2]);
+  let target;
   const remove = fs.rmdirSync;
   const fault = t.mock.method(fs, 'rmdirSync', dir => {
-    if (dir === target) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    if (dir.endsWith(id)) {
+      target = dir;
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    }
     return remove(dir);
   });
   assert.throws(() => cleanupBackups(f.base, backupPage(f.base).revision), { code: 'EACCES' });
   fault.mock.restore();
-  fs.writeFileSync(path.join(target, 'residue'), 'partial');
-  const page = backupPage(f.base);
-  assert.equal(page.blocked, false);
-  assert.equal(page.eligible, 1);
-  const source = f.manifest(f.dirs[0]);
-  const saved = fs.readFileSync(source);
-  fs.writeFileSync(source, JSON.stringify({ ...JSON.parse(saved), recoveryId: id }));
-  assert.throws(() => cleanupBackups(f.base, page.revision));
-  assert.equal(backupPage(f.base, 1, true).eligible, 0);
-  fs.writeFileSync(source, saved);
-  assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
-  assert.ok(fs.existsSync(source));
-  assert.equal(fs.existsSync(target), false);
+  const nested = path.join(target, 'mystery', 'nested');
+  fs.mkdirSync(nested, { recursive: true });
+  const unknown = [path.join(target, 'unrelated-user-file.txt'), path.join(nested, 'data.bin')];
+  for (const file of unknown) fs.writeFileSync(file, 'keep');
+  for (const reserve of [false, true]) {
+    const page = backupPage(f.base, 1, reserve);
+    assert.equal(page.blocked, false);
+    cleanupBackups(f.base, page.revision, reserve);
+    for (const file of unknown) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  }
+  assert.equal(fs.existsSync(f.dirs[1]), false);
+  assert.ok(fs.existsSync(f.dirs[0]));
 });
 
-test('200 tombstones with missing or damaged manifests release quota', t => {
+test('200 unverified tombstones with missing or damaged manifests preserve unknown files without consuming backup slots', t => {
   const f = fixture(t, 1);
   const parent = path.dirname(f.dirs[0]);
+  const files = [];
   for (let i = 0; i < 200; i++) {
     const dir = path.join(parent, '.deleting-' + f.id.split('_')[0] + '_' + i.toString().padStart(12, '0'));
     fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'files', 'a'), 'partial');
+    files.push(path.join(dir, 'files', 'a'));
+    fs.writeFileSync(files.at(-1), 'partial');
     if (i % 2) fs.writeFileSync(f.manifest(dir), '{');
   }
-  assert.throws(() => assertBackupCapacity(f.base, 1), /200/);
   const page = backupPage(f.base);
   assert.equal(page.blocked, false);
-  assert.equal(page.eligible, 200);
-  assert.equal(cleanupBackups(f.base, page.revision).removed, 200);
+  assert.equal(page.eligible, 0);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 0);
+  assert.ok(files.every(file => fs.existsSync(file)));
   assert.doesNotThrow(() => assertBackupCapacity(f.base, 1));
   assert.ok(rollbackBackup(f.base, f.cfg, f.id).ok);
 });
@@ -588,4 +595,76 @@ test('failed recovery publication after association remains protected and resuma
   assert.ok(retry.ok, retry.error);
   assert.equal(retry.recoveryId, result.recoveryId);
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
+});
+
+function interruptDeletion(t, f, dirs) {
+  const records = f.dirs.map(dir => {
+    const manifest = JSON.parse(fs.readFileSync(f.manifest(dir)));
+    return { dir, manifest, view: manifest };
+  });
+  const plan = retentionPlan(records, () => true, true);
+  assert.equal(plan.selected.length, dirs.length);
+  const unlink = fs.unlinkSync;
+  const fault = t.mock.method(fs, 'unlinkSync', name => {
+    if (path.basename(name) === 'a') throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return unlink(name);
+  });
+  for (const record of plan.selected) {
+    assert.throws(() => removeSelected({ ...plan, selected: [record] }, plan.summary.revision), { code: 'EACCES' });
+  }
+  fault.mock.restore();
+  const parent = path.dirname(f.dirs[0]);
+  return fs.readdirSync(parent).filter(name => name.startsWith('.deleting-') && !name.endsWith('.json')).map(name => path.join(parent, name));
+}
+
+test('200 confirmed tombstones resume in batches while referenced entries stay protected', t => {
+  const f = fixture(t, 201);
+  const dirs = interruptDeletion(t, f, f.dirs.slice(1));
+  assert.equal(dirs.length, 200);
+  const source = f.manifest(f.dirs[0]);
+  const saved = fs.readFileSync(source);
+  const id = JSON.parse(fs.readFileSync(f.manifest(dirs[0]))).backupId;
+  for (const dir of dirs) fs.unlinkSync(f.manifest(dir));
+  assert.throws(() => assertBackupCapacity(f.base, 1), /200/);
+  const stale = backupPage(f.base);
+  assert.equal(stale.eligible, 200);
+  fs.writeFileSync(source, JSON.stringify({ ...JSON.parse(saved), recoveryId: id }));
+  assert.throws(() => cleanupBackups(f.base, stale.revision));
+  const page = backupPage(f.base);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 199);
+  assert.equal(fs.readFileSync(path.join(dirs[0], 'files', 'a'), 'utf8'), 'A\n');
+  assert.doesNotThrow(() => assertBackupCapacity(f.base, 1));
+  fs.writeFileSync(source, saved);
+  assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.dirs[0])), [f.id]);
+});
+
+test('deletion plan excludes later additions and replacements even with a damaged manifest', t => {
+  const f = fixture(t, 3);
+  const [a, b] = interruptDeletion(t, f, f.dirs.slice(1));
+  const unknown = path.join(a, 'files', 'unknown');
+  fs.writeFileSync(unknown, 'keep');
+  fs.writeFileSync(f.manifest(a), '{');
+  const replaced = path.join(b, 'files', 'a');
+  fs.writeFileSync(replaced, 'replacement');
+  cleanupBackups(f.base, backupPage(f.base).revision);
+  assert.equal(fs.existsSync(path.join(a, 'files', 'a')), false);
+  assert.equal(fs.readFileSync(unknown, 'utf8'), 'keep');
+  assert.equal(fs.readFileSync(f.manifest(a), 'utf8'), '{');
+  assert.equal(fs.readFileSync(replaced, 'utf8'), 'replacement');
+  assert.equal(backupPage(f.base).total, 1);
+});
+
+test('missing, malformed or tampered deletion plans never authorize deletion', t => {
+  const f = fixture(t, 4);
+  const dirs = interruptDeletion(t, f, f.dirs.slice(1));
+  fs.unlinkSync(dirs[0] + '.json');
+  fs.writeFileSync(dirs[1] + '.json', '{');
+  const receipt = JSON.parse(fs.readFileSync(dirs[2] + '.json'));
+  receipt[2].push('../unrelated-user-file.txt');
+  fs.writeFileSync(dirs[2] + '.json', JSON.stringify(receipt));
+  const page = backupPage(f.base, 1, true);
+  assert.equal(page.blocked, false);
+  assert.equal(cleanupBackups(f.base, page.revision, true).removed, 0);
+  for (const dir of dirs) assert.equal(fs.readFileSync(path.join(dir, 'files', 'a'), 'utf8'), 'A\n');
 });

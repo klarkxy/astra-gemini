@@ -28,6 +28,42 @@ export function withBackupLock(root, operation) {
   try { return operation(); } finally { fs.rmdirSync(lock); }
 }
 
+// Only match paths discovered by lstat. Never resolve a path supplied by a deletion plan.
+function fingerprint(dir, file) {
+  const s = fs.lstatSync(file, { bigint: true });
+  const rel = path.relative(dir, file).split(path.sep).join('/');
+  return JSON.stringify([rel, String(s.dev), String(s.ino), String(s.birthtimeNs),
+    s.isDirectory() ? 'dir' : s.isFile() ? `${s.size}:${s.mtimeNs}` : 'link']);
+}
+
+function deletionPlan(dir, project, id, files, folders) {
+  return JSON.stringify([project, id, [...files, ...folders].map(file => fingerprint(dir, file)).sort()]);
+}
+
+function readDeletion(dir, project, id) {
+  const sidecar = dir + '.json';
+  const empty = !fs.readdirSync(dir).length;
+  const fallback = empty ? { owned: [], folders: [], bytes: 0 } : null;
+  if (!fs.lstatSync(sidecar, { throwIfNoEntry: false })?.isFile()) return fallback;
+  let plan, parsed;
+  try {
+    plan = fs.readFileSync(sidecar, 'utf8');
+    if (path.basename(dir) !== cleanupPrefix + crypto.hash('sha256', plan) + '-' + id) return fallback;
+    parsed = JSON.parse(plan);
+  } catch { return fallback; }
+  if (!Array.isArray(parsed)) return fallback;
+  const [owner, backupId, entries] = parsed;
+  if (owner !== project || backupId !== id || !Array.isArray(entries) || !entries.every(e => typeof e === 'string')) return fallback;
+  const allowed = new Set(entries);
+  const files = new Set(), folders = new Set();
+  measure(dir, files, folders);
+  const matches = file => allowed.has(fingerprint(dir, file));
+  const owned = [...files].filter(file => matches(file) && fs.lstatSync(file).isFile());
+  const parents = [...folders].filter(matches).sort((a, b) => b.length - a.length);
+  const bytes = owned.reduce((sum, file) => sum + fs.lstatSync(file).size, 0);
+  return { owned, folders: parents, bytes, sidecar, plan };
+}
+
 export function* backupDirectories(root, filter) {
   const base = path.join(root, ".bridge-backup");
   if (!directory(base)) return;
@@ -38,9 +74,17 @@ export function* backupDirectories(root, filter) {
     for (const backupId of fs.readdirSync(parent)) {
       const dir = path.join(parent, backupId);
       if (!fs.lstatSync(dir).isDirectory()) continue;
-      const deleting = backupId.startsWith(cleanupPrefix) && backupName.test(backupId.slice(cleanupPrefix.length));
+      if (backupId.startsWith(cleanupPrefix)) {
+        const suffix = backupId.slice(cleanupPrefix.length);
+        const id = suffix.replace(/^[a-f0-9]{64}-/, '');
+        if (backupName.test(id)) {
+          const retry = readDeletion(dir, project, id);
+          if (retry) yield { project, backupId: id, dir, deleting: true, retry };
+          continue;
+        }
+      }
       const preparing = backupId.startsWith('.preparing-') && backupName.test(backupId.slice('.preparing-'.length));
-      yield { project, backupId: deleting || preparing ? backupId.slice(backupId.indexOf('-') + 1) : backupId, dir, deleting, preparing };
+      yield { project, backupId: preparing ? backupId.slice(backupId.indexOf('-') + 1) : backupId, dir, preparing };
     }
   }
 }
@@ -65,8 +109,8 @@ function measure(dir, files, folders) {
 export function assertBackupCapacity(root, additionalBytes) {
   let bytes = additionalBytes;
   let count = 1;
-  for (const { dir } of backupDirectories(root)) {
-    bytes += measure(dir);
+  for (const { dir, retry } of backupDirectories(root)) {
+    bytes += retry ? retry.bytes : measure(dir);
     count++;
   }
   if (bytes > maxBytes || count > maxCount) {
@@ -83,16 +127,18 @@ export function retentionPlan(records, verify, reserve = false) {
   let bytes = 0;
   for (const record of records) {
     const { dir, manifest: m } = record;
+    if (record.retry) {
+      Object.assign(record, record.retry);
+      bytes += record.bytes;
+      continue;
+    }
     const files = new Set();
     const folders = new Set();
     record.bytes = measure(dir, files, folders);
     bytes += record.bytes;
-    if (record.deleting && !m) {
-      // Only a confirmed rename authorizes cleanup without a readable manifest.
-      if (record.preparing && (files.size || folders.size)) { blockedReason = "manifest"; continue; }
-      if (folders.has(path.join(dir, "retained")) || ![...files].every(file => fs.lstatSync(file).isFile())) continue;
-      record.owned = [...files];
-      record.folders = [...folders].sort((a, b) => b.length - a.length);
+    if (record.preparing && !files.size && !folders.size) {
+      record.owned = [];
+      record.folders = [];
       continue;
     }
     if (!m) { blockedReason = "manifest"; continue; }
@@ -155,29 +201,52 @@ export function retentionPlan(records, verify, reserve = false) {
     if (!record.owned || protectedIds.has(record.view.backupId) || (record.deleting && referenced.has(record.view.backupId))) continue;
     if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
         bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
+    record.plan = record.retry?.plan ?? deletionPlan(record.dir, record.view.project, record.view.backupId, record.owned, record.folders);
     selected.push(record);
     eligibleBytes += record.bytes;
   }
   const revision = crypto.hash("sha256", JSON.stringify([reserve,
     records.map(r => [r.view.project, r.view.backupId, r.deleting, r.preparing, r.manifest, r.bytes]),
-    selected.map(r => [r.view.project, r.view.backupId, r.deleting && !r.manifest ? [...r.owned, ...r.folders].map(p => path.relative(r.dir, p)) : null])]));
+    selected.map(r => [r.view.project, r.view.backupId, r.plan])]));
   return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, blockedReason, pageSize } };
 }
 
 export function removeSelected({ selected, summary }, revision) {
   if (summary.blocked || summary.revision !== revision) throw new Error("备份已变化或损坏，请刷新并重新检查");
-  for (const { dir, deleting, owned, folders } of selected) {
-    const target = deleting ? dir : path.join(path.dirname(dir), cleanupPrefix + path.basename(dir));
+  for (const { dir, deleting, owned, folders, plan, retry } of selected) {
+    // A fresh nonce keeps an interrupted pre-rename write from blocking a later attempt.
+    const receipt = deleting ? plan : JSON.stringify([...JSON.parse(plan), crypto.randomUUID()]);
+    const target = deleting ? dir : path.join(path.dirname(dir), cleanupPrefix + crypto.hash('sha256', receipt) + '-' + path.basename(dir));
+    const sidecar = deleting ? retry?.sidecar : target + '.json';
     if (!deleting) {
       if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("清理目录已存在，请刷新重试");
-      fs.renameSync(dir, target);
+      const fd = fs.openSync(sidecar, 'wx', 0o600);
+      try {
+        try {
+          fs.writeFileSync(fd, receipt);
+          fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+        fs.renameSync(dir, target);
+      } catch (error) {
+        fs.unlinkSync(sidecar);
+        throw error;
+      }
     }
-    const moved = file => path.join(target, path.relative(dir, file));
+    const allowed = new Set(JSON.parse(plan)[2]);
+    const moved = file => {
+      const dest = path.join(target, path.relative(dir, file));
+      if (!allowed.has(fingerprint(target, dest))) throw new Error("清理对象已变化，请刷新重试");
+      return dest;
+    };
     const manifest = path.join(dir, "manifest.json");
     for (const file of owned) if (file !== manifest) fs.unlinkSync(moved(file));
-    for (const folder of folders) fs.rmdirSync(moved(folder));
+    for (const folder of folders) {
+      const dest = moved(folder);
+      if (!fs.readdirSync(dest).length) fs.rmdirSync(dest);
+    }
     if (owned.includes(manifest)) fs.unlinkSync(moved(manifest));
-    fs.rmdirSync(target);
+    if (sidecar && fs.lstatSync(sidecar).isFile() && fs.readFileSync(sidecar, 'utf8') === receipt) fs.unlinkSync(sidecar);
+    if (!fs.readdirSync(target).length) fs.rmdirSync(target);
   }
   return { removed: selected.length };
 }
