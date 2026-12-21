@@ -1216,3 +1216,122 @@ test('second manifest crash releases the slot and bytes only for the verified pr
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
   assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
 });
+
+function crashSave(f, stage, rollback = false) {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { applyPatch, rollbackBackup } from './src/patch.mjs';
+    const rename = fs.renameSync;
+    let count = 0;
+    fs.renameSync = (src, dest) => {
+      if (dest.endsWith('manifest.json') && ++count === Number(process.argv[4])) process.exit(77);
+      return rename(src, dest);
+    };
+    const [base, cfg, patch, , id] = process.argv.slice(1);
+    if (id) rollbackBackup(base, JSON.parse(cfg), id);
+    else applyPatch(base, JSON.parse(cfg), { patch });
+  `, f.base, JSON.stringify(f.cfg), previewPatch, String(stage), rollback ? f.id : ''], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
+  const parent = path.dirname(f.dirs[0]);
+  const tmp = fs.readdirSync(parent, { recursive: true }).find(n => n.endsWith('.tmp'));
+  return path.join(parent, tmp);
+}
+
+test('ready rename crash releases 200 slots and protects unverifiable files', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const tmp = crashSave(f, 3);
+  const dir = path.dirname(tmp);
+  const current = JSON.parse(fs.readFileSync(f.manifest(dir)));
+  const ready = JSON.parse(fs.readFileSync(tmp));
+  assert.equal(current.ready, undefined);
+  assert.equal(ready.ready, true);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  fs.writeFileSync(tmp, JSON.stringify({ ...ready, createdAt: 'other' }, null, 2));
+  assert.throws(() => cleanupBackups(f.base, page.revision));
+  assert.equal(backupPage(f.base, 1, true).eligible, 0);
+  fs.writeFileSync(tmp, JSON.stringify(ready, null, 2));
+  const saved = path.join(f.base, 'original');
+  fs.renameSync(f.dirs[0], saved);
+  for (let i = 1; i < 200; i++) {
+    const id = current.createdAt.replace(/[:.]/g, '-') + '_' + i.toString().padStart(12, '0');
+    const copy = path.join(path.dirname(dir), id);
+    fs.cpSync(dir, copy, { recursive: true });
+    // Include legacy checkpoints whose temporary names were random UUIDs.
+    fs.unlinkSync(path.join(copy, path.basename(tmp)));
+    for (const [name, m] of [['manifest.json', current], [crypto.randomUUID() + '.tmp', ready]]) {
+      m.backupId = id;
+      const fields = [m.project, id, m.kind, m.identity, m.entries];
+      if (m.preview) fields.push(['preview', m.preview]);
+      m.entryDigest = crypto.hash('sha256', JSON.stringify(fields));
+      fs.writeFileSync(path.join(copy, name), JSON.stringify(m, null, 2));
+    }
+  }
+  const apply = () => applyPatch(f.base, f.cfg, { patch: previewPatch });
+  assert.throws(apply, /200/);
+  const full = backupPage(f.base);
+  assert.equal(full.eligible, 200);
+  assert.equal(full.eligibleBytes, full.bytes);
+  assert.equal(cleanupBackups(f.base, full.revision).removed, 200);
+  assert.equal(backupPage(f.base).bytes, 0);
+  fs.renameSync(saved, f.dirs[0]);
+  assert.ok(apply().ok);
+});
+
+test('completed rename crash allows rollback and then only the obsolete temp is removed', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const tmp = crashSave(f, 4);
+  const id = path.basename(path.dirname(tmp));
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'C\n');
+  const blocked = rollbackBackup(f.base, f.cfg, id);
+  const result = rollbackBackup(f.base, f.cfg, id, blocked.confirmation);
+  assert.ok(result.ok, result.error);
+  const page = backupPage(f.base);
+  assert.equal(page.eligibleBytes, fs.statSync(tmp).size);
+  cleanupBackups(f.base, page.revision);
+  assert.equal(fs.existsSync(tmp), false);
+  assert.ok(fs.existsSync(f.manifest(path.dirname(tmp))));
+  assert.ok(rollbackBackup(f.base, f.cfg, result.recoveryId).ok);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'C\n');
+});
+
+test('rollback manifest rename crash keeps the published point resumable', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const tmp = crashSave(f, 4, true);
+  const page = backupPage(f.base);
+  assert.equal(page.eligibleBytes, fs.statSync(tmp).size);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(fs.existsSync(tmp), false);
+  assert.ok(rollbackBackup(f.base, f.cfg, f.id).ok);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
+});
+
+for (const stage of [2, 3, 5, 6, 7, 8, 9]) test(`interrupted rollback save ${stage} rejects altered temp bytes and resumes`, t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const tmp = crashSave(f, stage, true);
+  const original = fs.readFileSync(tmp);
+  const invalid = JSON.parse(original);
+  invalid.status = 'failed';
+  fs.writeFileSync(tmp, JSON.stringify(invalid, null, 2));
+  const blocked = backupPage(f.base);
+  // Before the source publishes progress, its unlinked recovery copy is independently disposable.
+  assert.equal(blocked.eligible, stage === 3 ? 1 : 0);
+  cleanupBackups(f.base, blocked.revision);
+  assert.equal(fs.readFileSync(tmp, 'utf8'), JSON.stringify(invalid, null, 2));
+  fs.writeFileSync(tmp, original);
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(fs.existsSync(tmp), false);
+  assert.ok(fs.existsSync(f.manifest(f.dirs[0])));
+  let result = rollbackBackup(f.base, f.cfg, f.id);
+  if (result.confirmation) result = rollbackBackup(f.base, f.cfg, f.id, result.confirmation);
+  assert.ok(result.ok, result.error);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
+});

@@ -200,14 +200,63 @@ function entryDigest(m) {
 
 const temporaryManifest = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/;
 
+// Bind each temporary UUID to the exact serialized save, including rollback-only
+// fields outside entryDigest. The random prefix keeps retries independent.
+function temporaryName(bytes, nonce = crypto.randomBytes(4).toString('hex')) {
+  const hash = crypto.createHash('sha256').update(nonce).update(bytes).digest('hex');
+  return `${nonce}-${hash.slice(0, 4)}-8${hash.slice(4, 7)}-a${hash.slice(7, 10)}-${hash.slice(10, 22)}.tmp`;
+}
+
+function verifiedTemps(dir, m) {
+  const names = fs.readdirSync(dir).filter(name => temporaryManifest.test(name));
+  if (!names.length) return [];
+  const verified = [];
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > FILE_LIMIT) return [];
+      const bytes = fs.readFileSync(file);
+      const next = load(dir, m.project, m.backupId, false, name);
+      if (next.createdAt !== m.createdAt || next.identity !== m.identity || next.kind !== m.kind ||
+          next.entries.length !== m.entries.length || next.entries.some((entry, i) =>
+            entry.path !== m.entries[i].path || entry.before !== m.entries[i].before ||
+            (m.entries[i].after !== undefined && entry.after !== m.entries[i].after))) return [];
+      if (temporaryName(bytes, name.slice(0, 8)) === name && bytes.equals(Buffer.from(JSON.stringify(next, null, 2)))) {
+        verified.push(file);
+        continue;
+      }
+      // Older random UUIDs have no content binding. Reconstruct only deterministic transitions.
+      if (name[14] !== '4' || m.kind !== 'patch' || m.status !== 'pending' || m.preview?.patch) return [];
+      const expected = structuredClone(m);
+      if (m.ready === true) {
+        expected.status = 'completed';
+        delete expected.progress;
+        delete expected.moving;
+        delete expected.retained;
+        delete expected.recoveryId;
+      } else if (m.preview && m.entries.every(e => validHash(e.after))) {
+        delete expected.preview;
+        expected.ready = true;
+      } else return [];
+      expected.entryDigest = entryDigest(expected);
+      if (!bytes.equals(Buffer.from(JSON.stringify(expected, null, 2)))) return [];
+      verified.push(file);
+    } catch { return []; }
+  }
+  return verified;
+}
+
 function save(dir, manifest) {
   manifest.entryDigest = entryDigest(manifest);
-  const temp = path.join(dir, crypto.randomUUID() + ".tmp");
+  const bytes = JSON.stringify(manifest, null, 2);
+  const temp = path.join(dir, temporaryName(bytes));
   try {
-    fs.writeFileSync(temp, JSON.stringify(manifest, null, 2), { flag: "wx", flush: true });
-    fs.renameSync(temp, path.join(dir, "manifest.json"));
-  } finally {
-    fs.rmSync(temp, { force: true });
+    fs.writeFileSync(temp, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    fs.renameSync(temp, path.join(dir, 'manifest.json'));
+  } catch (error) {
+    if (error.code !== 'EEXIST') fs.rmSync(temp, { force: true });
+    throw error;
   }
 }
 
@@ -590,7 +639,8 @@ function inventory(root, filter) {
       }
       const m = load(dir, project, backupId, true);
       if (filter && filter !== m.project) continue;
-      records.push({ dir, manifest: m, view: { project: m.project, backupId, createdAt: m.createdAt,
+      const temps = verifiedTemps(dir, m);
+      records.push({ dir, manifest: m, temps, view: { project: m.project, backupId, createdAt: m.createdAt,
         status: m.preparing && m.status === "completed" ? "pending" : m.status, kind: m.kind, recoverable: interruptedPatch(m), files: m.entries.map(e => e.path),
         retained: m.retained, processed: m.progress?.processed, remaining: m.progress?.remaining,
         recoveryId: m.progress?.recoveryId ?? m.recoveryId } });

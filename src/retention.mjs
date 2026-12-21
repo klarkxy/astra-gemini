@@ -211,6 +211,7 @@ export function retentionPlan(records, verify, reserve = false, previewFiles, lo
       try { owned.push(...previewFiles(dir, m, files)); }
       catch { continue; }
     }
+    for (const tmp of record.temps ?? []) if (!owned.includes(tmp)) owned.push(tmp);
     owned.push(path.join(dir, "manifest.json"));
     // A failed copy or interrupted deletion can leave only a subset of the declared files.
     if (!failedPreparation && !record.deleting && owned.length !== files.size) continue;
@@ -234,12 +235,19 @@ export function retentionPlan(records, verify, reserve = false, previewFiles, lo
   const priority = r => r.deleting ? 0 : r.failedPreparation ? 1 : 2;
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
-    if (!record.owned || protectedIds.has(record.view.backupId) || (record.deleting && referenced.has(record.view.backupId))) continue;
-    if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && slots - releasedSlots < maxCount &&
-        bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
+    const protectedPoint = protectedIds.has(record.view.backupId) || (record.deleting && referenced.has(record.view.backupId));
+    const withinLimits = !reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff &&
+      slots - releasedSlots < maxCount && bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2;
+    if (!record.owned || protectedPoint || withinLimits) {
+      if (!record.temps?.length || record.failedPreparation) continue;
+      record.tempOnly = true;
+      record.owned = record.temps;
+      record.folders = [];
+      record.reclaimableBytes = record.temps.reduce((sum, file) => sum + fs.lstatSync(file).size, 0);
+    }
     record.plan = record.retry?.plan ?? deletionPlan(record.dir, record.view.project, record.view.backupId, record.owned, record.folders);
     selected.push(record);
-    if (!record.orphan) releasedSlots++;
+    if (!record.orphan && !record.tempOnly) releasedSlots++;
     eligibleBytes += record.reclaimableBytes ?? record.actualBytes;
   }
   const revision = crypto.hash("sha256", JSON.stringify([reserve, looseBytes,
@@ -250,7 +258,15 @@ export function retentionPlan(records, verify, reserve = false, previewFiles, lo
 
 export function removeSelected({ selected, summary }, revision) {
   if (summary.blocked || summary.revision !== revision) throw new Error("备份已变化或损坏，请刷新并重新检查");
-  for (const { dir, deleting, preparing, owned, folders, plan, retry } of selected) {
+  for (const { dir, deleting, preparing, owned, folders, plan, retry, tempOnly } of selected) {
+    if (tempOnly) {
+      const allowed = new Set(JSON.parse(plan)[2]);
+      for (const file of owned) {
+        if (!allowed.has(fingerprint(dir, file))) throw new Error('临时清单已变化，请刷新重试');
+        fs.unlinkSync(file);
+      }
+      continue;
+    }
     // Staged manifests are already isolated. Never derive a tombstone ID from their prefix.
     if (preparing && !deleting) throw new Error('准备目录只能原地清理');
     if (retry?.orphan) {
