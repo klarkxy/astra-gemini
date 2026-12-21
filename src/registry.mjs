@@ -144,6 +144,12 @@ export function upsertProject(configPath, projectId, entry) {
     if (exists && entry.intent === "create") throw new Error("项目别名已存在，请刷新后编辑。");
     if (!exists && entry.intent === "update") throw new Error("项目已移除，请刷新列表。");
   }
+  if (Object.hasOwn(entry, "expectedPermissions")) {
+    const current = exists && projectPermissions(cfg[projectId]);
+    if (!current || !isDeepStrictEqual(entry.expectedPermissions, { mode: current.mode, sdks: current.sdks })) {
+      throw new Error("项目权限已变更，请刷新并重新编辑。");
+    }
+  }
   const project = exists ? { ...cfg[projectId] } : {
     mode: "readonly",
     sdks: ["fs_read"],

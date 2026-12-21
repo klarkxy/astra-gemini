@@ -1632,15 +1632,30 @@ for (const forwarded of [false, true]) {
     await checkReadonly(41);
     assert.ok(!fs.existsSync(marker));
     await save({ mode: "direct", sdks: ["npm", "fs_read"], allowedScripts: ["test"] });
-    assert.equal((await patch(41, 42)).structuredContent.ok, true);
+    const applied = (await patch(41, 42)).structuredContent;
+    assert.equal(applied.ok, true);
+    const restore = () => fetch(target + "/api/backups/rollback", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+      body: JSON.stringify({ project: "demo", backupId: applied.backupId })
+    });
     assert.equal((await run(testScript)).structuredContent.result.ok, true);
     assert.equal((await run('return await sdk.npm.run("build")')).structuredContent.result.ok, false);
     await save({ mode: "readonly" });
     await checkReadonly(42);
+    assert.equal((await restore()).status, 400);
+    assert.equal(fs.readFileSync(file, "utf8"), "export const answer = 42;\n");
     assert.equal(fs.readFileSync(marker, "utf8"), "x");
     await save({ mode: "direct" });
+    assert.equal((await (await restore()).json()).ok, true);
+    assert.equal(fs.readFileSync(file, "utf8"), "export const answer = 41;\n");
     assert.deepEqual(await names(), ["fs_read"]);
     await save({ sdks: [] });
+    const stale = await fetch(target + "/api/projects", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+      body: JSON.stringify({ intent: "update", project: "demo", mode: "readonly", sdks: ["fs_read"],
+        expectedPermissions: { mode: "direct", sdks: ["fs_read"] } })
+    });
+    assert.equal(stale.status, 400);
     assert.equal((await run("return 1")).isError, true);
     assert.deepEqual(await names(), []);
   });

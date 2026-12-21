@@ -108,6 +108,12 @@ export function ProjectsPage() {
     }
   }
 
+  if (editing && (update.mode !== undefined || update.sdks !== undefined)) {
+    update.expectedPermissions = { mode: editing.mode ?? "readonly", sdks: editing.sdks };
+  }
+  const sdkNames = new Set(sdks.map(s => s.name));
+  if (Array.isArray(previous)) for (const name of previous) sdkNames.add(name);
+
   async function save(confirmed = false) {
     if (projects.some((p) => p.project === project) !== Boolean(editing)) {
       toast(editing ? "项目已移除，请重新选择" : "项目别名已存在，请从列表编辑");
@@ -201,21 +207,21 @@ export function ProjectsPage() {
                   />
                   全部 SDK（含未来新增）
                 </label>
-                {sdks.map((s) => (
-                  <label key={s.name} className="flex cursor-pointer items-center gap-1.5 text-[13px]">
+                {[...sdkNames].map((name) => (
+                  <label key={name} className="flex cursor-pointer items-center gap-1.5 text-[13px]">
                     <Checkbox
-                      disabled={wildcard || (mode === "readonly" && s.name !== "fs_read")}
-                      checked={wildcard || checked.has(s.name)}
+                      disabled={wildcard || (mode === "readonly" && name !== "fs_read")}
+                      checked={wildcard || checked.has(name)}
                       onCheckedChange={(c) => {
                         setChecked((prev) => {
                           const next = new Set(prev);
-                          if (c) next.add(s.name);
-                          else next.delete(s.name);
+                          if (c) next.add(name);
+                          else next.delete(name);
                           return next;
                         });
                       }}
                     />
-                    {s.name}
+                    {name}
                   </label>
                 ))}
               </div>
