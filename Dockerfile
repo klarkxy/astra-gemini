@@ -9,7 +9,7 @@ WORKDIR /app
 
 COPY package.json ./
 COPY src ./src
-COPY sdks ./sdks
+COPY sdks/global ./sdks/global
 COPY docker/entrypoint.sh ./docker/entrypoint.sh
 COPY docker/settings-init.mjs ./docker/settings-init.mjs
 COPY docker/projects.default.json ./docker/projects.default.json
@@ -20,7 +20,7 @@ RUN chmod +x ./docker/entrypoint.sh \
     && mkdir -p /data /workspace/demo \
     && chown -R node:node /data /workspace
 
-ENV ASTRA_BRIDGE_ROOT=/data \
+ENV ASTRA_MODE=docker \
     HOST=0.0.0.0 \
     PORT=3939
 

@@ -91,7 +91,7 @@ function runWorker(payload, { cwd, timeoutMs = 30_000, timeoutCapMs = 120_000 })
       }
     });
 
-    child.stdin.write(JSON.stringify(payload));
+    child.stdin.write(JSON.stringify({ ...payload, bridgeRoot: path.resolve(payload.bridgeRoot) }));
     child.stdin.end();
   });
 }

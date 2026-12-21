@@ -24,3 +24,8 @@ gateway/cloudflare/node_modules/
 gateway/cloudflare/.wrangler/
 gateway/cloudflare/.dev.vars
 deploy/local.json
+/.astra-data.json
+/data/
+/data.backup-*/
+/data.incomplete-*/
+/data.stage-*/

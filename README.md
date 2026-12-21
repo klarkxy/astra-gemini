@@ -17,7 +17,7 @@
 
 1. 克隆或解压本仓库到任意目录。
 2. 右键 `install.ps1` → **使用 PowerShell 运行**（检查 Node/Git、生成四个密钥文件、运行测试并创建桌面快捷方式）。
-3. 双击桌面 **Astra Gemini**（或 `Start-AstraGemini.vbs`），托盘驻留并自动打开控制台 `http://127.0.0.1:3939/ui`。
+3. 双击桌面 **Astra Gemini**，托盘驻留并自动打开控制台 `http://127.0.0.1:3939/ui`。
 
 ### 手动启动 / Docker
 
@@ -37,6 +37,14 @@ Linux VPS 可结合 `docker-compose.host.yml` 启动后通过 SSH 隧道访问�
 ```bash
 npm run deploy:vps -- --host <ssh> --dry-run
 ```
+
+## 数据目录和旧版迁移
+
+显式 `ASTRA_BRIDGE_ROOT` 优先，其次兼容 `KIMI_BRIDGE_ROOT`。启动器通过 `ASTRA_MODE` 选择布局。桌面快捷方式保留安装时的布局和显式数据目录。便携版默认按程序位置查找 `data`，搬迁后重新创建快捷方式。直接双击无参数的 `Start-AstraGemini.vbs` 使用当前环境，未设置时按源码启动。源码默认 `source`，沿用仓库根目录。安装版 `installed` 使用 `%LOCALAPPDATA%\AstraGemini`，便携版 `portable` 使用程序旁的 `data`，Docker 使用 `/data`。升级只更新程序和内置 SDK。自定义 SDK 放在数据目录的 `sdks/global` 和 `sdks/projects/<项目名>`，同名时项目配置优先，其次是用户全局 SDK。
+
+1. 退出旧托盘并停止服务。安装版和便携版首次启动会查找程序旁的旧数据，安装版也检查已有便携目录。若有多份来源，用 `ASTRA_MIGRATE_FROM` 指定其中一个，并选择空目标。迁移完成后清除该变量。已有版本记录的目标会拒绝再次显式迁移，即使来源相同。项目源码仍留在原位置。
+2. 启动前可运行 `node src/data-root.mjs`，按同样的环境配置执行迁移并输出目标路径。程序先复制到目标旁的 `.incomplete-*` 临时目录，逐文件校验成功后原子重命名为 `.backup-*` 正式备份，再从备份暂存并发布目标。目标内 `.astra-data.json` 记录数据版本和备份名。请妥善保管含密钥的原件与备份。
+3. 中断后请停服并从原目录重试。`.incomplete-*` 是未完成的备份，`.stage-*` 是尚未发布的目标。两者均不能直接启动或作为迁移来源。若目标发布失败，已验证的 `.backup-*` 仍保留。恢复时将该正式备份设为 `ASTRA_MIGRATE_FROM`，另选空目录作为目标。遇到较新版本，请改用相应版本的程序。
 
 ## 接入 Gemini Web
 

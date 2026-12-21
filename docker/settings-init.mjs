@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import { prepareDataRoot } from "../src/data-root.mjs";
 import { getSettingsPath, loadSettings, saveSettings } from "../src/settings.mjs";
 
-const bridgeRoot = process.env.ASTRA_BRIDGE_ROOT || "/data";
+process.env.ASTRA_MODE ||= "docker";
+const bridgeRoot = prepareDataRoot();
 
 // 首次启动才播种环境变量：控制台对设置的修改优先级高于 env。
 const firstBoot = !fs.existsSync(getSettingsPath(bridgeRoot));

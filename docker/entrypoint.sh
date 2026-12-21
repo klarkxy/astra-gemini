@@ -1,17 +1,16 @@
 #!/bin/sh
 set -e
 
-DATA=/data
-
-# SDKs are resolved from <bridgeRoot>/sdks; bridgeRoot is the /data volume.
-mkdir -p "$DATA/sdks/projects"
-ln -sfn /app/sdks/global "$DATA/sdks/global"
+umask 077
+export ASTRA_MODE="${ASTRA_MODE:-docker}"
+DATA=$(node /app/src/data-root.mjs)
+case "$DATA" in /*) ;; *) exit 1 ;; esac
+export ASTRA_BRIDGE_ROOT="$DATA"
+unset ASTRA_MIGRATE_FROM
 
 gen_hex() {
   node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
 }
-
-umask 077
 
 if [ -z "$ASTRA_TOKEN" ]; then
   [ -f "$DATA/token.txt" ] || gen_hex > "$DATA/token.txt"

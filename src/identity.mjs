@@ -88,6 +88,14 @@ export function makeSelfSignedCert(address, privateKey, publicKey) {
   return { pem: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`, der: cert };
 }
 
+export function validateIdentity(raw) {
+  if (typeof raw?.privatePem !== "string" || typeof raw.publicPem !== "string") throw new Error("请恢复 identity.json");
+  const key = crypto.createPrivateKey(raw.privatePem);
+  if (key.asymmetricKeyType !== "ed25519" || !crypto.createPublicKey(key).equals(crypto.createPublicKey(raw.publicPem))) {
+    throw new Error("身份密钥不匹配，请恢复 identity.json");
+  }
+}
+
 const identityCache = new Map();
 
 export function loadIdentity(bridgeRoot) {
@@ -100,12 +108,10 @@ export function loadIdentity(bridgeRoot) {
   let publicPem;
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (typeof raw?.privatePem === "string" && typeof raw?.publicPem === "string") {
-      privatePem = raw.privatePem;
-      publicPem = raw.publicPem;
-    }
-  } catch {
-    // 首次使用或文件损坏时重新生成
+    validateIdentity(raw);
+    ({ privatePem, publicPem } = raw);
+  } catch (err) {
+    if (err.code !== "ENOENT" || fs.lstatSync(filePath, { throwIfNoEntry: false })) throw err;
   }
   if (!privatePem || !publicPem) {
     const pair = crypto.generateKeyPairSync("ed25519");

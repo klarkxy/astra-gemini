@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { createBridgeServer } from "../src/server.mjs";
+import { loadIdentity } from "../src/identity.mjs";
+
+for (const mode of ["installed", "portable", "explicit", "source"]) {
+  test("desktop shortcut starts outside installer environment: " + mode, {
+    skip: process.platform !== "win32"
+  }, async t => {
+    const base = fs.mkdtempSync(path.resolve(".desktop-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+    const app = path.join(base, "程序 目录");
+    const local = path.join(base, "local");
+    const custom = path.join(base, "指定 数据");
+    const expected = { installed: path.join(local, "AstraGemini"), portable: path.join(app, "data"),
+      explicit: custom, source: app }[mode];
+    fs.cpSync("src", path.join(app, "src"), { recursive: true });
+    for (const name of ["prepare-data.ps1", "projects.example.json"]) {
+      fs.copyFileSync(name, path.join(app, name));
+    }
+    // Redirect the shortcut to the fixture and omit the unrelated full bridge self-test.
+    const installer = fs.readFileSync("install.ps1", "utf8")
+      .replace('[Environment]::GetFolderPath("Desktop")', '$env:TEST_DESKTOP')
+      .replace('node --test test/bridge.test.mjs', '');
+    assert.ok(installer.includes('$desktop = $env:TEST_DESKTOP'));
+    fs.writeFileSync(path.join(app, "install.ps1"), installer);
+    const clean = { ...process.env, LOCALAPPDATA: local, TEST_DESKTOP: base, PORT: "0" };
+    for (const key of ["ASTRA_MODE", "ASTRA_BRIDGE_ROOT", "KIMI_BRIDGE_ROOT", "ASTRA_MIGRATE_FROM"]) delete clean[key];
+    const setup = { ...clean };
+    if (mode !== "source") setup.ASTRA_MODE = mode === "explicit" ? "installed" : mode;
+    if (mode === "explicit") {
+      setup.ASTRA_BRIDGE_ROOT = custom;
+      setup.ASTRA_MIGRATE_FROM = app;
+    }
+    const address = loadIdentity(app).address;
+    const ps = (args, env) => execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args],
+      { cwd: base, env, timeout: 20000 });
+    ps(["-File", path.join(app, "install.ps1")], setup);
+    assert.ok(fs.existsSync(path.join(expected, "identity.json")));
+    assert.equal(loadIdentity(expected).address, address);
+    const key = fs.readFileSync(path.join(expected, "admin-key.txt"), "utf8").trim();
+    const server = createBridgeServer({ bridgeRoot: expected, authMode: "bearer", authToken: "fixture", adminKey: key });
+    t.after(() => server.close());
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/status`)).status, 401);
+
+    // Keep the real event and WinForms loop. Replace the browser with a fresh HTTP client.
+    const tray = fs.readFileSync("tray.ps1", "utf8");
+    const startup = tray.slice(0, tray.indexOf("function New-StatusIcon"))
+      .replace("AstraGeminiTrayOpen", "AstraTest" + path.basename(base))
+      .replace('$DataRoot = &', '[IO.File]::AppendAllText((Join-Path $fixture "initializations"), "1"); $DataRoot = &')
+      .replace("$Port = 3939", "$Port = " + port)
+      .replace("if ($Layout)", `
+$fixture = Split-Path -Parent $PSScriptRoot
+$env:LOCALAPPDATA = Join-Path $fixture 'local'
+function Start-Process([string]$url) {
+  $uri = [Uri]$url
+  if ($uri.AbsolutePath -ne '/ui' -or -not $uri.Fragment.StartsWith('#k=')) { throw 'missing login handoff' }
+  $headers = @{ 'X-Astra-Admin' = $uri.Fragment.Substring(3) }
+  $response = Invoke-WebRequest -UseBasicParsing -Uri ($uri.GetLeftPart('Authority') + '/api/status') -Headers $headers -TimeoutSec 10
+  [IO.File]::AppendAllText((Join-Path $fixture 'opened'), "$PID $($response.StatusCode)" + [Environment]::NewLine)
+}
+if ($Layout)`)
+      .replace('[System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Astra Gemini") | Out-Null', 'throw');
+    assert.ok(startup.includes("$openTimer.Add_Tick"));
+    fs.writeFileSync(path.join(app, "tray.ps1"), startup + `
+[IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
+[IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+$openTimer.Add_Tick({
+  if ((Test-Path -LiteralPath (Join-Path $fixture 'stop')) -or [DateTime]::UtcNow -gt $deadline) {
+    [System.Windows.Forms.Application]::ExitThread()
+  }
+})
+$openTimer.Start()
+[System.Windows.Forms.Application]::Run()
+`);
+    const link = path.join(base, "Astra Gemini.lnk");
+    assert.ok(fs.existsSync(link));
+    const launch = env => promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+      $ErrorActionPreference = 'Stop'
+      # Resolve the installed link without relying on an interactive Explorer shell.
+      $folder = (New-Object -ComObject Shell.Application).NameSpace($env:TEST_DESKTOP)
+      $link = $folder.ParseName('Astra Gemini.lnk').GetLink
+      $psi = New-Object Diagnostics.ProcessStartInfo
+      $psi.FileName = $link.Path
+      $psi.Arguments = $link.Arguments
+      $psi.WorkingDirectory = $link.WorkingDirectory
+      $psi.UseShellExecute = $false
+      $p = [Diagnostics.Process]::Start($psi)
+      $p.WaitForExit()
+      exit $p.ExitCode`], { cwd: base, env, timeout: 45000 });
+    const read = name => fs.readFileSync(path.join(base, name), "utf8").trim();
+    const waitFor = async name => {
+      for (let i = 0; i < 200; i++) {
+        if (fs.existsSync(path.join(base, name)) && read(name)) return read(name);
+        await delay(100);
+      }
+      assert.fail("tray failed to publish " + name);
+    };
+    const owner = launch(clean);
+    try {
+      const pid = await Promise.race([waitFor("owner"), owner.then(() => assert.fail("tray exited before initialization"))]);
+      assert.equal(read("roots"), expected);
+      if (mode === "installed" || mode === "explicit") {
+        const alternate = path.join(base, "unused");
+        await launch({ ...clean, ASTRA_BRIDGE_ROOT: alternate, ASTRA_MIGRATE_FROM: alternate });
+        assert.equal(await waitFor("opened"), pid + " 200");
+        assert.equal(read("roots"), expected);
+        assert.equal(read("initializations"), "1");
+        assert.ok(!fs.existsSync(alternate));
+      }
+    } finally {
+      fs.writeFileSync(path.join(base, "stop"), "");
+      await owner;
+    }
+  });
+}

@@ -1,4 +1,11 @@
 ﻿#Requires -Version 5.1
+param(
+  [ValidateSet("installed", "portable", "source", "docker")][string]$Layout,
+  [string]$ExplicitRoot
+)
+if ($Layout) { $env:ASTRA_MODE = $Layout }
+if ($ExplicitRoot) { $env:ASTRA_BRIDGE_ROOT = $ExplicitRoot }
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -9,18 +16,18 @@ $UiUrl = "http://127.0.0.1:$Port/ui"
 $McpUrl = "http://127.0.0.1:$Port/mcp"
 
 function Get-OrCreateToken([string]$fileName) {
-  $file = Join-Path $Root $fileName
-  if (-not (Test-Path $file)) {
+  $file = Join-Path $DataRoot $fileName
+  if (-not (Test-Path -LiteralPath $file)) {
     $bytes = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
     $t = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
-    Set-Content -Path $file -Value $t -Encoding ASCII -NoNewline
+    Set-Content -LiteralPath $file -Value $t -Encoding ASCII -NoNewline
   }
   try {
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     icacls $file /inheritance:r /grant:r "*${sid}:F" | Out-Null
   } catch {}
-  return (Get-Content -Path $file -Raw).Trim()
+  return (Get-Content -LiteralPath $file -Raw).Trim()
 }
 
 function Read-BridgeSecrets {
@@ -37,21 +44,37 @@ function Open-BridgeConsole {
   Start-Process "$UiUrl#k=$currentAdminKey"
 }
 
-$null = Read-BridgeSecrets
-
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, "Local\AstraGeminiTrayMutex", [ref]$createdNew)
+$openRequest = [System.Threading.EventWaitHandle]::new(
+  $false, [System.Threading.EventResetMode]::AutoReset, "Local\AstraGeminiTrayOpen", [ref]$createdNew
+)
 if (-not $createdNew) {
-  Open-BridgeConsole
+  [void]$openRequest.Set()
+  $openRequest.Dispose()
   exit 0
 }
 
-$projectsFile = Join-Path $Root "projects.json"
-if (-not (Test-Path $projectsFile)) {
-  $exampleFile = Join-Path $Root "projects.example.json"
-  if (Test-Path $exampleFile) { Copy-Item $exampleFile $projectsFile }
-  else { Set-Content -Path $projectsFile -Value "{}" -Encoding UTF8 }
+try {
+  $env:HOST = "127.0.0.1"
+  $env:PORT = "$Port"
+  $DataRoot = & (Join-Path $Root "prepare-data.ps1")
+} catch {
+  [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Astra Gemini") | Out-Null
+  exit 1
 }
+
+$projectsFile = Join-Path $DataRoot "projects.json"
+if (-not (Test-Path -LiteralPath $projectsFile)) {
+  $exampleFile = Join-Path $Root "projects.example.json"
+  if (Test-Path -LiteralPath $exampleFile) { Copy-Item -LiteralPath $exampleFile $projectsFile }
+  else { [IO.File]::WriteAllText($projectsFile, "{}") }
+}
+
+$openTimer = New-Object System.Windows.Forms.Timer
+$openTimer.Interval = 250
+$openTimer.Add_Tick({
+  if ($openRequest.WaitOne(0)) { Open-BridgeConsole }
+})
 
 function New-StatusIcon([bool]$running) {
   $bmp = New-Object System.Drawing.Bitmap 32, 32
@@ -85,6 +108,8 @@ function Start-Bridge {
   $psi.WorkingDirectory = $Root
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
+  $psi.EnvironmentVariables.Remove("ASTRA_MIGRATE_FROM")
+  $psi.EnvironmentVariables["ASTRA_BRIDGE_ROOT"] = $DataRoot
   $psi.EnvironmentVariables["HOST"] = "127.0.0.1"
   $psi.EnvironmentVariables["PORT"] = "$Port"
   $psi.EnvironmentVariables["AUTH_MODE"] = "bearer"
@@ -112,7 +137,7 @@ $menu.Items.Add("-") | Out-Null
 $itemCopyUrl = $menu.Items.Add("复制本机 MCP 地址")
 $itemCopyToken = $menu.Items.Add("复制客户端 Token")
 $itemCopyJoin = $menu.Items.Add("复制入网 Token")
-$itemOpenDir = $menu.Items.Add("打开程序目录")
+$itemOpenDir = $menu.Items.Add("打开数据目录")
 $menu.Items.Add("-") | Out-Null
 $itemExit = $menu.Items.Add("退出 Astra Gemini")
 
@@ -139,7 +164,7 @@ $itemCopyJoin.Add_Click({
   [System.Windows.Forms.Clipboard]::SetText((Get-OrCreateToken "join-token.txt"))
   $notify.ShowBalloonTip(2000, "Astra Gemini", "已复制入网 Token（子节点 wss://<公网地址>/ws/tree 使用）", [System.Windows.Forms.ToolTipIcon]::Info)
 })
-$itemOpenDir.Add_Click({ Start-Process explorer.exe $Root })
+$itemOpenDir.Add_Click({ Start-Process explorer.exe ('"' + $DataRoot + '"') })
 $itemExit.Add_Click({
   Stop-Bridge
   $notify.Visible = $false
@@ -156,11 +181,12 @@ $notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可随
 Open-BridgeConsole
 
 try {
+  $openTimer.Start()
   [System.Windows.Forms.Application]::Run()
 } finally {
   Stop-Bridge
   $notify.Visible = $false
   $notify.Dispose()
-  $mutex.ReleaseMutex()
-  $mutex.Dispose()
+  $openTimer.Dispose()
+  $openRequest.Dispose()
 }
