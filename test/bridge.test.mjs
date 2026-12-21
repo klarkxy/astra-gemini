@@ -258,6 +258,16 @@ test("rollback: reject a mixed symlink patch before writing ordinary files", t =
   assert.equal(read("a"), "B\n");
 });
 
+test("rollback: preview honors project Git EOL attributes", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.writeFileSync(file(".gitattributes"), "*.txt text eol=crlf\n");
+  const patch = "--- /dev/null\n+++ b/example.txt\n@@ -0,0 +1 @@\n+content\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(read("example.txt"), "content\r\n");
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+});
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });

@@ -177,7 +177,9 @@ function validHash(value) {
 
 function load(dir, project, backupId, listing = false) {
   const m = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
-  const sameDirectory = listing && process.platform === "win32" && typeof m.project === "string" && m.project.toLowerCase() === project.toLowerCase();
+  const sameDirectory = listing && typeof m.project === "string" && m.project !== project &&
+    /^[a-zA-Z0-9_-]{1,64}$/.test(m.project) && m.project.toLowerCase() === project.toLowerCase() &&
+    identity(path.dirname(dir)) === identity(path.join(path.dirname(dir), "..", m.project));
   if ((!sameDirectory && m.project !== project) || m.backupId !== backupId || typeof m.createdAt !== "string" ||
       !Array.isArray(m.entries) || !m.entries.length) throw new Error("备份清单损坏");
   const seen = new Set();
@@ -416,7 +418,23 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(path.join(dir, "files", entry.path), dest);
     }
-    const simulated = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--no-index", "--whitespace=nowarn", "-"], {
+    const attributes = new Set();
+    for (const entry of manifest.entries) {
+      for (let folder = path.dirname(entry.path); ; folder = path.dirname(folder)) {
+        attributes.add(path.join(folder, ".gitattributes"));
+        if (folder === ".") break;
+      }
+    }
+    for (const rel of attributes) {
+      const source = resolveSafePath(projectCfg.root, rel);
+      if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isFile()) continue;
+      const dest = path.join(preview, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      if (!fs.existsSync(dest)) fs.copyFileSync(source, dest);
+    }
+    const repo = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: projectCfg.root, encoding: "utf8" });
+    const context = repo.status === 0 ? ["--git-dir", repo.stdout.trim(), "--work-tree", preview] : [];
+    const simulated = spawnSync("git", [...context, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
       cwd: preview, input: patch, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir }
     });
     if (simulated.status !== 0) throw new Error(simulated.stderr || "无法预演补丁");
