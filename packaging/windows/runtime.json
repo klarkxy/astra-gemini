@@ -16,10 +16,10 @@
   },
   "launcher": {
     "source": "klarkxy/astra-gemini",
-    "version": "3",
+    "version": "4",
     "sha256": {
-      "Start-Portable.cmd": "a56bafa95411a75b7cd8eb0985ce0eb1c2545fcf5594456dd35560d5edbefbee",
-      "tray.ps1": "593c82ac00b9348150dceed66abc44a139aa373be7c0ff69c36668bd1033cd41",
+      "Start-Portable.cmd": "642e085aba588e3b49e0df25f3794f8fcf4a7d0d1ccb11312c5b26b59c781200",
+      "tray.ps1": "6eaf1a4f5bb5fac5d5a1b5e8b207f50ba6225f4b23377b02055982d5a958cc5a",
       "prepare-data.ps1": "0db82aac197b34aa1d2c15711b8505d588ce28a4773d0e451b93b76203b050fb"
     }
   }

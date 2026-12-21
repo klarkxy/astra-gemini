@@ -15,13 +15,13 @@
 
 ### Windows x64 便携包
 
-用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip` 对照同名 `.sha256`。完整解压到当前用户可写的空目录，双击 `Start-Portable.cmd`。首次启动项目列表为空。退出托盘后可连同 `data` 一起移动，项目源码仍使用原路径。该目录包含身份与密钥，请勿转发使用过的目录。
+用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip` 对照同名 `.sha256`。完整解压到当前用户可写的空目录，双击 `Start-Portable.cmd`。首次启动项目列表为空。重复启动同一便携数据目录会唤起该目录的托盘。若其他服务占用 3939，便携版会提示冲突并退出，已有服务继续运行。退出托盘后可连同 `data` 一起移动，项目源码仍使用原路径。该目录包含身份与密钥，请勿转发使用过的目录。
 
 包内已有 Node.js 和 cloudflared。缺少 Git 时仍可使用控制台和本地读取。应用补丁、Git 和 worktree SDK 需要安装 [Git for Windows](https://git-scm.com/download/win) 并重启托盘。其他开发工具按项目需要另装。
 
 本地构建使用 Node 26 LTS，在仓库根运行 `npm run package:windows`。首次从 `packaging/windows/runtime.json` 指定的地址下载程序与许可证到 `.portable-cache/`。每次构建校验 SHA256，校验失败时先核实上游文件与版本。启动器取自本仓库，按 CRLF 校验。控制台直接使用已构建的 `src/ui.html`，更新前端依赖时同步核对 `packaging/windows/console-licenses.txt`。
 
-`dist/` 下生成同名运行目录、ZIP、内容清单和 ZIP 摘要。安装版可直接取运行目录并指定 `ASTRA_MODE=installed`。清单记录除清单自身外的全部文件。再次构建可用 `npm run package:windows -- dist/second` 指定新目录，避免覆盖已有数据。
+`dist/` 下生成同名运行目录、ZIP、内容清单和 ZIP 摘要。安装版可直接取运行目录并指定 `ASTRA_MODE=installed`。清单记录除清单自身外的全部文件。构建输出盘需支持硬链接。再次构建可用 `npm run package:windows -- dist/second` 指定新目录，避免覆盖已有数据。
 
 ### Windows（一键托盘）
 

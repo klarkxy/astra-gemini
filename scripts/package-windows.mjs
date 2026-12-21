@@ -70,17 +70,39 @@ export async function build(output, cache) {
   files.set('manifest.json', manifest);
   fs.mkdirSync(output, { recursive: true });
   const dir = path.join(output, base);
-  fs.mkdirSync(dir); // Never reuse a directory that may already hold user data.
-  for (const [name, bytes] of files) {
-    const file = path.join(dir, name);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, bytes, { flag: 'wx' });
-  }
   const zip = dir + '.zip';
-  writeZip(zip, files);
-  fs.writeFileSync(dir + '.manifest.json', manifest);
-  fs.writeFileSync(zip + '.sha256', sha(fs.readFileSync(zip)) + '  ' + base + '.zip\n');
-  return zip;
+  const stage = fs.mkdtempSync(path.join(output, '.portable-'));
+  const published = [];
+  try {
+    const stagedDir = path.join(stage, base);
+    for (const [name, bytes] of files) {
+      const file = path.join(stagedDir, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes, { flag: 'wx' });
+      if (!fs.readFileSync(file).equals(bytes)) throw new Error('Staged file mismatch: ' + name);
+    }
+    const stagedZip = stagedDir + '.zip';
+    writeZip(stagedZip, files);
+    const digest = sha(fs.readFileSync(stagedZip));
+    fs.writeFileSync(stagedDir + '.manifest.json', manifest);
+    fs.writeFileSync(stagedZip + '.sha256', digest + '  ' + base + '.zip\n');
+
+    // Hard links publish complete files and fail if any destination already exists.
+    for (const target of [dir + '.manifest.json', zip + '.sha256', zip]) {
+      fs.linkSync(path.join(stage, path.basename(target)), target);
+      published.push(target);
+    }
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })) {
+      throw Object.assign(new Error('Output already exists: ' + dir), { code: 'EEXIST' });
+    }
+    fs.renameSync(stagedDir, dir);
+    return zip;
+  } catch (error) {
+    for (const target of published.reverse()) fs.rmSync(target, { force: true });
+    throw error;
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 if (import.meta.main) console.log(await build(path.resolve(process.argv[2] || 'dist'), path.join(root, '.portable-cache')));

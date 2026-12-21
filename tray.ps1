@@ -1,7 +1,8 @@
 ﻿#Requires -Version 5.1
 param(
   [ValidateSet("installed", "portable", "source", "docker")][string]$Layout,
-  [string]$ExplicitRoot
+  [string]$ExplicitRoot,
+  [switch]$PortableInstance
 )
 if ($Layout) { $env:ASTRA_MODE = $Layout }
 if ($ExplicitRoot) { $env:ASTRA_BRIDGE_ROOT = $ExplicitRoot }
@@ -39,14 +40,33 @@ function Read-BridgeSecrets {
   }
 }
 
+function Show-PortableConflict {
+  [System.Windows.Forms.MessageBox]::Show("当前便携实例未启动。请检查本机端口 $Port 是否已被其他服务占用。已有服务保持运行。", "Astra Gemini") | Out-Null
+}
+
 function Open-BridgeConsole {
+  if ($PortableInstance -and (!$script:nodeProc -or $script:nodeProc.HasExited)) {
+    Show-PortableConflict
+    return
+  }
   $currentAdminKey = Get-OrCreateToken "admin-key.txt"
   Start-Process "$UiUrl#k=$currentAdminKey"
 }
 
+$eventName = 'Local\AstraGeminiTrayOpen'
+if ($PortableInstance) {
+  $directory = if ($env:ASTRA_BRIDGE_ROOT) { $env:ASTRA_BRIDGE_ROOT }
+    elseif ($env:KIMI_BRIDGE_ROOT) { $env:KIMI_BRIDGE_ROOT }
+    elseif ($env:ASTRA_MODE -eq 'installed') { Join-Path $env:LOCALAPPDATA 'AstraGemini' }
+    else { Join-Path $Root 'data' }
+  $key = [IO.Path]::GetFullPath($directory).TrimEnd('\').ToUpperInvariant()
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try { $eventName += '-' + [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))) }
+  finally { $hash.Dispose() }
+}
 $createdNew = $false
 $openRequest = [System.Threading.EventWaitHandle]::new(
-  $false, [System.Threading.EventResetMode]::AutoReset, "Local\AstraGeminiTrayOpen", [ref]$createdNew
+  $false, [System.Threading.EventResetMode]::AutoReset, $eventName, [ref]$createdNew
 )
 if (-not $createdNew) {
   [void]$openRequest.Set()
@@ -55,6 +75,12 @@ if (-not $createdNew) {
 }
 
 try {
+  if ($PortableInstance) {
+    $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+    try { $probe.ExclusiveAddressUse = $true; $probe.Start() }
+    catch { Show-PortableConflict; exit 1 }
+    finally { $probe.Stop() }
+  }
   $env:HOST = "127.0.0.1"
   $env:PORT = "$Port"
   $DataRoot = & (Join-Path $Root "prepare-data.ps1")
@@ -117,7 +143,18 @@ function Start-Bridge {
   $psi.EnvironmentVariables["ASTRA_JOIN_TOKEN"] = $secrets.JoinToken
   $psi.EnvironmentVariables["ASTRA_ADMIN_KEY"] = $secrets.AdminKey
   $psi.EnvironmentVariables["ASTRA_MCP_PATH_TOKEN"] = $secrets.McpPathToken
+  if ($PortableInstance) { $psi.RedirectStandardOutput = $true }
   $script:nodeProc = [System.Diagnostics.Process]::Start($psi)
+  if ($PortableInstance) {
+    # Only our child can write to this pipe. A competing listener cannot satisfy readiness.
+    $ready = $script:nodeProc.StandardOutput.ReadLineAsync()
+    if (!$ready.Wait(15000) -or $ready.Result -notlike "*GUI: $UiUrl" -or $script:nodeProc.HasExited) {
+      Stop-Bridge
+      Show-PortableConflict
+      return
+    }
+    $script:drain = $script:nodeProc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+  }
   Update-TrayUi
 }
 
@@ -176,7 +213,9 @@ $notify.ContextMenuStrip = $menu
 $notify.Add_DoubleClick({ Open-BridgeConsole })
 
 Start-Bridge
-Start-Sleep -Milliseconds 600
+if ($PortableInstance) {
+  if (!$script:nodeProc) { exit 1 }
+} else { Start-Sleep -Milliseconds 600 }
 $notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可随时打开星空双子座控制台。", [System.Windows.Forms.ToolTipIcon]::Info)
 Open-BridgeConsole
 

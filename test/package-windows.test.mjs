@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { hash } from 'node:crypto';
+import runtime from '../packaging/windows/runtime.json' with { type: 'json' };
 import path from 'node:path';
 import test from 'node:test';
 import { build, programFiles } from '../scripts/package-windows.mjs';
@@ -35,4 +37,66 @@ test('bad runtime checksum stops before writing a package', async t => {
   fs.writeFileSync(path.join(cache, 'node.exe'), 'corrupt');
   await assert.rejects(build(out, cache), /SHA256 mismatch: node.exe/);
   assert.equal(fs.existsSync(out), false);
+});
+
+function offlineBuild(t) {
+  const cache = fixture(t);
+  const out = path.join(cache, 'out');
+  fs.mkdirSync(out);
+  for (const name of ['node', 'cloudflared']) {
+    const dep = runtime[name];
+    const original = { ...dep };
+    t.after(() => Object.assign(dep, original));
+    for (const [suffix, key] of [['.exe', 'sha256'], ['.LICENSE', 'licenseSha256']]) {
+      const file = name + suffix;
+      fs.writeFileSync(path.join(cache, file), file);
+      dep[key] = hash('sha256', file);
+    }
+  }
+  const dir = path.join(out, `${pkg.name}-${pkg.version}-${runtime.target}-portable`);
+  return { out, dir, zip: dir + '.zip', run: () => build(out, cache) };
+}
+
+test('blocked ZIP leaves no partial package and the same target can be retried', async t => {
+  const { out, dir, zip, run } = offlineBuild(t);
+  fs.mkdirSync(zip);
+  await assert.rejects(run());
+  assert.deepEqual(fs.readdirSync(out), [path.basename(zip)]);
+  fs.rmdirSync(zip);
+  assert.equal(await run(), zip);
+  assert.equal(fs.readFileSync(path.join(dir, 'runtime/node.exe'), 'utf8'), 'node.exe');
+  assert.deepEqual(fs.readFileSync(dir + '.manifest.json'), fs.readFileSync(path.join(dir, 'manifest.json')));
+  assert.equal(fs.readFileSync(zip + '.sha256', 'utf8'), hash('sha256', fs.readFileSync(zip)) + '  ' + path.basename(zip) + '\n');
+  assert.equal(fs.readdirSync(out).length, 4);
+});
+
+test('a failed directory publication rolls back only this build and allows retry', async t => {
+  const { out, dir, zip, run } = offlineBuild(t);
+  const other = path.join(out, 'previous.zip');
+  fs.writeFileSync(other, 'previous');
+  const originalRename = fs.renameSync;
+  const rename = t.mock.method(fs, 'renameSync', (source, target) => {
+    if (target === dir) throw new Error('injected publish failure');
+    return originalRename(source, target);
+  });
+  await assert.rejects(run(), /injected publish failure/);
+  rename.mock.restore();
+  assert.deepEqual(fs.readdirSync(out), ['previous.zip']);
+  assert.equal(await run(), zip);
+  assert.equal(fs.readFileSync(other, 'utf8'), 'previous');
+});
+
+test('existing package siblings survive a failed publication', async t => {
+  const { out, dir, zip, run } = offlineBuild(t);
+  await run();
+  await assert.rejects(run(), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(path.join(dir, 'runtime/node.exe'), 'utf8'), 'node.exe');
+  fs.rmSync(dir, { recursive: true });
+  const siblings = [zip, dir + '.manifest.json', zip + '.sha256'];
+  const saved = siblings.map(file => fs.readFileSync(file));
+  fs.writeFileSync(path.join(out, '..', 'node.exe'), 'new runtime');
+  runtime.node.sha256 = hash('sha256', 'new runtime');
+  await assert.rejects(run(), { code: 'EEXIST' });
+  assert.deepEqual(siblings.map(file => fs.readFileSync(file)), saved);
+  assert.equal(fs.readdirSync(out).length, 3);
 });
