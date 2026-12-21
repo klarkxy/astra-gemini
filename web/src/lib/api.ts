@@ -80,19 +80,24 @@ async function req<T>(method: string, url: string, body?: unknown, signal?: Abor
   return data as T;
 }
 
+export interface ProjectUpdate {
+  intent: "create" | "update";
+  project: string;
+  root?: string;
+  mode?: string;
+  description?: string;
+  sdks?: "*" | string[];
+  deny?: string[];
+  allowedScripts?: string[] | null;
+}
+
 export const api = {
   status: () => req<StatusResponse>("GET", "/api/status", undefined, AbortSignal.timeout(10000)),
   env: () => req<{ ok: boolean; env: Record<string, EnvItem> }>("GET", "/api/env"),
   remote: () => req<RemoteStatus>("GET", "/api/remote", undefined, AbortSignal.timeout(10000)),
   toggleSdk: (name: string, enabled: boolean) =>
     req<ApiResult>("POST", "/api/sdks/toggle", { name, enabled }),
-  saveProject: (body: {
-    project: string;
-    root: string;
-    mode: string;
-    description: string;
-    sdks: string[];
-  }) => req<ApiResult>("POST", "/api/projects", body),
+  saveProject: (body: ProjectUpdate) => req<ApiResult>("POST", "/api/projects", body),
   removeProject: (id: string) =>
     req<ApiResult>("DELETE", `/api/projects/${encodeURIComponent(id)}`),
   saveUpstream: (body: { nodeId: string; enabled: boolean; url: string; token: string }) =>

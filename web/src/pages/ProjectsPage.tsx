@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { api, type ProjectUpdate } from "@/lib/api";
 import { useSeeded, useStatus } from "@/lib/status";
 import type { ProjectInfo } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -19,7 +19,11 @@ export function ProjectsPage() {
   const [root, setRoot] = useState("");
   const [mode, setMode] = useState("direct");
   const [desc, setDesc] = useState("");
+  const [editing, setEditing] = useState<ProjectInfo | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [wildcard, setWildcard] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
 
   useSeeded(status?.sdks, () => {
@@ -38,38 +42,81 @@ export function ProjectsPage() {
   const sdks = status.sdks || [];
   const projects = status.projects || [];
 
+  function resetForm() {
+    setEditing(null);
+    setWildcard(false);
+    setAlias("");
+    setRoot("");
+    setMode("direct");
+    setDesc("");
+    setChecked(new Set(sdks.filter((s) => s.enabled).map((s) => s.name)));
+  }
+
   function fillProject(p: ProjectInfo) {
+    setEditing(p);
     setAlias(p.project);
     setRoot(p.root || "");
     setMode(p.mode || "direct");
     setDesc(p.description || "");
-    setChecked(
-      p.sdks === "*"
-        ? new Set(sdks.map((s) => s.name))
-        : new Set(Array.isArray(p.sdks) ? p.sdks : [])
-    );
+    setWildcard(p.sdks === "*");
+    setChecked(new Set(p.sdks === "*" ? sdks.map((s) => s.name) : p.sdks ?? []));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  async function save() {
-    const res = await api.saveProject({
-      project: alias.trim(),
-      root: root.trim(),
-      mode,
-      description: desc.trim(),
-      sdks: Array.from(checked)
-    });
-    if (res.ok) {
-      toast(`项目 ${alias.trim()} 已保存`);
-      refresh();
-    } else {
-      toast(res.error || "保存失败");
+  const project = editing?.project ?? alias.trim();
+  const update: ProjectUpdate = { project, intent: editing ? "update" : "create" };
+  const warnings: string[] = [];
+  if (!editing || root.trim() !== (editing.root ?? "").trim()) {
+    update.root = root.trim();
+    if (editing) warnings.push(`将允许访问新目录 ${update.root}`);
+  }
+  if (!editing || mode !== (editing.mode ?? "direct")) {
+    update.mode = mode;
+    if (editing && mode === "direct") warnings.push("将允许写入文件");
+  }
+  if (!editing || desc.trim() !== (editing.description ?? "").trim()) update.description = desc.trim();
+  const original = new Set(Array.isArray(editing?.sdks) ? editing.sdks : []);
+  if (wildcard) {
+    if (editing?.sdks !== "*") {
+      update.sdks = "*";
+      warnings.push("将授权所有当前和未来的 SDK");
+    }
+  } else {
+    const added = [...checked].filter((name) => !original.has(name));
+    if (!editing || editing.sdks === "*" || added.length || checked.size !== original.size) {
+      update.sdks = [...checked];
+      if (editing && editing.sdks !== "*" && added.length) warnings.push(`将新增授权 ${added.join(", ")}`);
+    }
+  }
+
+  async function save(confirmed = false) {
+    if (projects.some((p) => p.project === project) !== Boolean(editing)) {
+      toast(editing ? "项目已移除，请重新选择" : "项目别名已存在，请从列表编辑");
+      return;
+    }
+    if (warnings.length && !confirmed) {
+      setConfirming(true);
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await api.saveProject(update);
+      if (res.ok) {
+        toast(`项目 ${project} 已保存`);
+        resetForm();
+        await refresh();
+      } else {
+        toast(res.error || "保存失败");
+      }
+    } finally {
+      setSaving(false);
     }
   }
 
   async function doRemove(id: string) {
     const res = await api.removeProject(id);
     if (res.ok) {
+      if (editing?.project === id) resetForm();
       toast(`已移除 ${id}`);
       refresh();
     }
@@ -79,73 +126,85 @@ export function ProjectsPage() {
     <>
       <PageHead title="本地项目" sub="登记本机代码文件夹。AI 只能访问这里列出的项目，权限与可用 SDK 逐项控制。" />
 
-      <Block title="添加或修改本地项目">
-        <FieldGroup className="gap-3">
-          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,220px),1fr))] gap-3">
-            <Field>
-              <FieldLabel htmlFor="pAlias">项目别名</FieldLabel>
-              <Input id="pAlias" value={alias} onChange={(e) => setAlias(e.target.value)} placeholder="my-app（英文、数字、-、_）" />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="pRoot">本地文件夹路径</FieldLabel>
-              <Input id="pRoot" value={root} onChange={(e) => setRoot(e.target.value)} placeholder="H:\Code\my-app" />
-            </Field>
-            <Field>
-              <FieldLabel>权限模式</FieldLabel>
-              <Select value={mode} onValueChange={setMode}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="direct">可写 + 自动备份（推荐）</SelectItem>
-                    <SelectItem value="readonly">仅只读（只能看代码，禁止改文件）</SelectItem>
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="pDesc">备注（可选）</FieldLabel>
-              <Input id="pDesc" value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="简单记一下这是什么项目" />
-            </Field>
-          </div>
-          <FieldSet>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <FieldLegend className="text-muted-foreground mb-0 text-xs font-normal">该项目允许调用的 SDK</FieldLegend>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setMode("readonly");
-                  setChecked(new Set(sdks.some((s) => s.name === "fs_read") ? ["fs_read"] : []));
-                }}
-              >
-                严格只读预设
-              </Button>
+      <Block title={editing ? `编辑项目 ${project}` : "添加本地项目"}>
+        <fieldset disabled={saving}>
+          <FieldGroup className="gap-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,220px),1fr))] gap-3">
+              <Field>
+                <FieldLabel htmlFor="pAlias">项目别名</FieldLabel>
+                <Input id="pAlias" readOnly={!!editing} value={alias} onChange={(e) => setAlias(e.target.value)} placeholder="my-app（英文、数字、-、_）" />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="pRoot">本地文件夹路径</FieldLabel>
+                <Input id="pRoot" value={root} onChange={(e) => setRoot(e.target.value)} placeholder="H:\Code\my-app" />
+              </Field>
+              <Field>
+                <FieldLabel>权限模式</FieldLabel>
+                <Select value={mode} onValueChange={setMode}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="direct">可写 + 自动备份（推荐）</SelectItem>
+                      <SelectItem value="readonly">仅只读（只能看代码，禁止改文件）</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="pDesc">备注（可选）</FieldLabel>
+                <Input id="pDesc" value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="简单记一下这是什么项目" />
+              </Field>
             </div>
-            <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-              {sdks.map((s) => (
-                <label key={s.name} className="flex cursor-pointer items-center gap-1.5 text-[13px]">
+            <FieldSet>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <FieldLegend className="text-muted-foreground mb-0 text-xs font-normal">该项目允许调用的 SDK</FieldLegend>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setWildcard(false);
+                    setMode("readonly");
+                    setChecked(new Set(sdks.some((s) => s.name === "fs_read") ? ["fs_read"] : []));
+                  }}
+                >
+                  严格只读预设
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[13px]">
                   <Checkbox
-                    checked={checked.has(s.name)}
-                    onCheckedChange={(c) => {
-                      setChecked((prev) => {
-                        const next = new Set(prev);
-                        if (c) next.add(s.name);
-                        else next.delete(s.name);
-                        return next;
-                      });
-                    }}
+                    checked={wildcard}
+                    onCheckedChange={(c) => setWildcard(c === true)}
                   />
-                  {s.name}
+                  全部 SDK（含未来新增）
                 </label>
-              ))}
+                {sdks.map((s) => (
+                  <label key={s.name} className="flex cursor-pointer items-center gap-1.5 text-[13px]">
+                    <Checkbox
+                      disabled={wildcard}
+                      checked={wildcard || checked.has(s.name)}
+                      onCheckedChange={(c) => {
+                        setChecked((prev) => {
+                          const next = new Set(prev);
+                          if (c) next.add(s.name);
+                          else next.delete(s.name);
+                          return next;
+                        });
+                      }}
+                    />
+                    {s.name}
+                  </label>
+                ))}
+              </div>
+            </FieldSet>
+            <div className="flex gap-2">
+              <Button disabled={Object.keys(update).length === 1} onClick={() => void save()}>保存项目（立即生效）</Button>
+              {editing && <Button variant="outline" onClick={resetForm}>取消编辑</Button>}
             </div>
-          </FieldSet>
-          <div>
-            <Button onClick={save}>保存项目（立即生效）</Button>
-          </div>
-        </FieldGroup>
+          </FieldGroup>
+        </fieldset>
       </Block>
 
       <Block title="项目列表">
@@ -193,11 +252,11 @@ export function ProjectsPage() {
                       </StatusTag>
                     </TableCell>
                     <TableCell>
-                      <code className="font-mono text-xs">{Array.isArray(p.sdks) ? p.sdks.join(", ") : p.sdks}</code>
+                      <code className="font-mono text-xs">{Array.isArray(p.sdks) ? p.sdks.join(", ") || "无授权" : p.sdks}</code>
                     </TableCell>
                     <TableCell className="whitespace-nowrap">
-                      <Button variant="outline" size="sm" onClick={() => fillProject(p)}>编辑</Button>{" "}
-                      <Button variant="outline" size="sm" className="text-destructive" onClick={() => setRemoveTarget(p.project)}>移除</Button>
+                      <Button variant="outline" size="sm" disabled={saving} onClick={() => fillProject(p)}>编辑</Button>{" "}
+                      <Button variant="outline" size="sm" className="text-destructive" disabled={saving} onClick={() => setRemoveTarget(p.project)}>移除</Button>
                     </TableCell>
                   </motion.tr>
                 ))}
@@ -207,6 +266,14 @@ export function ProjectsPage() {
         )}
       </Block>
 
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={`确认扩大项目 ${project} 的访问范围？`}
+        description={warnings.join("。")}
+        confirmText="确认授权并保存"
+        onConfirm={() => void save(true)}
+      />
       <ConfirmDialog
         open={removeTarget !== null}
         onOpenChange={(o) => !o && setRemoveTarget(null)}
