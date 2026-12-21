@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Live Gemini account acceptance is tracked separately in #11.
+jobs:
+  test:
+    name: ${{ matrix.baseline }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        node: ['26.x']
+        baseline: ['Node 26 LTS release']
+        include:
+          - os: ubuntu-24.04
+            node: '25.0.0'
+            baseline: 'Node 25 minimum compatibility smoke'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - if: matrix.node != '25.0.0'
+        run: npm test
+      - if: matrix.node == '25.0.0'
+        run: node --test --test-name-pattern="MCP auth|Gemini schema|OAuth" test/bridge.test.mjs test/oauth.test.mjs
+
+  console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.13.1'
+      - run: npm ci --replace-registry-host=always
+        working-directory: web
+      - run: |
+          rm src/ui.html
+          npm run build --prefix web
+          git diff --exit-code --stat -- src
+          test -z "$(git ls-files --others -- src)"
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: docker build -t astra-gemini:ci .
+      - name: Check health, authentication and read-only MCP before and after restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(docker create --network none --volume /data --health-interval 2s astra-gemini:ci)
+          trap 'docker rm -fv "$id"' EXIT
+          verify() {
+            for attempt in {1..45}; do
+              state=$(docker inspect -f '{{.State.Status}}/{{.State.Health.Status}}' "$id")
+              case "$state" in
+                running/healthy) docker exec "$id" node docker/verify.mjs --read-only; return ;;
+                running/starting) sleep 1 ;;
+                *) echo "Unexpected container state: $state"; return 1 ;;
+              esac
+            done
+            echo 'Container health check timed out'
+            return 1
+          }
+          docker start "$id"
+          verify
+          docker exec "$id" cp /data/token.txt /tmp/original-token
+          docker restart "$id"
+          verify
+          docker exec "$id" cmp -s /tmp/original-token /data/token.txt
