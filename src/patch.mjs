@@ -292,6 +292,12 @@ function inventory(root, filter) {
   for (const entry of backupDirectories(root, filter)) {
     const { dir, project, backupId } = entry;
     try {
+      if (entry.deleting) {
+        const view = { project, backupId, createdAt: "", status: "failed", kind: "patch", files: [] };
+        const manifest = fs.readdirSync(dir).length ? load(dir, project, backupId, true) : null;
+        records.push({ dir, deleting: true, manifest, view });
+        continue;
+      }
       const m = load(dir, project, backupId, true);
       if (filter && filter !== m.project) continue;
       records.push({ dir, manifest: m, view: { project: m.project, backupId, createdAt: m.createdAt,

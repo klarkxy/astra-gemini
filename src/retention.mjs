@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
+const backupName = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z_[a-f0-9]{12}$/;
+const cleanupPrefix = ".deleting-";
 const maxBytes = 1024 ** 3;
 const maxCount = 200;
 const maxAge = 30 * 86400000;
@@ -35,7 +37,9 @@ export function* backupDirectories(root, filter) {
     if (!fs.lstatSync(parent).isDirectory()) continue;
     for (const backupId of fs.readdirSync(parent)) {
       const dir = path.join(parent, backupId);
-      if (fs.lstatSync(dir).isDirectory()) yield { project, backupId, dir };
+      if (!fs.lstatSync(dir).isDirectory()) continue;
+      const deleting = backupId.startsWith(cleanupPrefix) && backupName.test(backupId.slice(cleanupPrefix.length));
+      yield { project, backupId: deleting ? backupId.slice(cleanupPrefix.length) : backupId, dir, deleting };
     }
   }
 }
@@ -80,18 +84,25 @@ export function retentionPlan(records, verify) {
     const folders = new Set();
     record.bytes = measure(dir, files, folders);
     bytes += record.bytes;
+    if (record.deleting && !files.size && !folders.size) {
+      record.owned = [];
+      record.folders = [];
+      continue;
+    }
     if (!m) { blocked = true; continue; }
-    if (m.progress || m.moving || m.status !== "completed") {
+    const failedPreparation = m.status === "failed" && (m.ready === undefined || m.ready === false) &&
+      m.progress === undefined && m.moving === undefined && !m.recoveryId && !m.retained?.length;
+    if (m.progress || m.moving || (m.status !== "completed" && !failedPreparation)) {
       for (const id of [m.progress?.recoveryId, m.moving?.recoveryId, m.recoveryId]) if (id) protectedIds.add(id);
       continue;
     }
-    if (!/^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z_[a-f0-9]{12}$/.test(m.backupId) ||
+    if (!backupName.test(m.backupId) ||
         !m.backupId.startsWith(m.createdAt.replace(/[:.]/g, "-") + "_") || !Number.isFinite(Date.parse(m.createdAt))) {
       blocked = true;
       continue;
     }
     const key = JSON.stringify([m.project, m.identity]);
-    if (!latest.has(key)) {
+    if (!record.deleting && !failedPreparation && !latest.has(key)) {
       if (!verify(dir, m)) { blocked = true; continue; }
       latest.add(key);
       continue;
@@ -99,36 +110,49 @@ export function retentionPlan(records, verify) {
     if (m.retained?.length) continue;
     const owned = m.entries.filter(e => e.before !== null).map(e => path.join(dir, "files", e.path));
     owned.push(path.join(dir, "manifest.json"));
-    if (owned.length !== files.size || !owned.every(file => files.has(file) && fs.lstatSync(file).isFile())) continue;
+    // A failed copy or interrupted deletion can leave only a subset of the declared files.
+    if (!failedPreparation && !record.deleting && owned.length !== files.size) continue;
+    if (!files.isSubsetOf(new Set(owned)) || ![...files].every(file => fs.lstatSync(file).isFile())) continue;
     const expected = new Set([path.join(dir, "retained")]);
     for (const file of owned) {
       for (let p = path.dirname(file); p !== dir; p = path.dirname(p)) expected.add(p);
     }
     if (folders.isSubsetOf(expected)) {
-      record.owned = owned;
+      record.owned = owned.filter(file => files.has(file));
+      record.failedPreparation = failedPreparation;
       record.folders = [...folders].sort((a, b) => b.length - a.length);
     }
   }
   const selected = [];
   let eligibleBytes = 0;
   const cutoff = Date.now() - maxAge;
-  if (!blocked) for (const record of records.toReversed()) {
+  // Finish confirmed deletions first, then reclaim failed preparations before usable history.
+  const priority = r => r.deleting ? 0 : r.failedPreparation ? 1 : 2;
+  if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
-    if (!record.owned || protectedIds.has(m.backupId)) continue;
-    if (Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount && bytes - eligibleBytes <= maxBytes - 64 * 1024 ** 2) break;
+    if (!record.owned || protectedIds.has(record.view.backupId)) continue;
+    if (!record.deleting && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount && bytes - eligibleBytes <= maxBytes - 64 * 1024 ** 2) continue;
     selected.push(record);
     eligibleBytes += record.bytes;
   }
-  const revision = crypto.hash("sha256", JSON.stringify([records.map(r => [r.manifest, r.bytes]), selected.map(r => r.manifest.backupId)]));
+  const revision = crypto.hash("sha256", JSON.stringify([records.map(r => [r.view.project, r.view.backupId, r.deleting, r.manifest, r.bytes]), selected.map(r => r.view.backupId)]));
   return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, pageSize } };
 }
 
 export function removeSelected({ selected, summary }, revision) {
   if (summary.blocked || summary.revision !== revision) throw new Error("备份已变化或损坏，请刷新并重新检查");
-  for (const { dir, owned, folders } of selected) {
-    for (const file of owned) fs.unlinkSync(file);
-    for (const folder of folders) fs.rmdirSync(folder);
-    fs.rmdirSync(dir);
+  for (const { dir, deleting, owned, folders } of selected) {
+    const target = deleting ? dir : path.join(path.dirname(dir), cleanupPrefix + path.basename(dir));
+    if (!deleting) {
+      if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("清理目录已存在，请刷新重试");
+      fs.renameSync(dir, target);
+    }
+    const moved = file => path.join(target, path.relative(dir, file));
+    const manifest = path.join(dir, "manifest.json");
+    for (const file of owned) if (file !== manifest) fs.unlinkSync(moved(file));
+    for (const folder of folders) fs.rmdirSync(moved(folder));
+    if (owned.includes(manifest)) fs.unlinkSync(moved(manifest));
+    fs.rmdirSync(target);
   }
   return { removed: selected.length };
 }

@@ -157,3 +157,70 @@ test('a missing latest payload never displaces the previous usable backup', t =>
   assert.throws(() => cleanupBackups(base, preview.revision));
   assert.equal(fs.readFileSync(path.join(dirs[1], 'files', 'a'), 'utf8'), 'A\n');
 });
+
+test('200 pre-ready failures release capacity for the next patch', t => {
+  const { base, cfg, file, dirs, manifest } = fixture(t, 200);
+  t.mock.restoreAll();
+  for (const [i, dir] of dirs.entries()) {
+    const m = JSON.parse(fs.readFileSync(manifest(dir)));
+    m.status = 'failed';
+    delete m.ready;
+    fs.writeFileSync(manifest(dir), JSON.stringify(m));
+    if (i % 2) fs.unlinkSync(path.join(dir, 'files', 'a'));
+  }
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n';
+  assert.throws(() => applyPatch(base, cfg, { patch }), /200/);
+  const page = backupPage(base);
+  assert.equal(page.total, 200);
+  assert.ok(page.eligible > 0);
+  assert.equal(cleanupBackups(base, page.revision).removed, page.eligible);
+  assert.ok(applyPatch(base, cfg, { patch }).ok);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'C\n');
+  const next = backupPage(base);
+  assert.ok(next.backups.some(b => b.status === 'completed'));
+});
+
+for (const step of ['manifest', 'directory']) {
+  test('cleanup retries after EACCES removing the ' + step + ' and rejects unrelated missing manifests', t => {
+    const { base, dirs, file, manifest } = fixture(t, 2);
+    const method = step === 'manifest' ? 'unlinkSync' : 'rmdirSync';
+    const original = fs[method];
+    const mock = t.mock.method(fs, method, (target, ...args) => {
+      if (step === 'manifest' ? path.basename(target) === 'manifest.json' : target.endsWith(path.basename(dirs[1]))) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return original(target, ...args);
+    });
+    const initial = backupPage(base);
+    assert.throws(() => cleanupBackups(base, initial.revision), { code: 'EACCES' });
+    mock.mock.restore();
+    const retry = backupPage(base);
+    assert.equal(retry.blocked, false);
+    assert.equal(retry.eligible, 1);
+    assert.equal(cleanupBackups(base, retry.revision).removed, 1);
+    assert.deepEqual(fs.readdirSync(path.dirname(dirs[0])), [path.basename(dirs[0])]);
+    assert.ok(fs.existsSync(manifest(dirs[0])));
+    assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+    fs.mkdirSync(dirs[1]);
+    const damaged = backupPage(base);
+    assert.ok(damaged.blocked);
+    assert.throws(() => cleanupBackups(base, damaged.revision));
+    assert.ok(fs.existsSync(dirs[1]));
+  });
+}
+
+test('failed preparations never replace a completed point or a ready interrupted patch', t => {
+  const { base, dirs, manifest } = fixture(t, 4);
+  for (const i of [0, 1, 2]) {
+    const m = JSON.parse(fs.readFileSync(manifest(dirs[i])));
+    m.status = 'failed';
+    if (i !== 1) delete m.ready;
+    fs.writeFileSync(manifest(dirs[i]), JSON.stringify(m));
+  }
+  fs.writeFileSync(path.join(dirs[2], 'unknown'), 'keep');
+  const preview = backupPage(base);
+  assert.equal(cleanupBackups(base, preview.revision).removed, 1);
+  assert.deepEqual(dirs.map(d => fs.existsSync(d)), [false, true, true, true]);
+  assert.ok(backupPage(base).backups.some(b => b.recoverable));
+  assert.equal(fs.readFileSync(path.join(dirs[3], 'files', 'a'), 'utf8'), 'A\n');
+});
