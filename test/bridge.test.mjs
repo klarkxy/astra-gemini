@@ -1508,6 +1508,45 @@ test("Astra Gemini nodes.json migration: legacy string bindings upgraded on regi
   }
 });
 
+async function projectFixture(t, entries) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-projects-"));
+  const bridgeRoot = makeTempBridgeRoot(tmp, "bridge");
+  const file = path.join(bridgeRoot, "projects.json");
+  const root = path.join(tmp, "repo");
+  initTempGitRepo(root);
+  const initial = Object.fromEntries(Object.entries(entries).map(([id, entry]) => [id, { root, ...entry }]));
+  fs.writeFileSync(file, JSON.stringify(initial));
+  let server, url;
+  async function restart() {
+    if (server) await new Promise(resolve => server.close(resolve));
+    server = createBridgeServer({ bridgeRoot, projectsConfigPath: file, authMode: "none" });
+    await listenOn(server);
+    url = 'http://127.0.0.1:' + server.address().port;
+  }
+  t.after(async () => {
+    if (server) await new Promise(resolve => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  await restart();
+  return {
+    file, root, initial, restart,
+    read: () => JSON.parse(fs.readFileSync(file, "utf8")),
+    save: body => fetch(url + "/api/projects", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    }),
+    call: async (name, args) => (await rpc(url, "", "tools/call", { name, arguments: args })).body.result
+  };
+}
+
+test("project save preserves restrictions on description edit", async t => {
+  const f = await projectFixture(t, { demo: { mode: "readonly", deny: ["sample.py"], allowedScripts: ["lint"], sdks: ["git"] } });
+  const { root, mode, sdks } = f.initial.demo;
+  const res = await f.save({ project: "demo", root, mode, sdks, description: "edited" });
+  assert.equal(res.status, 200);
+  await f.restart();
+  assert.deepEqual(f.read().demo, { ...f.initial.demo, description: "edited" });
+});
+
 function listenOn(server) {
   return new Promise((r) => server.listen(0, "127.0.0.1", r));
 }
