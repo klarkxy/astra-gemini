@@ -63,6 +63,12 @@ function inventory(root) {
     const file = path.join(root, rel);
     const entry = stat(file);
     if (!entry) return;
+    // The old Docker entrypoint linked this one directory to /app/sdks/global.
+    if (entry.isSymbolicLink() && rel === path.join("sdks", "global")) {
+      const link = fs.readlinkSync(file);
+      const builtIn = path.join(program, rel);
+      if (link === builtIn || link === path.toNamespacedPath(builtIn)) return;
+    }
     if (entry.isDirectory()) {
       for (const child of fs.readdirSync(file).sort()) visit(path.join(rel, child));
     } else if (entry.isFile()) {

@@ -43,13 +43,13 @@ try {
   $lnkPath = Join-Path $desktop "Astra Gemini.lnk"
   $wsh = New-Object -ComObject WScript.Shell
   $sc = $wsh.CreateShortcut($lnkPath)
-  $sc.TargetPath = "wscript.exe"
-  $sc.Arguments = """$(Join-Path $root 'Start-AstraGemini.vbs')"""
+  $sc.TargetPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+  $sc.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $root 'tray.ps1') + '"'
   $mode = if ($env:ASTRA_MODE) { $env:ASTRA_MODE } else { "source" }
   if ($mode -notin @("installed", "portable", "source", "docker")) { throw "未知 ASTRA_MODE" }
-  $sc.Arguments += ' "' + $mode + '"'
+  $sc.Arguments += ' -Layout "' + $mode + '"'
   if ($env:ASTRA_BRIDGE_ROOT -or $env:KIMI_BRIDGE_ROOT) {
-    $sc.Arguments += ' "' + $DataRoot + '"'
+    $sc.Arguments += ' -ExplicitRoot "' + $DataRoot + '"'
   }
   $sc.WorkingDirectory = $root
   $sc.Description = "启动 Astra Gemini (星空双子座) 托盘与本地控制台"

@@ -1,4 +1,11 @@
 ﻿#Requires -Version 5.1
+param(
+  [ValidateSet("installed", "portable", "source", "docker")][string]$Layout,
+  [string]$ExplicitRoot
+)
+if ($Layout) { $env:ASTRA_MODE = $Layout }
+if ($ExplicitRoot) { $env:ASTRA_BRIDGE_ROOT = $ExplicitRoot }
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 

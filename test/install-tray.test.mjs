@@ -18,7 +18,7 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
     const expected = { installed: path.join(local, "AstraGemini"), portable: path.join(app, "data"),
       explicit: custom, source: app }[mode];
     fs.cpSync("src", path.join(app, "src"), { recursive: true });
-    for (const name of ["Start-AstraGemini.vbs", "prepare-data.ps1", "projects.example.json"]) {
+    for (const name of ["prepare-data.ps1", "projects.example.json"]) {
       fs.copyFileSync(name, path.join(app, name));
     }
     // Redirect the shortcut to the fixture and omit the unrelated full bridge self-test.
