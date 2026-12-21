@@ -38,20 +38,23 @@ function Read-BridgeSecrets {
   }
 }
 
-function Invoke-TrayAction([scriptblock]$Action) {
-  if ($script:trayBusy) { return }
+function Invoke-TrayAction([scriptblock]$Action, [switch]$Fatal) {
+  if ($script:trayBusy -or $script:exiting) { return }
   $script:trayBusy = $true
   try {
     $itemOpen.Enabled = $false
     $itemToggle.Enabled = $false
+    $itemExit.Enabled = $false
     & $Action
     return $true
   } catch {
+    if ($Fatal) { Begin-TrayExit }
     Show-BridgeError $_.Exception.Message
     return $false
   } finally {
-    $itemOpen.Enabled = $true
-    $itemToggle.Enabled = $true
+    $itemOpen.Enabled = !$script:exiting
+    $itemToggle.Enabled = !$script:exiting
+    $itemExit.Enabled = !$script:exiting
     $script:trayBusy = $false
   }
 }
@@ -131,7 +134,8 @@ $notify.Text = "Astra Gemini"
 $notify.Visible = $true
 
 function Start-Bridge {
-  if ($script:service) { Stop-Bridge }
+  if ($script:exiting) { return }
+  if ($script:service) { Stop-Bridge $script:service }
   Assert-BridgePort $Port
   $secrets = Read-BridgeSecrets
   $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -153,8 +157,9 @@ function Start-Bridge {
   Update-TrayUi
 }
 
-function Stop-Bridge {
-  if ($script:service) { Stop-BridgeProcess $script:service }
+function Stop-Bridge($Expected) {
+  if (!$Expected -or ![object]::ReferenceEquals($Expected, $script:service)) { return }
+  Stop-BridgeProcess $Expected
   $script:service = $null
   Update-TrayUi
 }
@@ -180,7 +185,7 @@ function Update-TrayUi {
 $itemOpen.Add_Click({ Open-BridgeConsole })
 $itemToggle.Add_Click({
   Invoke-TrayAction {
-    if ($script:service -and -not $script:service.Process.HasExited) { Stop-Bridge } else { Start-Bridge }
+    if ($script:service -and -not $script:service.Process.HasExited) { Stop-Bridge $script:service } else { Start-Bridge }
   }
 })
 $itemCopyUrl.Add_Click({
@@ -196,7 +201,19 @@ $itemCopyJoin.Add_Click({
   $notify.ShowBalloonTip(2000, "Astra Gemini", "已复制入网 Token（子节点 wss://<公网地址>/ws/tree 使用）", [System.Windows.Forms.ToolTipIcon]::Info)
 })
 $itemOpenDir.Add_Click({ Start-Process explorer.exe ('"' + $DataRoot + '"') })
+function Begin-TrayExit {
+  if ($script:exiting) { return }
+  $script:exiting = $true
+  $script:exitService = $script:service
+  $openTimer.Stop()
+  $itemOpen.Enabled = $false
+  $itemToggle.Enabled = $false
+  $itemExit.Enabled = $false
+}
+
 $itemExit.Add_Click({
+  if ($script:trayBusy -or $script:exiting) { return }
+  Begin-TrayExit
   [System.Windows.Forms.Application]::Exit()
 })
 
@@ -204,7 +221,7 @@ $notify.ContextMenuStrip = $menu
 $notify.Add_DoubleClick({ Open-BridgeConsole })
 
 try {
-  Start-Bridge
+  if (!(Invoke-TrayAction { Start-Bridge } -Fatal)) { exit 1 }
   if (!(Open-BridgeConsole)) { exit 1 }
   if ($hasGit) {
     $notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可打开控制台。", [System.Windows.Forms.ToolTipIcon]::Info)
@@ -214,11 +231,12 @@ try {
   $openTimer.Start()
   [System.Windows.Forms.Application]::Run()
 } catch {
-  Stop-Bridge
+  Begin-TrayExit
   Show-BridgeError $_.Exception.Message
   exit 1
 } finally {
-  Stop-Bridge
+  Begin-TrayExit
+  Stop-Bridge $script:exitService
   $notify.Visible = $false
   $notify.Dispose()
   $openTimer.Dispose()

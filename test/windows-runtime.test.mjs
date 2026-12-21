@@ -33,6 +33,9 @@ test("Windows runtime selects bundled Node without PATH, preserves data mode and
   const bin = path.join(dir, "runtime");
   const exe = path.join(bin, "node.exe");
   const shell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const runtime = fs.readFileSync("packaging/windows/runtime.ps1", "utf8");
+  const fixture = path.join(dir, "runtime.ps1");
+  fs.writeFileSync(fixture, runtime);
   function run(mode = "", search = "", options = "") {
     const env = { ...process.env, ASTRA_MODE: mode, ASTRA_TEST_ROOT: dir, NODE_OPTIONS: options };
     for (const key of Object.keys(env)) if (key.toLowerCase() === "path") delete env[key];
@@ -40,9 +43,11 @@ test("Windows runtime selects bundled Node without PATH, preserves data mode and
     return spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
       `$ErrorActionPreference = 'Stop'
       [Console]::OutputEncoding = [Text.Encoding]::UTF8
-      . ./packaging/windows/runtime.ps1
+      . (Join-Path $env:ASTRA_TEST_ROOT 'runtime.ps1')
+      $before = $env:NODE_OPTIONS
       try {
         $NodeExe = Initialize-AstraRuntime $env:ASTRA_TEST_ROOT
+        if ($before -cne $env:NODE_OPTIONS) { throw 'parent options changed' }
         @($NodeExe, $env:ASTRA_MODE, (Get-Command node.exe).Source, $env:ASTRA_CLOUDFLARED, (Test-AstraGit)) | ConvertTo-Json -Compress
       } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`
     ], { cwd: root, encoding: "utf8", env, timeout: 15000 });
@@ -66,12 +71,17 @@ test("Windows runtime selects bundled Node without PATH, preserves data mode and
   const withGit = run("portable", dir);
   assert.equal(withGit.status, 0, withGit.stderr);
   assert.equal(JSON.parse(withGit.stdout)[4], true);
-  const preload = path.join(dir, "simulate.cjs");
+  for (const options of ["--allow-net", "--invalid-user-option"]) {
+    const result = run("portable", "", options);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  // Inject failures into the isolated probe itself, independent of inherited NODE_OPTIONS.
   for (const script of ["Object.defineProperty(process.versions, 'node', {value:'24.0.0'})",
-    "Object.defineProperty(process, 'allowedNodeEnvironmentFlags', {value:new Set()})", "process.exit(7)"]) {
-    fs.writeFileSync(preload, script);
-    const result = run("portable", "", '--require="' + preload + '"');
+    "Object.defineProperty(process, 'allowedNodeEnvironmentFlags', {value:new Set()})", "console.error('fixture diagnostic'); process.exit(7)"]) {
+    fs.writeFileSync(fixture, runtime.replace('$check = "', () => '$check = "' + script + '; '));
+    const result = run("portable");
     assert.equal(result.status, 1);
+    if (script.includes('exit(7)')) assert.match(result.stderr, /exit 7.*fixture diagnostic/);
     assert.match(result.stderr, /Node.js >= 25.*--allow-net/);
   }
 });

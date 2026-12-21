@@ -55,6 +55,11 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
     // Keep the real event and WinForms loop. Replace the browser with a fresh HTTP client.
     const tray = fs.readFileSync("tray.ps1", "utf8");
     const startup = tray
+      .replace('function Start-Bridge {', `function Start-Bridge {
+  if ($env:TEST_FATAL) {
+    [IO.File]::AppendAllText((Join-Path $fixture 'starts'), '1')
+    if (!$script:failedOnce) { $script:failedOnce = $true; throw 'fixture startup failure' }
+  }`)
       .replace("AstraGeminiTrayOpen", "AstraTest" + path.basename(base))
       .replace('$DataRoot = &', '[IO.File]::AppendAllText((Join-Path $fixture "initializations"), "1"); $DataRoot = &')
       .replace('Wait-BridgeReady $script:service.Process', '$script:attempts++; Wait-BridgeReady $script:service.Process')
@@ -73,6 +78,14 @@ function Start-Process([string]$url) {
 if ($Layout)`)
       .replace('[System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null',
         `
+        if ($env:TEST_FATAL) {
+          if ($message -ne 'fixture startup failure') { throw 'wrong failure' }
+          $itemToggle.PerformClick()
+          $itemExit.PerformClick()
+          if ($itemToggle.Enabled -or $itemOpen.Enabled -or $itemExit.Enabled -or $script:service) { throw 'fatal reentry' }
+          [IO.File]::WriteAllText((Join-Path $fixture 'fatal'), 'guarded')
+          return
+        }
         if (Test-Path (Join-Path $fixture 'warning')) { throw ('nested warning: ' + $message) }
         [IO.File]::WriteAllText((Join-Path $fixture "warning"), $message)
         $before = $script:attempts
@@ -88,6 +101,17 @@ if ($Layout)`)
       .replace('$notify.Visible = $true', '$notify.Visible = $false')
       .replace(/^  +\$notify.ShowBalloonTip.*$/gm, '')
       .replace('  $openTimer.Start()', `
+  if ($Layout -eq 'portable') {
+    $previous = $script:service
+    $itemToggle.PerformClick()
+    if ($script:service) { throw 'service not stopped' }
+    $itemToggle.PerformClick()
+    $current = $script:service
+    if (!$current -or $current.LaunchId -eq $previous.LaunchId) { throw 'service not restarted' }
+    Stop-Bridge $previous
+    if ($current.Process.HasExited -or $script:service -ne $current) { throw 'stale cleanup stopped replacement' }
+    [IO.File]::WriteAllText((Join-Path $fixture 'replacement'), [string]$current.Process.Id)
+  }
   if ($ExplicitRoot) {
     $originalId = $script:service.LaunchId
     $script:service.LaunchId = 'wrong-instance'
@@ -100,7 +124,7 @@ if ($Layout)`)
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   $openTimer.Add_Tick({
     if ((Test-Path -LiteralPath (Join-Path $fixture 'stop')) -or [DateTime]::UtcNow -gt $deadline) {
-      [System.Windows.Forms.Application]::ExitThread()
+      $itemExit.PerformClick()
     }
   })
   $openTimer.Start()`);
@@ -154,6 +178,14 @@ if ($Layout)`)
     } finally {
       fs.writeFileSync(path.join(base, "stop"), "");
       await owner;
+    }
+    if (mode === "portable") {
+      assert.throws(() => process.kill(Number(read("replacement")), 0), { code: "ESRCH" });
+    }
+    if (mode === "source") {
+      await assert.rejects(launch({ ...clean, TEST_FATAL: "1" }), { code: 1 });
+      assert.equal(read("starts"), "1");
+      assert.equal(read("fatal"), "guarded");
     }
   });
 }

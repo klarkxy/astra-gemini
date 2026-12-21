@@ -21,13 +21,25 @@ function Initialize-AstraRuntime([string]$Root) {
   }
   $exe = (Get-Item -LiteralPath $exe).FullName
   $env:Path = "$(Split-Path -Parent $exe);$env:SystemRoot\System32;$env:Path"
-  $check = "if (parseInt(process.versions.node) < 25 || !process.allowedNodeEnvironmentFlags.has('--allow-net') || process.permission.has('net')) process.exit(1); console.log(process.version)"
+  $check = "if (parseInt(process.versions.node) < 25 || !process.allowedNodeEnvironmentFlags.has('--allow-net') || process.permission.has('net')) { console.error(process.version + ' permission check failed'); process.exit(1) } console.log(process.version)"
+  $psi = [Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $exe
+  $psi.Arguments = '--permission --allow-fs-read=. -e "' + $check + '"'
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.EnvironmentVariables.Remove('NODE_OPTIONS')
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  $proc = [Diagnostics.Process]::Start($psi)
   try {
-    $version = & $exe --permission --allow-fs-read=. -e $check 2>$null
-    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^v\d+\.') { throw 'Node' }
-  } catch {
-    throw "需要 Node.js >= 25 且支持 --permission、--allow-fs-read 和 --allow-net 网络隔离。$repair"
-  }
+    $stderr = $proc.StandardError.ReadToEndAsync()
+    $version = $proc.StandardOutput.ReadToEnd().Trim()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0 -or $version -notmatch '^v\d+\.') {
+      throw "需要 Node.js >= 25 且支持 --permission、--allow-fs-read 和 --allow-net 网络隔离。$repair (exit $($proc.ExitCode)) $($stderr.Result.Trim())"
+    }
+  } finally { $proc.Dispose() }
   return $exe
 }
 
