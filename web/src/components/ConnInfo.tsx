@@ -12,7 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { CopyButton, FieldRow, MaskedValue, MonoBox } from "./bits";
 
 export function ConnInfo() {
-  const { status, refresh } = useStatus();
+  const { status, refresh, updateGemini } = useStatus();
   const [showToken, setShowToken] = useState(false);
   const [cfgOpen, setCfgOpen] = useState(false);
   const [mode, setMode] = useState("quick");
@@ -48,7 +48,7 @@ export function ConnInfo() {
   const hasToken = !!status.settings?.tunnel?.hasToken;
 
   async function toggleTunnel() {
-    const res = t.running ? await api.tunnelStop() : await api.tunnelStart();
+    const res = await updateGemini(t.running ? api.tunnelStop : api.tunnelStart);
     toast(res.ok ? (t.running ? "隧道已停止" : "正在启动隧道，请稍等 3 秒...") : res.error || "操作失败");
     window.setTimeout(refresh, 2500);
   }
@@ -60,11 +60,10 @@ export function ConnInfo() {
     };
     const tk = tnToken.trim();
     if (tk) body.token = tk;
-    const res = await api.saveTunnelConfig(body);
+    const res = await updateGemini(() => api.saveTunnelConfig(body));
     if (res.ok) {
       setTnToken("");
       toast("隧道配置已保存");
-      refresh();
     } else {
       toast(res.error || "保存失败");
     }

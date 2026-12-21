@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { handleClassicStatelessRpc } from "../src/classic-rpc.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 import { createTunnelManager } from "../src/tunnel.mjs";
 
@@ -117,6 +118,37 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
     assert.equal(headValidQuery.status, 200);
     assert.equal(headValidQuery.rawBytes, 0);
 
+    const cap = "/mcp/" + secret;
+    assert.equal((await rawHttp(port, cap)).status, 200);
+    for (const method of ["HEAD", "GET"]) {
+      const bare = await rawHttp(port, "/mcp", { method });
+      assert.equal(bare.status, 401);
+      assert.match(bare.headers["www-authenticate"], /resource_metadata=/);
+      const wrong = await rawHttp(port, cap + "x", { method });
+      assert.equal(wrong.status, 404);
+      assert.equal(wrong.headers["www-authenticate"], undefined);
+      for (const headers of [{ Origin: "https://bad.invalid" }, { Host: "bad.invalid" }]) {
+        assert.equal((await rawHttp(port, cap, { method, headers })).status, 403);
+      }
+    }
+    async function probes() {
+      for (const Accept of ["*/*", "text/html", "application/json", "text/event-stream", "application/json, TEXT/Event-Stream;q=0.8"]) {
+        const r = await rawHttp(port, cap, { headers: { Accept } });
+        assert.match(r.headers.vary, /Accept(?:,|$)/i);
+        assert.match(r.headers.vary, /Origin/i);
+        assert.equal(r.headers["cache-control"], "no-store");
+        if (/event-stream/i.test(Accept)) {
+          assert.equal(r.status, 405);
+          assert.notEqual(r.text, "ready");
+        } else {
+          assert.equal(r.status, 200);
+          assert.match(r.headers["content-type"], /^text\/plain/);
+          assert.equal(r.text, "ready");
+        }
+      }
+    }
+    await probes();
+
     // 2. Full MCP 2025-11-25 handshake over Capability URL and ?secret-key= / ?key= / X-Secret-Key
     for (const [url, extraHeaders] of [
       [`${base}/mcp/${secret}`, {}],
@@ -180,6 +212,7 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
       assert.equal(toolsRes.headers.get("access-control-allow-origin"), "https://developers.google.com");
       const toolsJson = await toolsRes.json();
       assert.equal(toolsJson.result.tools.length, 5);
+      await probes();
     }
 
     // Wrong query secret fails closed with 401
@@ -197,6 +230,7 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
       headers: { "Content-Type": "application/json", "X-Astra-Admin": "bearer-tok" },
       body: JSON.stringify({ mcpPathEnabled: false })
     });
+    assert.equal((await rawHttp(port, cap)).status, 404);
     assert.equal(
       (
         await fetch(`${base}/mcp?secret-key=${secret}`, {
@@ -224,6 +258,7 @@ test("Quick Tunnel auto-populates publicGeminiMcpUrl and dynamic Origin allowlis
   const server = createBridgeServer({
     bridgeRoot,
     nodeId: "qt-node",
+    geminiFetch: (url, init) => fetch(base + new URL(url).pathname, init),
     authMode: "bearer",
     authToken: "qt-tok",
     mcpPathToken: secret,
@@ -268,7 +303,7 @@ test("Quick Tunnel auto-populates publicGeminiMcpUrl and dynamic Origin allowlis
 
     const ready = await waitUntil(async () => {
       const st = await fetch(`${base}/api/status`, { headers: adminHeaders }).then((r) => r.json());
-      return st.tunnel?.verified === true;
+      return st.tunnel?.verified === true && st.geminiStages.reachable;
     });
     assert.equal(ready, true);
     assert.deepEqual(probedUrls, ["https://astra-quick-demo.trycloudflare.com/health"]);
@@ -475,4 +510,70 @@ test("createTunnelManager automatically retries with --protocol http2 on QUIC fa
   } finally {
     namedExitMgr.stop();
   }
+});
+
+test("classic RPC never replays a failed tool and ignores notifications", async () => {
+  let calls = 0;
+  const registry = { callTool() { calls++; throw new Error("write failed"); } };
+  const msg = { jsonrpc: "2.0", method: "tools/call", params: { name: "apply_patch" } };
+  assert.equal(await handleClassicStatelessRpc(msg, registry), null);
+  await assert.rejects(handleClassicStatelessRpc({ ...msg, id: 0 }, registry), /write failed/);
+  assert.equal(calls, 1);
+});
+
+test("private stages ignore self-checks and RPC errors, redact inputs and reset on address change", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-stages-"));
+  const bridgeRoot = makeTempBridgeRoot(tmp, "bridge");
+  const secret = "s".repeat(64);
+  const cap = "/mcp/" + secret;
+  const admin = { "X-Astra-Admin": "admin-test", "Content-Type": "application/json" };
+  let outbound = 0;
+  const server = createBridgeServer({ bridgeRoot, authMode: "bearer", authToken: "admin-test",
+    mcpPathToken: secret, upnp: false, geminiFetch: async (url, init) => {
+      outbound++;
+      assert.equal(init.redirect, "error");
+      assert.equal(new URL(url).pathname, "/health");
+      return new Response(null, { status: 200 });
+    } });
+  await listenLoopback(server);
+  t.after(() => { server.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+  const { port } = server.address();
+  const status = async () => JSON.parse((await rawHttp(port, "/api/status", { headers: admin })).text);
+  const change = async publicUrl => assert.equal((await rawHttp(port, "/api/settings", {
+    method: "POST", headers: admin, body: JSON.stringify({ publicUrl })
+  })).status, 200);
+  const rpc = async (method, params, path = cap) => JSON.parse((await rawHttp(port, path, {
+    method: "POST", headers: { "Content-Type": "application/json", Accept: "private-marker" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+  })).text);
+  await change("https://127.0.0.1");
+  assert.equal((await status()).publicGeminiMcpUrl, null);
+  assert.equal(outbound, 0);
+  await change("https://bridge.example.com");
+  await status();
+  assert.equal((await status()).publicGeminiMcpUrl, null);
+  assert.equal(outbound, 1, "a different service returning 200 must never receive the secret");
+  for (const Host of ["bridge.example.com", "localhost:" + port]) {
+    assert.equal((await rawHttp(port, cap, { headers: { Host } })).status, 200);
+  }
+  for (const protocolVersion of ["2025-06-18", "2025-11-25"]) {
+    assert.equal((await rpc("initialize", { protocolVersion })).result.protocolVersion, protocolVersion);
+    assert.equal((await rawHttp(port, cap, { method: "HEAD" })).rawBytes, 0);
+    assert.equal((await rpc("tools/list")).result.tools.length, 5);
+    assert.equal((await rawHttp(port, cap)).text, "ready");
+  }
+  assert.equal((await rpc("private-marker")).error.code, -32601);
+  assert.equal((await rpc("tools/call", { name: "private-marker", arguments: { project: "private-marker" } })).result.isError, true);
+  const params = { name: "list_projects", arguments: {} };
+  assert.equal((await rpc("tools/call", params, "/mcp?key=" + secret)).result.isError, false);
+  const st = await status();
+  assert.deepEqual(st.geminiStages, { reachable: false, initialized: true, discovered: true, called: false });
+  const logs = JSON.stringify(st.logs);
+  assert.doesNotMatch(logs, /private-marker|s{64}|admin-test|bridge\.example/);
+  assert.match(logs, /-32601/);
+  assert.match(logs, /tool_error/);
+  assert.equal((await rpc("tools/call", params)).result.isError, false);
+  assert.equal((await status()).geminiStages.called, true);
+  await change("https://new.example.com");
+  assert.deepEqual((await status()).geminiStages, { reachable: false, initialized: false, discovered: false, called: false });
 });
