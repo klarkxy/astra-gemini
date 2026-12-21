@@ -228,14 +228,39 @@ function previewInputs(root, paths) {
 
 // Recovery must work with only enough free space for a deletion receipt. Parse
 // unified hunks without invoking Git or materializing another working tree.
+function gitTarget(raw) {
+  if (raw.startsWith('"')) {
+    const bytes = Buffer.from(raw.slice(1, -1)).toString('latin1').replace(/\\([0-7]{3}|.)/g, (_, code) => {
+      if (code.length === 3) return String.fromCharCode(parseInt(code, 8));
+      return ({ a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' })[code] ?? code;
+    });
+    raw = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(bytes, 'latin1'));
+  }
+  return raw.slice(raw.indexOf('/') + 1);
+}
+
 function previewHunks(patch) {
   const lines = patch.split('\n');
   const changes = new Map();
   let hunks;
   for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith('diff --git ')) {
+      hunks = undefined;
+      let j = i + 1;
+      while (/^(new file mode|deleted file mode|old mode|new mode) /.test(lines[j])) j++;
+      const index = /^index [a-f0-9]+\.\.([a-f0-9]{40}|[a-f0-9]{64})(?: |$)/.exec(lines[j]);
+      if (index && lines[j + 1] === 'GIT binary patch') {
+        const header = lines[i].slice(11);
+        const target = header.startsWith('"') ? header.match(/ ("(?:[^"\\]|\\.)*")$/)?.[1] : header.slice((header.length + 1) / 2);
+        const rel = gitTarget(target);
+        if (changes.has(rel)) throw new Error('预演目标重复');
+        changes.set(rel, { blob: index[1] });
+      }
+      continue;
+    }
     if (lines[i].startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
       const target = lines[++i].slice(4).split('\t')[0];
-      const rel = target.slice(target.indexOf('/') + 1);
+      const rel = gitTarget(target);
       hunks = [];
       if (target !== '/dev/null') {
         if (changes.has(rel)) throw new Error('预演目标重复');
@@ -263,24 +288,43 @@ function previewHunks(patch) {
   return changes;
 }
 
-function expectedPreviewHash(dir, rel, before, hunks) {
-  if (!hunks?.length || fileHash(dir, 'files/' + rel) !== before) return null;
+function expectedPreviewHash(dir, rel, before, hunks, output) {
+  if (!hunks || fileHash(dir, 'files/' + rel) !== before) return null;
+  if (hunks.blob) {
+    patchBytes(output);
+    const data = fs.readFileSync(output);
+    const algo = hunks.blob.length === 40 ? 'sha1' : 'sha256';
+    const id = crypto.createHash(algo).update('blob ' + data.length + '\0').update(data).digest('hex');
+    return id === hunks.blob ? hashBuffer(data) : null;
+  }
+  if (!hunks.length) return null;
   const source = before === null ? Buffer.alloc(0) : fs.readFileSync(path.join(dir, 'files', rel));
   if (before !== null && hashBuffer(source) !== before) return null;
   const hash = crypto.createHash('sha256');
-  let offset = 0, line = 0;
+  let offset = 0, line = 0, shift = 0;
   for (const hunk of hunks) {
-    if (hunk.start < line) return null;
-    const start = offset;
-    while (line < hunk.start) {
-      const lf = source.indexOf(10, offset);
-      if (lf < 0) return null;
-      offset = lf + 1;
-      line++;
-    }
-    hash.update(source.subarray(start, offset));
     const original = Buffer.from(hunk.old.join(''));
-    if (!source.subarray(offset, offset + original.length).equals(original)) return null;
+    const expected = hunk.start + shift;
+    if (expected < 0 || !Number.isSafeInteger(expected)) return null;
+    let pos = offset, row = line, best = -1, distance = Infinity;
+    // Git searches outward from the proposed line, preferring the forward match on ties.
+    while (pos <= source.length && row <= expected + distance) {
+      const delta = Math.abs(row - expected);
+      if (delta <= distance && source.subarray(pos, pos + original.length).equals(original)) {
+        best = pos;
+        distance = delta;
+        shift = row - hunk.start;
+        if (!distance) break;
+      }
+      const lf = source.indexOf(10, pos);
+      if (lf < 0) break;
+      pos = lf + 1;
+      row++;
+    }
+    if (best < 0) return null;
+    hash.update(source.subarray(offset, best));
+    offset = best;
+    line = hunk.start + shift;
     offset += original.length;
     line += hunk.old.length;
     hash.update(hunk.next.join(''));
@@ -299,7 +343,7 @@ function previewFiles(dir, manifest) {
     if (current !== null && current !== before && current !== after) {
       if (after !== undefined || !manifest.preview.patch || manifest.ready !== undefined) throw new Error('预演文件已变化，请保留原件');
       changes ??= previewHunks(manifest.preview.patch);
-      if (current !== expectedPreviewHash(dir, rel, before, changes.get(rel))) throw new Error('预演文件已变化，请保留原件');
+      if (current !== expectedPreviewHash(dir, rel, before, changes.get(rel), path.join(dir, name, rel))) throw new Error('预演文件已变化，请保留原件');
     }
     return path.join(dir, name, rel);
   });

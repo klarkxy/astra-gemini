@@ -66,6 +66,21 @@ function readDeletion(dir, project, id) {
   return { owned, folders: parents, actualBytes, reclaimableBytes, sidecar, plan };
 }
 
+function orphanReceipt(file, project, stat) {
+  const target = file.slice(0, -5);
+  const suffix = path.basename(target).slice(cleanupPrefix.length);
+  const id = suffix.slice(65);
+  if (!/^[a-f0-9]{64}-/.test(suffix) || !backupName.test(id) || fs.lstatSync(target, { throwIfNoEntry: false })) return;
+  const unknown = { actualBytes: stat.size, reclaimableBytes: 0, unverified: true };
+  try {
+    const plan = fs.readFileSync(file, 'utf8');
+    if (crypto.hash('sha256', plan) !== suffix.slice(0, 64)) return unknown;
+    const [owner, backupId, entries, nonce] = JSON.parse(plan);
+    if (owner !== project || backupId !== id || !Array.isArray(entries) || !/^[0-9a-f-]{36}$/.test(nonce)) return unknown;
+    return { orphan: true, actualBytes: stat.size, reclaimableBytes: stat.size, owned: [file], plan };
+  } catch { return unknown; }
+}
+
 export function* backupDirectories(root, filter) {
   const base = path.join(root, ".bridge-backup");
   if (!directory(base)) return;
@@ -75,7 +90,12 @@ export function* backupDirectories(root, filter) {
     if (!fs.lstatSync(parent).isDirectory()) continue;
     for (const backupId of fs.readdirSync(parent)) {
       const dir = path.join(parent, backupId);
-      if (!fs.lstatSync(dir).isDirectory()) continue;
+      const stat = fs.lstatSync(dir);
+      if (stat.isFile() && backupId.startsWith(cleanupPrefix) && backupId.endsWith('.json')) {
+        const retry = orphanReceipt(dir, project, stat);
+        if (retry) yield { project, backupId, dir, deleting: true, retry };
+      }
+      if (!stat.isDirectory()) continue;
       if (backupId.startsWith(cleanupPrefix)) {
         const suffix = backupId.slice(cleanupPrefix.length);
         const id = suffix.replace(/^[a-f0-9]{64}-/, '');
@@ -113,7 +133,7 @@ export function assertBackupCapacity(root, additionalBytes) {
   let count = 1;
   for (const { dir, retry } of backupDirectories(root)) {
     bytes += retry ? retry.actualBytes : measure(dir);
-    if (!retry?.unverified) count++;
+    if (!retry?.unverified && !retry?.orphan) count++;
   }
   if (bytes > maxBytes || count > maxCount) {
     throw new Error("备份将超过 200 份或 1 GiB，请在备份页确认清理，必要时清理受保护记录以外的近期历史，或离线归档旧备份");
@@ -125,7 +145,7 @@ export function retentionPlan(records, verify, reserve = false, previewFiles) {
   const protectedIds = new Set();
   const referenced = new Set(records.flatMap(({ manifest: m }) =>
     [m?.recoveryId, m?.progress?.recoveryId, m?.moving?.recoveryId]).filter(Boolean));
-  const slots = records.filter(r => !r.retry?.unverified).length;
+  const slots = records.filter(r => !r.retry?.unverified && !r.retry?.orphan).length;
   let blockedReason = null;
   let bytes = 0;
   for (const record of records) {
@@ -201,17 +221,18 @@ export function retentionPlan(records, verify, reserve = false, previewFiles) {
   }
   const blocked = blockedReason !== null;
   const selected = [];
-  let eligibleBytes = 0;
+  let eligibleBytes = 0, releasedSlots = 0;
   const cutoff = Date.now() - maxAge;
   // Finish confirmed deletions first, then reclaim failed preparations before usable history.
   const priority = r => r.deleting ? 0 : r.failedPreparation ? 1 : 2;
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
     if (!record.owned || protectedIds.has(record.view.backupId) || (record.deleting && referenced.has(record.view.backupId))) continue;
-    if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && slots - selected.length < maxCount &&
+    if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && slots - releasedSlots < maxCount &&
         bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
     record.plan = record.retry?.plan ?? deletionPlan(record.dir, record.view.project, record.view.backupId, record.owned, record.folders);
     selected.push(record);
+    if (!record.orphan) releasedSlots++;
     eligibleBytes += record.reclaimableBytes ?? record.actualBytes;
   }
   const revision = crypto.hash("sha256", JSON.stringify([reserve,
@@ -223,6 +244,12 @@ export function retentionPlan(records, verify, reserve = false, previewFiles) {
 export function removeSelected({ selected, summary }, revision) {
   if (summary.blocked || summary.revision !== revision) throw new Error("备份已变化或损坏，请刷新并重新检查");
   for (const { dir, deleting, owned, folders, plan, retry } of selected) {
+    if (retry?.orphan) {
+      if (fs.lstatSync(dir.slice(0, -5), { throwIfNoEntry: false }) || !fs.lstatSync(dir).isFile() ||
+          fs.readFileSync(dir, 'utf8') !== plan) throw new Error('清理收据已变化，请刷新重试');
+      fs.unlinkSync(dir);
+      continue;
+    }
     // A fresh nonce keeps an interrupted pre-rename write from blocking a later attempt.
     const receipt = deleting ? plan : JSON.stringify([...JSON.parse(plan), crypto.randomUUID()]);
     const target = deleting ? dir : path.join(path.dirname(dir), cleanupPrefix + crypto.hash('sha256', receipt) + '-' + path.basename(dir));

@@ -841,7 +841,7 @@ test('preview snapshot ENOSPC after the initial manifest still permits cleanup',
 function interruptedPreview(t, patch = previewPatch, setup = () => {}) {
   const f = fixture(t, 1);
   t.mock.restoreAll();
-  setup(f);
+  patch = setup(f) ?? patch;
   const originalBytes = backupPage(f.base).bytes;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import cp from 'node:child_process';
@@ -954,4 +954,77 @@ test('low-space verification hashes unchanged ranges between multiple hunks', t 
   assert.equal(backupPage(f.base).eligible, 0);
   assert.equal(fs.readFileSync(path.join(f.cfg.root, 'multi'), 'utf8'), source);
   assert.equal(copy.mock.callCount(), 0);
+});
+
+for (const kind of ['offset', 'binary', 'quoted']) {
+  test(`real git diff ${kind} output is reclaimable after interruption`, t => {
+    const rel = kind === 'quoted' ? '中文.txt' : 'extra';
+    const binary = kind === 'binary';
+    const before = binary ? Buffer.from([0, 1, 2, 3]) : Buffer.from('one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n');
+    const after = binary ? Buffer.from([0, 9, 8, 7]) : Buffer.from(before.toString().replace('five', 'FIVE'));
+    const prefix = kind === 'offset' ? Buffer.from('prefix\n') : Buffer.alloc(0);
+    const { f, copy, originalBytes } = interruptedPreview(t, null, f => {
+      const git = (...args) => {
+        const run = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.quotePath=true', ...args], { cwd: f.cfg.root, encoding: 'utf8' });
+        assert.equal(run.status, 0, run.stderr);
+        return run.stdout;
+      };
+      const file = path.join(f.cfg.root, rel);
+      fs.writeFileSync(file, before);
+      git('add', '--', rel);
+      fs.writeFileSync(file, after);
+      const diff = git('diff', '--binary', '--', rel);
+      if (binary) assert.match(diff, /GIT binary patch/);
+      if (kind === 'quoted') assert.match(diff, /\+\+\+ "b\//);
+      fs.writeFileSync(file, Buffer.concat([prefix, before]));
+      return previewPatch + diff;
+    });
+    const parent = path.dirname(f.dirs[0]);
+    const dir = path.join(parent, fs.readdirSync(parent).find(id => id !== f.id));
+    const output = path.join(dir, JSON.parse(fs.readFileSync(f.manifest(dir))).preview.name, rel);
+    const expected = Buffer.concat([prefix, after]);
+    assert.deepEqual(fs.readFileSync(output), expected);
+    const page = backupPage(f.base);
+    assert.equal(page.eligible, 1);
+    fs.writeFileSync(output, Buffer.alloc(expected.length, 88));
+    assert.throws(() => cleanupBackups(f.base, page.revision));
+    assert.equal(backupPage(f.base, 1, true).eligible, 0);
+    fs.writeFileSync(output, expected);
+    assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
+    assert.equal(backupPage(f.base).bytes, originalBytes);
+    assert.deepEqual(fs.readFileSync(path.join(f.cfg.root, rel)), Buffer.concat([prefix, before]));
+    assert.equal(copy.mock.callCount(), 0);
+  });
+}
+
+test('orphan receipt after exit before rename is accounted and reclaimed', t => {
+  const f = fixture(t, 2);
+  t.mock.restoreAll();
+  const initial = backupPage(f.base, 1, true);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { cleanupBackups } from './src/patch.mjs';
+    fs.renameSync = () => process.exit(77);
+    cleanupBackups(process.argv[1], process.argv[2], true);
+  `, f.base, initial.revision], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
+  const parent = path.dirname(f.dirs[0]);
+  const receipt = path.join(parent, fs.readdirSync(parent).find(n => n.endsWith('.json')));
+  const page = backupPage(f.base);
+  assert.equal(page.bytes, initial.bytes + fs.statSync(receipt).size);
+  const saved = fs.readFileSync(receipt);
+  fs.writeFileSync(receipt, 'keep');
+  assert.throws(() => cleanupBackups(f.base, page.revision));
+  const invalid = backupPage(f.base);
+  assert.equal(invalid.bytes, initial.bytes + 4);
+  assert.equal(invalid.eligible, 0);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), 'keep');
+  fs.writeFileSync(receipt, saved);
+  const retry = backupPage(f.base);
+  assert.equal(retry.eligible, 1);
+  assert.equal(cleanupBackups(f.base, retry.revision).removed, 1);
+  assert.equal(fs.existsSync(receipt), false);
+  assert.equal(backupPage(f.base).bytes, initial.bytes);
+  assert.ok(fs.existsSync(f.dirs[0]));
 });
