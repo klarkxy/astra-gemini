@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { deleteProject, getProject, listProjects, loadProjectsConfig, upsertProject } from "./registry.mjs";
 import { pullSnapshot } from "./snapshot.mjs";
 import { applyPatch, backupPage, cleanupBackups, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
+import { createToolQueue } from "./tool-queue.mjs";
 import { execVerify, listGlobalSdkCatalog, listSdks } from "./sdk-loader.mjs";
 import { prepareDataRoot, resolveDataRoot, resolveProjectsConfigPath } from "./data-root.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
@@ -24,7 +25,8 @@ const UI_HTML_PATH = path.join(__dirname, "ui.html");
 
 const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_MCP_VERSION = "2025-03-26";
-const SERVER_INFO = { name: "astra-gemini", version: "0.1.0" };
+const { name, version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const SERVER_INFO = { name, version };
 const ADMIN_WINDOW_MS = 10 * 60 * 1000;
 const ADMIN_FAIL_LIMIT = 10;
 const PUBLIC_UI_HEADERS = {
@@ -608,10 +610,15 @@ export function createBridgeServer(options = {}) {
     return tokenEqual(joinToken, token);
   }
 
+  const schedule = createToolQueue();
   const tree = createTreeManager({
     getNodeId: () => fixedNodeId || loadSettings(bridgeRoot).nodeId,
     getLocalProjects: (opts) => listProjects(projectsConfigPath, opts),
-    executeLocalTool: (tool, args) => executeLocalTool(bridgeRoot, projectsConfigPath, tool, args),
+    executeLocalTool: (tool, args, signal) => schedule(
+      tool === "pull_snapshot" || tool === "list_sdks",
+      () => executeLocalTool(bridgeRoot, projectsConfigPath, tool, args),
+      signal
+    ),
     getNodeSecret: () => loadSettings(bridgeRoot).nodeSecret,
     isDirectEnabled: () => (options.directEnabled ?? loadSettings(bridgeRoot).directEnabled) !== false,
     nodeStore,
@@ -641,7 +648,7 @@ export function createBridgeServer(options = {}) {
     tree.connectUpstream(initialUpstream);
   }
 
-  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, observation = {} } = {}) {
+  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, signal, remoteRequest = false, observation = {} } = {}) {
     const respond = (status, obj, extraHeaders = {}) => {
       observation.error = obj.error?.code || (obj.result?.isError ? "tool_error" : null);
       return { status, headers: extraHeaders, bodyText: JSON.stringify(obj) };
@@ -699,7 +706,7 @@ export function createBridgeServer(options = {}) {
         descriptorsFor: () => TOOLS,
         async callTool(name, args) {
           try {
-            const data = await tree.routeToolCall(name, args);
+            const data = await tree.routeToolCall(name, args, { signal, remoteRequest });
             const structured = data !== null && typeof data === "object" && !Array.isArray(data);
             return {
               content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
@@ -833,7 +840,9 @@ export function createBridgeServer(options = {}) {
         for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version"]) {
           if (req.headers[h] !== undefined) fwdHeaders[h] = req.headers[h];
         }
-        const remoteRes = await remote.proxyRequest(decodeURIComponent(targetMatch[1]), fwdHeaders, remoteBody);
+        const disconnect = new AbortController();
+        res.once("close", () => disconnect.abort());
+        const remoteRes = await remote.proxyRequest(decodeURIComponent(targetMatch[1]), fwdHeaders, remoteBody, disconnect.signal);
         sendRaw(req, res, remoteRes.status, remoteRes.bodyText, remoteRes.headers);
         return;
       }
@@ -1288,7 +1297,10 @@ export function createBridgeServer(options = {}) {
       sendJson(req, res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }, cors);
       return;
     }
+    const disconnect = new AbortController();
+    res.once("close", () => disconnect.abort());
     const mcpRes = await handleMcp({
+      signal: disconnect.signal,
       headers: req.headers,
       bodyText: mcpBody,
       observation,

@@ -29,3 +29,5 @@ deploy/local.json
 /data.backup-*/
 /data.incomplete-*/
 /data.stage-*/
+/.portable-cache/
+/dist/

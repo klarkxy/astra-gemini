@@ -1,12 +1,14 @@
 import net from "node:net";
 
 export const meta = {
+  lazy: true,
   name: "http",
   title: "本地服务探活与接口验证",
   category: "联调与验收",
   description: "严格限定仅访问本机 127.0.0.1 / localhost，用于探测本地开发服务器端口和校验 HTTP 接口返回。",
   functions: {
     probePort: {
+      readOnly: true,
       signature: "async probePort(port: number, timeoutMs?: number) => { ok, open, port }",
       description: "检测本机指定 TCP 端口是否已监听。"
     },

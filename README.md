@@ -9,9 +9,19 @@
 - **零依赖微内核**：服务端与运行时无任何第三方 npm 依赖；内置单文件本地控制台（`src/ui.html`）。
 - **多接入认证与 Gemini 直连**：支持 `/mcp` Bearer Token（面向 CLI/IDE）、标准 OAuth 2.1 接入（动态客户端注册 `/oauth/register`、PKCE S256 授权码 + 刷新令牌轮换、`/.well-known/*` 元数据，未授权时返回 `resource_metadata` 挑战）以及免 OAuth 密钥接入（支持 `/mcp/<mcpPathToken>` 路径密钥及 `/mcp?secret-key=<mcpPathToken>` 查询密钥，兼容 MCP `2025-11-25` 协议协商、`HEAD` 预检与 Origin 白名单校验）；启动 Cloudflare 临时隧道后执行公网回连自检，通过私密路径探测后提供 Gemini 地址，并在 QUIC 受阻时自动回退 HTTP/2。
 - **权限沙箱与安全备份**：`exec_verify` 在隔离权限模型下执行；补丁应用前自动校验哈希与乐观锁，控制台提供一键备份回滚与密钥轮换。
-- **多机树状组网**：支持多节点通过 `wss://…/ws/tree` 级联，优先直连、失败自动回退中继。
+- **多机树状组网**：支持多节点通过 `wss://…/ws/tree` 级联，优先直连。确认请求尚未发送时可回退中继。发送后若未收到结果，桥接器会报告结果未确认，请核对目标状态后再决定是否重试。
 
 ## 快速开始
+
+### Windows x64 便携包
+
+用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名.zip` 对照同名 `.sha256`。完整解压到当前用户可写的空目录，双击 `Start-Portable.cmd`。首次启动项目列表为空。重复启动同一便携数据目录会唤起该目录的托盘。若其他服务占用 3939，便携版会提示冲突并退出，已有服务继续运行。退出托盘后可连同 `data` 一起移动，项目源码仍使用原路径。该目录包含身份与密钥，请勿转发使用过的目录。
+
+包内已有 Node.js 和 cloudflared。缺少 Git 时仍可使用控制台和本地读取。应用补丁、Git 和 worktree SDK 需要安装 [Git for Windows](https://git-scm.com/download/win) 并重启托盘。其他开发工具按项目需要另装。
+
+本地构建使用 Node 26 LTS，在仓库根运行 `npm run package:windows`。首次从 `packaging/windows/runtime.json` 指定的地址下载程序与许可证到 `.portable-cache/`。每次构建校验 SHA256，校验失败时先核实上游文件与版本。启动器取自本仓库，按 CRLF 校验。控制台直接使用已构建的 `src/ui.html`，更新前端依赖时同步核对 `packaging/windows/console-licenses.txt`。
+
+`dist/` 下生成同名运行目录、ZIP、内容清单和 ZIP 摘要。安装版可直接取运行目录并指定 `ASTRA_MODE=installed`。清单记录除清单自身外的全部文件。构建输出盘需支持硬链接。再次构建可用 `npm run package:windows -- dist/second` 指定新目录，避免覆盖已有数据。
 
 ### Windows（一键托盘）
 
@@ -54,6 +64,14 @@ npm run deploy:vps -- --host <ssh> --dry-run
 4. 刷新 Gemini，重新打开应用，确认能看到 5 个工具。在新对话中要求调用 `list_projects`，核对返回的项目别名。
 
 控制台分别显示公网可达、初始化成功、工具已发现和工具调用成功。各阶段只反映当前私密地址上的观测，无法证明客户端身份。自检、探测和失败的调用均不计为工具调用成功。
+
+## 验证脚本与并发
+
+`tools/list` 固定返回五个工具。调用 `list_sdks` 查看项目当前允许的 SDK。执行 `exec_verify` 时，工作进程重新检查权限并读取模块元数据。内置 SDK 在首次调用时创建实例。自定义 SDK 可声明 `meta.lazy = true`，以 `meta.functions` 的键为完整方法清单。旧模块继续按实例导出的方法挂载。
+
+每个桥接实例在目标节点按到达顺序调度项目操作。快照和 SDK 列表最多四路并发，补丁和验证脚本独占执行，后到的读请求等待已排队的写请求。树转发和远程安全通道在目标节点最多排队 4 秒。HTTP 断开会沿连接逐跳取消对应的排队请求，通道关闭会取消该通道上所有等待中的请求。逐请求取消需要转发链路上的节点都支持取消消息。已开始的写入沿用原有完成或超时流程，脚本副作用无法自动撤销。
+
+脚本内只有 `meta.functions.<方法名>.readOnly === true` 的方法可四路并发，其余方法串行。逐项收集成功值和异常可用 `await Promise.allSettled([...])`。SDK 返回值可在脚本内完整处理。最终结果或异常消息与日志数组分别按 `maxOutputBytes` 计算 JSON 的 UTF-8 字节数（默认 8192，最低 3）。超限时返回首尾预览并标记 `truncated`，完整输出不落盘。
 
 ## 开发与测试
 
