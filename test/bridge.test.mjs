@@ -392,7 +392,7 @@ test("rollback: unsupported links leave every original at its path", t => {
 });
 
 test("rollback: retain bytes written through an open handle during publication", t => {
-  const { file, read, rollback } = rollbackFixture(t);
+  const { base, id, file, rollback } = rollbackFixture(t);
   const handle = fs.openSync(file("a"), "r+");
   t.after(() => fs.closeSync(handle));
   const link = fs.linkSync;
@@ -402,9 +402,23 @@ test("rollback: retain bytes written through an open handle during publication",
   });
   const result = rollback();
   assert.equal(result.ok, false);
-  const retained = fs.readdirSync(file(".")).find(name => name.endsWith(".previous"));
-  assert.ok(retained && result.error.includes(retained));
-  assert.equal(read(retained), "late save");
+  const source = listBackups(base).find(b => b.backupId === id);
+  assert.deepEqual(source.processed, ["a"]);
+  const retained = source.retained[0].location;
+  assert.ok(result.error.includes(retained));
+  assert.equal(fs.readFileSync(path.join(base, retained.slice(5)), "utf8"), "late save");
+});
+
+test("rollback: saves through an old descriptor remain accessible after success", t => {
+  const { base, file, rollback } = rollbackFixture(t);
+  const handle = fs.openSync(file("a"), "r+");
+  t.after(() => fs.closeSync(handle));
+  const result = rollback();
+  assert.equal(result.ok, true);
+  fs.writeSync(handle, "post-return save");
+  const point = listBackups(base).find(b => b.backupId === result.recoveryId);
+  const location = point.retained.find(r => r.path === "a").location;
+  assert.equal(fs.readFileSync(path.join(base, location.slice(5)), "utf8"), "post-return save");
 });
 
 function initTempGitRepo(dir, { largeFile = false } = {}) {

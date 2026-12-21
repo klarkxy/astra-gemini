@@ -17,12 +17,13 @@ const labels = { pending: "处理中", completed: "已完成", failed: "失败",
 
 type Restore = { backup: BackupInfo; result?: RollbackResult };
 
-function Progress({ processed, remaining }: Pick<BackupInfo, "processed" | "remaining">) {
-  if (!processed && !remaining) return null;
+function Progress({ processed, remaining, retained }: Pick<BackupInfo, "processed" | "remaining" | "retained">) {
+  if (!processed && !remaining && !retained?.length) return null;
   return (
     <div className="text-xs whitespace-normal break-all">
-      <p>已处理：{processed?.join("、") || "无"}</p>
-      <p>未处理：{remaining?.join("、") || "无"}</p>
+      {processed && <p>已处理：{processed.join("、") || "无"}</p>}
+      {remaining && <p>未处理：{remaining.join("、") || "无"}</p>}
+      {retained?.map(r => <p key={r.location}>原文件保留位置（含后续句柄写入）：{r.path} · {r.location}</p>)}
     </div>
   );
 }
@@ -166,7 +167,7 @@ export function BackupsPage() {
                   <p>还原后：<code>{c.target ?? "不存在"}</code></p>
                 </div>
               ))}
-              {result && <Progress {...result} />}
+              <Progress {...(result || dialog.backup)} />
               {recoveryButton(dialog.backup.project, result?.recoveryId)}
             </div>
             {confirmation && <p className="text-destructive text-sm">继续会先保存当前文件为恢复点，再按备份覆盖整批目标，包括删除备份中不存在的文件。</p>}

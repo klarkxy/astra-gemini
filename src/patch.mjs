@@ -186,6 +186,8 @@ function load(dir, project, backupId, listing = false) {
   if (m.recoveryId !== undefined && (typeof m.recoveryId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(m.recoveryId))) {
     throw new Error("恢复点编号无效");
   }
+  if (m.retained !== undefined && (!Array.isArray(m.retained) ||
+      !m.retained.every(r => typeof r?.path === "string" && typeof r.location === "string"))) throw new Error("保留记录损坏");
   if (m.progress !== undefined) {
     const { processed, remaining, recoveryId } = m.progress;
     if (!Array.isArray(processed) || !Array.isArray(remaining) || typeof recoveryId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(recoveryId) ||
@@ -211,7 +213,7 @@ export function listBackups(bridgeRoot, projectId = null) {
         const m = load(dir, project, backupId, true);
         if (projectId && projectId !== m.project) continue;
         results.push({ project: m.project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind, recoverable: interruptedPatch(m),
-          files: m.entries.map(e => e.path), processed: m.progress?.processed,
+          files: m.entries.map(e => e.path), retained: m.retained, processed: m.progress?.processed,
           remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId ?? m.recoveryId });
       } catch {
         results.push({ project, backupId, createdAt: "", status: "corrupt", kind: "patch", files: [] });
@@ -237,7 +239,7 @@ export function getRecoveryPoint(bridgeRoot, cfg, backupId) {
   if (m.kind !== "recovery" || m.status !== "completed" || m.identity !== identity(cfg.root) ||
       m.entries.some(e => isDeniedPath(e.path, cfg.deny))) throw new Error("恢复点不可用");
   return { project: cfg.id, backupId, kind: m.kind, status: m.status, createdAt: m.createdAt,
-    files: m.entries.map(e => e.path) };
+    files: m.entries.map(e => e.path), retained: m.retained };
 }
 
 export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
@@ -279,7 +281,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     createBackup(bridgeRoot, cfg, paths, changes.map(e => e.target), previous).manifest;
   const recoveryId = recovery.backupId;
   const processed = recovery.entries.filter(e => !paths.includes(e.path)).map(e => e.path);
-  const progress = () => ({ processed, remaining: paths.filter(p => !processed.includes(p)), recoveryId });
+  const progress = () => ({ processed, retained: m.retained, remaining: paths.filter(p => !processed.includes(p)), recoveryId });
   try {
     if (recovery.identity !== m.identity || !matches(recovery)) {
       throw new Error("保存恢复点期间项目已变化");
@@ -308,7 +310,22 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       if (identity(cfg.root) !== m.identity || fileHash(cfg.root, e.path) !== e.current) throw new Error("文件已变化: " + e.path);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const temp = path.join(path.dirname(dest), ".astra-" + crypto.randomUUID());
-      const displaced = temp + ".previous";
+      const recoveryDir = path.join(getBackupRoot(bridgeRoot, cfg.id), recoveryId);
+      let displaced;
+      if (e.current !== null) {
+        const local = fs.statSync(path.dirname(dest)).dev !== fs.statSync(recoveryDir).dev;
+        const store = local ? path.join(cfg.root, ".bridge-backup", recoveryId) : recoveryDir;
+        if (local) resolveSafePath(cfg.root, ".bridge-backup/" + recoveryId);
+        const retained = path.join(store, "retained", crypto.randomUUID(), e.path);
+        fs.mkdirSync(path.dirname(retained), { recursive: true });
+        displaced = retained;
+        const location = (local ? "项目目录/" : "桥接目录/") + path.relative(local ? cfg.root : bridgeRoot, retained);
+        const record = { path: e.path, location };
+        recovery.retained = [...(recovery.retained || []), record];
+        save(recoveryDir, recovery);
+        m.retained = [...(m.retained || []), record];
+        save(dir, m);
+      }
       let moved = false;
       try {
         if (e.target !== null) {
@@ -333,7 +350,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
               if (linkError.code === "EEXIST") throw linkError;
               fs.copyFileSync(displaced, dest, fs.constants.COPYFILE_EXCL);
             }
-            fs.unlinkSync(displaced);
+            // Retain the displaced inode for editors that still have it open.
           } catch {
             throw new Error("请检查并保留原文件: " + path.relative(cfg.root, displaced));
           }
@@ -342,16 +359,13 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       } finally {
         fs.rmSync(temp, { force: true });
       }
-      if (moved) {
-        if (hashBuffer(fs.readFileSync(displaced)) !== e.current) {
-          throw new Error("检测到并发保存，最新编辑保留在: " + path.relative(cfg.root, displaced));
-        }
-        fs.unlinkSync(displaced);
-      }
       (e.target === null ? removed : restored).push(e.path);
       processed.push(e.path);
       m.progress = progress();
       save(dir, m);
+      if (moved && hashBuffer(fs.readFileSync(displaced)) !== e.current) {
+        throw new Error("检测到并发保存，最新编辑保留在: " + m.retained.at(-1).location);
+      }
     }
     m.recoveryId = recoveryId;
     delete m.progress;

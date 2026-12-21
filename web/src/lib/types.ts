@@ -24,6 +24,7 @@ export interface ProjectInfo {
 }
 
 interface RollbackProgress {
+  retained?: { path: string; location: string }[];
   processed?: string[];
   remaining?: string[];
   recoveryId?: string;
