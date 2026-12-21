@@ -9,7 +9,7 @@
 - **零依赖微内核**：服务端与运行时无任何第三方 npm 依赖；内置单文件本地控制台（`src/ui.html`）。
 - **多接入认证与 Gemini 直连**：支持 `/mcp` Bearer Token（面向 CLI/IDE）、标准 OAuth 2.1 接入（动态客户端注册 `/oauth/register`、PKCE S256 授权码 + 刷新令牌轮换、`/.well-known/*` 元数据，未授权时返回 `resource_metadata` 挑战）以及免 OAuth 密钥接入（支持 `/mcp/<mcpPathToken>` 路径密钥及 `/mcp?secret-key=<mcpPathToken>` 查询密钥，兼容 MCP `2025-11-25` 协议协商、`HEAD` 预检与 Origin 白名单校验）；启动 Cloudflare 临时隧道后执行公网回连自检，通过私密路径探测后提供 Gemini 地址，并在 QUIC 受阻时自动回退 HTTP/2。
 - **权限沙箱与安全备份**：`exec_verify` 在隔离权限模型下执行；补丁应用前自动校验哈希与乐观锁，控制台提供一键备份回滚与密钥轮换。
-- **多机树状组网**：支持多节点通过 `wss://…/ws/tree` 级联，优先直连、失败自动回退中继。
+- **多机树状组网**：支持多节点通过 `wss://…/ws/tree` 级联，优先直连。确认请求尚未发送时可回退中继。发送后若未收到结果，桥接器会报告结果未确认，请核对目标状态后再决定是否重试。
 
 ## 快速开始
 

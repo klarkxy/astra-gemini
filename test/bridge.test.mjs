@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { createBridgeServer } from "../src/server.mjs";
 import { applyPatch, listBackups, normalizeExpectedHashes, rollbackBackup } from "../src/patch.mjs";
 import { PROTOCOL_VERSION } from "../src/tree.mjs";
-import { acceptWebSocketUpgrade, connectWebSocket } from "../src/ws.mjs";
+import { acceptWebSocketUpgrade, connectWebSocket, MiniWebSocket } from "../src/ws.mjs";
 import { loadIdentity } from "../src/identity.mjs";
 import { openChannel } from "../src/secure-channel.mjs";
 import { createRendezvousServer } from "../src/rendezvous.mjs";
@@ -846,6 +846,67 @@ test("Astra Gemini exec_verify sandbox: permission model blocks escapes, sdk cal
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+for (const fault of ["before send", "after send", "before reply"]) {
+  test(`direct write fault ${fault}`, async t => {
+    const sent = fault !== "before send";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "astra-direct-write-"));
+    const rootDir = path.join(dir, "root");
+    const leafDir = path.join(dir, "leaf");
+    const sdkDir = path.join(leafDir, "sdks", "global");
+    fs.mkdirSync(rootDir);
+    fs.mkdirSync(sdkDir, { recursive: true });
+    fs.writeFileSync(path.join(leafDir, "projects.json"), JSON.stringify({
+      demo: { root: dir, mode: "direct", sdks: ["probe"] }
+    }));
+    fs.writeFileSync(path.join(sdkDir, "probe.mjs"), `import fs from "node:fs";
+      export const createSdk = () => ({ write() { fs.appendFileSync("effects", "x"); } });`);
+    const root = createBridgeServer({ bridgeRoot: rootDir, nodeId: "root", authMode: "bearer", authToken: "client", joinToken: "join" });
+    await listenOn(root);
+    const candidates = [];
+    const leaf = createBridgeServer({ bridgeRoot: leafDir, nodeId: "leaf", authMode: "bearer", authToken: "leaf",
+      directCandidates: candidates, upstream: { enabled: true, url: `ws://127.0.0.1:${root.address().port}/ws/tree`, token: "join" } });
+    await listenOn(leaf);
+    candidates.push(`ws://127.0.0.1:${leaf.address().port}/ws/direct`);
+    t.after(async () => {
+      await Promise.all([leaf, root].map(server => new Promise(resolve => server.close(resolve))));
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const url = `http://127.0.0.1:${root.address().port}`;
+    assert.ok(await waitUntil(async () => JSON.stringify((await rpc(url, "client", "tools/call", {
+      name: "list_projects", arguments: {}
+    })).body).includes("leaf/demo")));
+    const send = MiniWebSocket.prototype.sendJson;
+    let injected = false;
+    t.mock.method(MiniWebSocket.prototype, "sendJson", function (frame) {
+      if (fault === "before reply" && !injected && frame.type === "rpc/response" && !this.isClient) {
+        injected = true;
+        this.close();
+        return;
+      }
+      if (fault !== "before reply" && !injected && frame.type === "rpc/call" && frame.tool === "exec_verify" && this.isClient) {
+        injected = true;
+        if (sent) send.call(this, frame);
+        throw new Error("injected transport failure");
+      }
+      return send.call(this, frame);
+    });
+    const reply = await rpc(url, "client", "tools/call", {
+      name: "exec_verify", arguments: { project: "leaf/demo", script: "await sdk.probe.write()" }
+    });
+    assert.ok(injected);
+    const effects = path.join(dir, "effects");
+    assert.ok(await waitUntil(() => fs.existsSync(effects)));
+    const barrier = await rpc(`http://127.0.0.1:${leaf.address().port}`, "leaf", "tools/call", {
+      name: "list_sdks", arguments: { project: "demo" }
+    });
+    assert.equal(barrier.body.result.isError, false);
+    assert.equal(fs.readFileSync(effects, "utf8"), "x");
+    assert.equal(reply.body.result.isError, sent);
+    if (sent) assert.match(reply.body.result.content[0].text, /结果未确认/);
+    assert.equal(root.tree.getTreeStatus().directStats.relayCalls, sent ? 0 : 1);
+  });
+}
 
 test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + Ticket Security", async t => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-direct-"));

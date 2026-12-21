@@ -4,6 +4,8 @@ import { acceptWebSocketUpgrade, connectWebSocket } from "./ws.mjs";
 
 export const PROTOCOL_VERSION = 1;
 
+class UnsentFrameError extends Error {}
+
 export function createTreeManager({
   getNodeId,
   getLocalProjects,
@@ -142,11 +144,12 @@ export function createTreeManager({
       }
       pendingCalls.set(id, { ws, resolve, reject, cleanup });
       signal?.addEventListener("abort", abort, { once: true });
+      const before = ws.textWriteAttempts;
       try {
         ws.sendJson({ ...frame, id });
       } catch (err) {
         cleanup();
-        reject(err);
+        reject(ws.textWriteAttempts === before ? new UnsentFrameError(err.message, { cause: err }) : err);
       }
     });
   }
@@ -316,6 +319,11 @@ export function createTreeManager({
       });
 
       ws.on("close", () => {
+        for (const entry of pendingCalls.values()) {
+          if (entry.ws !== ws) continue;
+          entry.cleanup();
+          entry.reject(new Error("直连通道已关闭。"));
+        }
         const cur = directTunnels.get(targetPath);
         if (cur && cur.ws === ws) {
           directTunnels.delete(targetPath);
@@ -493,9 +501,13 @@ export function createTreeManager({
             response = await sendFrame(direct.ws, {
               type: "rpc/call", tool: toolName, args: { ...args, project: leafProjectName }
             }, callTimeoutMs, `直连隧道调用 "${targetNodePath}" 超时 (${callTimeoutMs}ms)。`, signal);
-          } catch {
+          } catch (err) {
             signal?.throwIfAborted();
-            directTunnels.delete(targetNodePath);
+            if (!(err instanceof UnsentFrameError)) {
+              throw new Error(`直连调用结果未确认，未通过中继重试。${err.message}`, { cause: err });
+            }
+            if (directTunnels.get(targetNodePath) === direct) directTunnels.delete(targetNodePath);
+            direct.ws.close();
             directStats.directFallbacks += 1;
           }
           if (response) {
