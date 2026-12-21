@@ -23,7 +23,29 @@ export interface ProjectInfo {
   exists?: boolean;
 }
 
-export interface BackupInfo {
+interface RollbackProgress {
+  retained?: { path: string; location: string }[];
+  processed?: string[];
+  remaining?: string[];
+  recoveryId?: string;
+}
+
+export interface RollbackResult extends RollbackProgress {
+  ok: boolean;
+  error?: string;
+  confirmation?: string;
+  conflicts?: {
+    path: string;
+    expected: string | null;
+    current: string | null;
+    target: string | null;
+  }[];
+}
+
+export interface BackupInfo extends RollbackProgress {
+  status: "pending" | "completed" | "failed" | "legacy" | "corrupt";
+  kind: "patch" | "recovery";
+  recoverable?: boolean;
   project: string;
   backupId: string;
   createdAt: string;

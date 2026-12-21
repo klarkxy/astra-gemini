@@ -11,7 +11,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridgeServer } from "../src/server.mjs";
-import { normalizeExpectedHashes } from "../src/patch.mjs";
+import { applyPatch, listBackups, normalizeExpectedHashes, rollbackBackup } from "../src/patch.mjs";
 import { PROTOCOL_VERSION } from "../src/tree.mjs";
 import { acceptWebSocketUpgrade, connectWebSocket } from "../src/ws.mjs";
 import { loadIdentity } from "../src/identity.mjs";
@@ -28,6 +28,461 @@ import { createSdk as createGitSdk } from "../sdks/global/git.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
+
+function fillRecentBackups(base, sourceId) {
+  const root = path.join(base, ".bridge-backup", "demo");
+  const m = JSON.parse(fs.readFileSync(path.join(root, sourceId, "manifest.json"), "utf8"));
+  for (let i = 0; i < 50; i++) {
+    const backupId = "other-" + i;
+    fs.mkdirSync(path.join(root, backupId));
+    fs.writeFileSync(path.join(root, backupId, "manifest.json"), JSON.stringify({
+      ...m, backupId, createdAt: "2099-01-01T00:00:00Z", progress: undefined, status: undefined
+    }));
+  }
+}
+
+test("rollback: SQL deletion resembling a diff header stays inside its hunk", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.writeFileSync(file("test.sql"), "-- https://example.com\n");
+  const patch = "--- a/test.sql\n+++ b/test.sql\n@@ -1 +1 @@\n--- https://example.com\n+SELECT 1;\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.deepEqual(applied.files, ["test.sql"]);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(read("test.sql"), "-- https://example.com\n");
+});
+
+function rollbackFixture(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "astra-rollback-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, "project");
+  fs.mkdirSync(root);
+  assert.equal(spawnSync("git", ["init"], { cwd: root }).status, 0);
+  const cfg = { id: "demo", root, mode: "direct" };
+  const file = name => path.join(root, name);
+  const read = name => fs.readFileSync(file(name), "utf8");
+  fs.writeFileSync(file("a"), "A\n");
+  fs.writeFileSync(file("old"), "original\n");
+  const patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-A\n+B\n" +
+    "--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-original\n" +
+    "--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+added\n";
+  const result = applyPatch(base, cfg, { patch });
+  assert.equal(result.ok, true, result.error);
+  const id = result.backupId;
+  const dir = path.join(base, ".bridge-backup", cfg.id, id);
+  const rollback = confirmation => rollbackBackup(base, cfg, id, confirmation);
+  return { base, cfg, file, read, id, dir, rollback };
+}
+
+test("rollback: one conflict blocks the batch, including recreated and removed files", t => {
+  const { base, cfg, file, read, rollback } = rollbackFixture(t);
+  fs.writeFileSync(file("old"), "manual");
+  const blocked = rollback();
+  assert.deepEqual(blocked.conflicts.map(e => e.path), ["old"]);
+  assert.equal(read("a"), "B\n");
+  assert.equal(read("new"), "added\n");
+  fs.writeFileSync(file("new"), "edited");
+  const stale = rollback(blocked.confirmation);
+  assert.equal(stale.ok, false);
+  assert.equal(read("new"), "edited");
+  const result = rollback(stale.confirmation);
+  assert.equal(result.ok, true);
+  assert.equal(read("a"), "A\n");
+  assert.equal(read("old"), "original\n");
+  assert.equal(fs.existsSync(file("new")), false);
+  assert.equal(rollbackBackup(base, cfg, result.recoveryId).ok, true);
+  assert.equal(read("new"), "edited");
+  assert.equal(read("old"), "manual");
+});
+
+test("rollback: a locally removed addition stops other files even when already absent from the baseline", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  fs.unlinkSync(file("new"));
+  const blocked = rollback();
+  assert.deepEqual(blocked.conflicts.map(e => e.path), ["new"]);
+  assert.equal(read("a"), "B\n");
+  assert.equal(fs.existsSync(file("old")), false);
+  assert.equal(rollback(blocked.confirmation).ok, true);
+});
+
+test("rollback: the returned recovery ID selects this edit among similar recovery points", t => {
+  const { base, cfg, file, read, rollback } = rollbackFixture(t);
+  const first = rollback();
+  assert.equal(first.ok, true);
+  fs.writeFileSync(file("a"), "later edit");
+  fs.writeFileSync(file("new"), "added\n");
+  fs.unlinkSync(file("old"));
+  const second = rollback(rollback().confirmation);
+  assert.equal(second.ok, true);
+  const points = listBackups(base).filter(b => b.kind === "recovery");
+  assert.equal(points.length, 2);
+  assert.deepEqual(points[0].files, points[1].files);
+  assert.notEqual(first.recoveryId, second.recoveryId);
+  const source = listBackups(base).find(b => b.kind === "patch");
+  assert.equal(source.recoveryId, second.recoveryId);
+  assert.equal(source.remaining, undefined);
+  assert.equal(rollbackBackup(base, cfg, source.recoveryId).ok, true);
+  assert.equal(read("a"), "later edit");
+});
+
+test("rollback: Windows case variants share one backup entry", { skip: process.platform !== "win32" }, t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const patch = "--- a/a\n+++ b/A\n@@ -1 +1 @@\n-B\n+C\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(read("a"), "C\n");
+  assert.deepEqual(applied.files, ["A"]);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(read("a"), "B\n");
+});
+
+test("rollback: reject alias reuse, moved and replaced directories", t => {
+  const { base, cfg, file, read, rollback } = rollbackFixture(t);
+  const original = cfg.root;
+  fs.renameSync(original, path.join(base, "moved"));
+  cfg.root = path.join(base, "moved");
+  assert.throws(() => rollback());
+  cfg.root = original;
+  fs.mkdirSync(original);
+  fs.writeFileSync(file("a"), "B\n");
+  assert.throws(() => rollback());
+  assert.equal(read("a"), "B\n");
+  assert.equal(fs.existsSync(file("old")), false);
+});
+
+test("rollback: directory collisions, broken payloads and unsafe manifests leave the batch intact", t => {
+  const { base, dir, file, read, rollback } = rollbackFixture(t);
+  fs.mkdirSync(file("old"));
+  assert.throws(() => rollback());
+  assert.equal(read("a"), "B\n");
+  fs.rmdirSync(file("old"));
+  fs.writeFileSync(path.join(dir, "files", "old"), "damaged");
+  assert.throws(() => rollback());
+  const manifest = path.join(dir, "manifest.json");
+  const m = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  for (const status of ["pending", "failed", "legacy", "corrupt"]) {
+    m.status = status === "legacy" ? undefined : status;
+    fs.writeFileSync(manifest, status === "corrupt" ? "{" : JSON.stringify(m));
+    assert.equal(listBackups(base)[0].status, status);
+    assert.throws(() => rollback());
+    assert.equal(read("a"), "B\n");
+    assert.equal(read("new"), "added\n");
+  }
+});
+
+test("rollback: failed recovery copy stops writes, interrupted restore records progress and retries", t => {
+  const { base, cfg, file, read, rollback, id } = rollbackFixture(t);
+  const copy = t.mock.method(fs, "copyFileSync", () => { throw new Error("ENOSPC"); });
+  assert.throws(() => rollback(), /ENOSPC/);
+  copy.mock.restore();
+  assert.equal(read("a"), "B\n");
+  assert.ok(listBackups(base).some(m => m.status === "failed"));
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, "linkSync", (src, dest) => {
+    if (dest === file("old")) throw new Error("ENOSPC");
+    return link(src, dest);
+  });
+  fs.writeFileSync(file("a"), "manual");
+  const result = rollback(rollback().confirmation);
+  fault.mock.restore();
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.processed, ["a"]);
+  fillRecentBackups(base, id);
+  assert.deepEqual(listBackups(base).find(m => m.backupId === id).remaining, ["old", "new"]);
+  assert.equal(read("a"), "A\n");
+  assert.equal(read("new"), "added\n");
+  const recoveryPath = path.join(base, ".bridge-backup", "demo", result.recoveryId, "manifest.json");
+  const saved = fs.readFileSync(recoveryPath, "utf8");
+  const damaged = JSON.parse(saved);
+  damaged.entries = damaged.entries.filter(e => e.path !== "a");
+  fs.writeFileSync(recoveryPath, JSON.stringify(damaged));
+  assert.throws(() => rollbackBackup(base, cfg, result.recoveryId));
+  assert.throws(() => rollback());
+  assert.equal(fs.existsSync(file("old")), false);
+  fs.writeFileSync(recoveryPath, saved);
+  const retry = rollback();
+  assert.equal(retry.ok, true);
+  assert.equal(retry.recoveryId, result.recoveryId);
+  assert.equal(read("old"), "original\n");
+  assert.equal(fs.existsSync(file("new")), false);
+  assert.equal(rollbackBackup(base, cfg, retry.recoveryId).ok, true);
+  assert.equal(read("a"), "manual");
+});
+
+test("rollback: a failed manifest commit after git writes still allows confirmed recovery", t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.basename(dest) === "manifest.json" && JSON.parse(fs.readFileSync(src, "utf8")).status === "completed") {
+      throw new Error("ENOSPC");
+    }
+    return rename(src, dest);
+  });
+  const result = applyPatch(base, cfg, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
+  fault.mock.restore();
+  assert.equal(result.ok, false);
+  assert.equal(read("a"), "C\n");
+  const blocked = rollbackBackup(base, cfg, result.backupId);
+  assert.equal(blocked.ok, false);
+  assert.ok(blocked.confirmation);
+  assert.equal(rollbackBackup(base, cfg, result.backupId, blocked.confirmation).ok, true);
+  assert.equal(read("a"), "B\n");
+});
+
+test("rollback: final progress failure retries without replacing the recovery point", t => {
+  const { base, rollback, id } = rollbackFixture(t);
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.basename(dest) === "manifest.json" && JSON.parse(fs.readFileSync(src, "utf8")).progress?.remaining.length === 0) {
+      throw new Error("ENOSPC");
+    }
+    return rename(src, dest);
+  });
+  const interrupted = rollback();
+  fault.mock.restore();
+  assert.equal(interrupted.ok, false);
+  const retry = rollback(rollback().confirmation);
+  assert.equal(retry.recoveryId, interrupted.recoveryId);
+  assert.equal(listBackups(base).find(b => b.backupId === id).remaining, undefined);
+});
+
+test("rollback: edit between git write and hashing is never trusted as patch output", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  const readFile = fs.readFileSync;
+  let edited = false;
+  const fault = t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === file("a") && readFile(name, "utf8") === "C\n") {
+      fs.writeFileSync(name, "manual");
+      edited = true;
+    }
+    return readFile(name, ...args);
+  });
+  const result = applyPatch(base, cfg, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
+  fault.mock.restore();
+  assert.equal(edited, true);
+  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, false);
+  assert.equal(read("a"), "manual");
+});
+
+test("rollback: case-distinct project aliases retain their own listing", t => {
+  const { base, cfg } = rollbackFixture(t);
+  const second = { ...cfg, id: "Demo", root: path.join(base, "second") };
+  fs.mkdirSync(second.root);
+  fs.writeFileSync(path.join(second.root, "a"), "B\n");
+  const applied = applyPatch(base, second, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(listBackups(base).find(b => b.backupId === applied.backupId).project, "Demo");
+  assert.equal(listBackups(base, "demo").length, 1);
+});
+
+test("rollback: POSIX colon names round-trip", { skip: process.platform === "win32" }, t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  const patch = "--- /dev/null\n+++ b/report:2026.txt\n@@ -0,0 +1 @@\n+content\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(fs.existsSync(file("report:2026.txt")), false);
+});
+
+test("rollback: reject a mixed symlink patch before writing ordinary files", t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\ndiff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a\n";
+  assert.throws(() => applyPatch(base, cfg, { patch }), /符号链接/);
+  assert.equal(read("a"), "B\n");
+});
+
+test("rollback: preview honors project Git EOL attributes", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.writeFileSync(file(".gitattributes"), "*.txt text eol=crlf\n");
+  const patch = "--- /dev/null\n+++ b/example.txt\n@@ -0,0 +1 @@\n+content\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(read("example.txt"), "content\r\n");
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+});
+
+test("rollback: unprefixed blank context preserves the following creation", t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  fs.writeFileSync(file("one"), "first\n\nlast\n");
+  const patch = "--- a/one\n+++ b/one\n@@ -1,3 +1,3 @@\n-first\n+changed\n\n last\n" +
+    "--- /dev/null\n+++ b/two\n@@ -0,0 +1 @@\n+created\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(fs.existsSync(file("two")), true);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(fs.existsSync(file("two")), false);
+});
+
+test("rollback: metadata-only empty file participates in conflict detection and restore", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  const patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" +
+    "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(read("empty"), "");
+  fs.writeFileSync(file("empty"), "manual");
+  const blocked = rollbackBackup(base, cfg, applied.backupId);
+  assert.equal(blocked.ok, false);
+  assert.equal(read("a"), "C\n");
+  assert.equal(rollbackBackup(base, cfg, applied.backupId, blocked.confirmation).ok, true);
+  assert.equal(fs.existsSync(file("empty")), false);
+});
+
+test("rollback: Git quoted UTF-8 paths use the decoded filename exactly once", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.writeFileSync(file("中.txt"), "original\n");
+  const patch = '--- "a/\\344\\270\\255.txt"\n+++ "b/\\344\\270\\255.txt"\n@@ -1 +1 @@\n-original\n+edited\n';
+  const result = applyPatch(base, cfg, { patch });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.files, ["中.txt"]);
+  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, true);
+  assert.equal(read("中.txt"), "original\n");
+});
+
+test("rollback: distinct Unicode names survive JS case folding collisions", t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  const names = ["İ.txt", "i\u0307.txt"];
+  const patch = names.map(name => "--- /dev/null\n+++ b/" + name + "\n@@ -0,0 +1 @@\n+text\n").join("");
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.deepEqual(applied.files, names);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.ok(names.every(name => !fs.existsSync(file(name))));
+});
+
+test("rollback: reject literal backslashes before applying any file", { skip: process.platform === "win32" }, t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n--- /dev/null\n+++ "b/a\\\\b.txt"\n@@ -0,0 +1 @@\n+text\n';
+  assert.throws(() => applyPatch(base, cfg, { patch }), /备份路径无效/);
+  assert.equal(read("a"), "B\n");
+});
+
+test("rollback: preserve an edit made immediately before displacement", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (src === file("a")) fs.writeFileSync(src, "late save");
+    return rename(src, dest);
+  });
+  assert.equal(rollback().ok, false);
+  assert.equal(read("a"), "late save");
+});
+
+test("rollback: registered subdirectory is the root for all patch stages", t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  cfg.root = file("pkg");
+  fs.mkdirSync(cfg.root);
+  const patch = "--- /dev/null\n+++ b/pkg/new.txt\n@@ -0,0 +1 @@\n+content\n";
+  const result = applyPatch(base, cfg, { patch });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(fs.existsSync(file("pkg/pkg/new.txt")), true);
+  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, true);
+  assert.equal(fs.existsSync(file("pkg/pkg/new.txt")), false);
+  assert.equal(fs.existsSync(file("pkg/new.txt")), false);
+});
+
+test("rollback: unsupported links leave every original at its path", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" }); });
+  const result = rollback();
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.processed, []);
+  assert.equal(read("a"), "B\n");
+  assert.equal(read("new"), "added\n");
+  assert.equal(fs.existsSync(file("old")), false);
+});
+
+test("rollback: retain bytes written through an open handle during publication", t => {
+  const { base, id, file, rollback } = rollbackFixture(t);
+  const handle = fs.openSync(file("a"), "r+");
+  t.after(() => fs.closeSync(handle));
+  const link = fs.linkSync;
+  t.mock.method(fs, "linkSync", (src, dest) => {
+    if (dest === file("a")) fs.writeSync(handle, "late save");
+    return link(src, dest);
+  });
+  const result = rollback();
+  assert.equal(result.ok, false);
+  const source = listBackups(base).find(b => b.backupId === id);
+  assert.deepEqual(source.processed, ["a"]);
+  const retained = source.retained[0].location;
+  assert.ok(result.error.includes(retained));
+  assert.equal(fs.readFileSync(path.join(base, retained.slice(5)), "utf8"), "late save");
+});
+
+test("rollback: saves through an old descriptor remain accessible after success", t => {
+  const { base, file, rollback } = rollbackFixture(t);
+  const handle = fs.openSync(file("a"), "r+");
+  t.after(() => fs.closeSync(handle));
+  const result = rollback();
+  assert.equal(result.ok, true);
+  fs.writeSync(handle, "post-return save");
+  const point = listBackups(base).find(b => b.backupId === result.recoveryId);
+  const location = point.retained.find(r => r.path === "a").location;
+  assert.equal(fs.readFileSync(path.join(base, location.slice(5)), "utf8"), "post-return save");
+});
+
+test("rollback: retry treats a processed file edited back to patch output as a conflict", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, "linkSync", (a, b) => {
+    if (b === file("old")) throw new Error("ENOSPC");
+    link(a, b);
+  });
+  assert.deepEqual(rollback().processed, ["a"]);
+  fault.mock.restore();
+  fs.writeFileSync(file("a"), "B\n");
+  assert.equal(rollback().conflicts[0].path, "a");
+  assert.equal(read("a"), "B\n");
+  assert.equal(fs.existsSync(file("old")), false);
+});
+
+for (const moved of [false, true]) {
+  test("rollback: interruption at rename, moved=" + moved, t => {
+    const { base, cfg, file, read, rollback } = rollbackFixture(t);
+    fs.writeFileSync(file("a"), "manual");
+    const rename = fs.renameSync;
+    const fault = t.mock.method(fs, "renameSync", (a, b) => {
+      if (a !== file("a")) return rename(a, b);
+      if (moved) rename(a, b);
+      throw new Error("interrupted");
+    });
+    const failure = rollback(rollback().confirmation);
+    fault.mock.restore();
+    assert.equal(failure.ok, false);
+    if (!moved) {
+      assert.equal(read("a"), "manual");
+      assert.equal(failure.retained, undefined);
+      assert.ok(listBackups(base).every(b => !b.retained));
+    }
+    const retry = rollback(rollback().confirmation);
+    assert.equal(retry.ok, true);
+    assert.equal(retry.recoveryId, failure.recoveryId);
+    assert.equal(rollbackBackup(base, cfg, retry.recoveryId).ok, true);
+    assert.equal(read("a"), "manual");
+  });
+}
+
+test("rollback: a mounted second directory rejects the batch before displacing the first file", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.mkdirSync(file("mounted"));
+  fs.writeFileSync(file("mounted/b"), "B\n");
+  const patch = ["a", "mounted/b"].map(p => "--- a/" + p + "\n+++ b/" + p + "\n@@ -1 +1 @@\n-B\n+C\n").join("");
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.dirname(src) === file("mounted") && path.dirname(dest) !== file("mounted")) {
+      throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+    }
+    return rename(src, dest);
+  });
+  const result = rollbackBackup(base, cfg, applied.backupId);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.processed, []);
+  assert.equal(read("a"), "C\n");
+  assert.equal(read("mounted/b"), "C\n");
+  assert.match(result.error, /跨卷/);
+});
 
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
@@ -191,13 +646,38 @@ test("Astra Gemini single-node: GUI firewall, SDK hot toggles, 9 dev SDKs, snaps
     assert.equal(verifyRes.ok, true, verifyRes.error);
     assert.equal(verifyRes.result.ok, true);
 
-    const rbRes = await fetch(`${baseUrl}/api/backups/rollback`, {
+    const rollback = (backupId, confirmation) => fetch(`${baseUrl}/api/backups/rollback`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
-      body: JSON.stringify({ project: "demo", backupId: applied.backupId })
+      body: JSON.stringify({ project: "demo", backupId, confirmation })
     }).then((r) => r.json());
-    assert.equal(rbRes.ok, true);
-    assert.match(fs.readFileSync(path.join(demoRepo, "app.js"), "utf8"), /answer = 41/);
+    const file = path.join(demoRepo, "app.js");
+    fs.writeFileSync(file, "manual edit");
+    const conflict = await rollback(applied.backupId);
+    assert.equal(fs.readFileSync(file, "utf8"), "manual edit");
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.conflicts[0].expected, applied.postHashes["app.js"]);
+    fs.writeFileSync(file, "newer edit");
+    const stale = await rollback(applied.backupId, conflict.confirmation);
+    assert.equal(stale.ok, false);
+    assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
+    const restored = await rollback(applied.backupId, stale.confirmation);
+    assert.equal(restored.ok, true);
+    assert.match(fs.readFileSync(file, "utf8"), /answer = 41/);
+    fillRecentBackups(bridgeState, applied.backupId);
+    assert.equal(listBackups(bridgeState).some(b => b.backupId === restored.recoveryId), false);
+    const lookup = backupId => fetch(baseUrl + "/api/backups/recovery", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
+      body: JSON.stringify({ project: "demo", backupId })
+    }).then(r => r.json());
+    const { point } = await lookup(restored.recoveryId);
+    assert.equal(point.project, "demo");
+    assert.equal(point.backupId, restored.recoveryId);
+    assert.deepEqual(point.files, ["app.js"]);
+    assert.equal((await lookup("missing")).ok, false);
+    assert.equal((await lookup(applied.backupId)).ok, false);
+    assert.equal((await rollback(point.backupId)).ok, true);
+    assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
   } finally {
     server.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
