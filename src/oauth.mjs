@@ -591,7 +591,6 @@ export function createOAuthServer({
       }
     }
 
-    validBucket.push(now);
     const clientName = typeof body.client_name === "string" && body.client_name.trim()
       ? body.client_name.trim().slice(0, 120)
       : "MCP Client";
@@ -616,6 +615,7 @@ export function createOAuthServer({
       sendRegisterError(req, res, 500, "server_error", "Failed to persist OAuth client registration.");
       return;
     }
+    validBucket.push(now);
     onLog("OAuth 客户端注册", clientId);
     sendJson(req, res, 201, {
       client_id: clientId,
