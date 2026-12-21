@@ -1,3 +1,4 @@
+import { httpsAddress } from "../lib/poll";
 import { useState } from "react";
 import { toast } from "sonner";
 import { adminKeyRemembered, api, setAdminKey } from "@/lib/api";
@@ -42,10 +43,22 @@ const SECRET_ROWS: { kind: SecretKind; label: string; impact: string }[] = [
   }
 ];
 
+function GeminiAddress({ url }: { url: string }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <MaskedValue
+      visible={visible}
+      onToggle={() => setVisible((v) => !v)}
+      value={url}
+      emptyText=""
+      copyMessage="已复制 Gemini 免 OAuth MCP 地址"
+    />
+  );
+}
+
 export function ConnectPage() {
-  const { status, refresh } = useStatus();
+  const { status, refresh, error, updatingGemini, updateGemini } = useStatus();
   const [showToken, setShowToken] = useState(false);
-  const [showMcpPath, setShowMcpPath] = useState(false);
   const [rotating, setRotating] = useState<SecretKind | null>(null);
 
   if (!status) {
@@ -71,20 +84,17 @@ export function ConnectPage() {
     null,
     2
   );
-  const mcpPathEnabled = status.mcpPathEnabled !== false;
-  const fallbackBase = (status.publicUrl || status.localMcpUrl.replace(/\/mcp\/?$/, "")).replace(/\/+$/, "");
-  const geminiMcpUrl =
-    status.publicGeminiMcpUrl ||
-    (status.mcpPathToken && status.mcpPathToken.length >= 32
-      ? `${fallbackBase}/mcp/${encodeURIComponent(status.mcpPathToken)}`
-      : "");
+  const { mcpPathEnabled, publicGeminiMcpUrl, geminiUnavailableReason } = status;
+  const stages = updatingGemini || error ? null : status.geminiStages;
+  const geminiMcpUrl = mcpPathEnabled && stages?.reachable && !geminiUnavailableReason
+    ? httpsAddress(publicGeminiMcpUrl) : null;
   const rotatingRow = SECRET_ROWS.find((r) => r.kind === rotating);
 
   async function doRotate() {
     if (!rotating) return;
     const kind = rotating;
     setRotating(null);
-    const res = await api.rotateSecret(kind);
+    const res = kind === "mcpPath" ? await updateGemini(() => api.rotateSecret(kind)) : await api.rotateSecret(kind);
     if (!res.ok) {
       toast(res.error || "轮换失败");
       return;
@@ -93,13 +103,12 @@ export function ConnectPage() {
       setAdminKey(res.value, adminKeyRemembered());
     }
     toast("已轮换并写入密钥文件");
-    refresh();
+    if (kind !== "mcpPath") void refresh();
   }
 
   async function saveMcpPathEnabled(enabled: boolean) {
-    const res = await api.saveSettings({ mcpPathEnabled: enabled });
+    const res = await updateGemini(() => api.saveSettings({ mcpPathEnabled: enabled }));
     toast(res.ok ? (enabled ? "免 OAuth 密钥路径已启用" : "免 OAuth 密钥路径已关闭") : res.error || "保存失败");
-    refresh();
   }
 
   return (
@@ -151,7 +160,7 @@ export function ConnectPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={!rotatable}
+                  disabled={!rotatable || (row.kind === "mcpPath" && updatingGemini)}
                   title={rotatable ? undefined : "由环境变量固定"}
                   onClick={() => setRotating(row.kind)}
                 >
@@ -169,7 +178,7 @@ export function ConnectPage() {
       <Block title="Gemini App（免 OAuth 密钥路径）" sub="高熵路径本身就是凭据；Gemini Advanced 留空即可直连，无需 Cloudflare Worker 或 OAuth。">
         <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
           <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
-            <Switch checked={mcpPathEnabled} onCheckedChange={(v) => void saveMcpPathEnabled(v)} />
+            <Switch disabled={updatingGemini} checked={mcpPathEnabled} onCheckedChange={(v) => void saveMcpPathEnabled(v)} />
             启用免 OAuth 密钥路径
           </label>
           <span className={mcpPathEnabled ? "text-live text-xs" : "text-muted-foreground text-xs"}>
@@ -179,35 +188,29 @@ export function ConnectPage() {
         {geminiMcpUrl ? (
           <>
             <FieldRow label="在 Gemini「Settings → Connected Apps → Add custom app」填写">
-              <MaskedValue
-                visible={showMcpPath}
-                onToggle={() => setShowMcpPath((v) => !v)}
-                value={geminiMcpUrl}
-                emptyText="未配置 Gemini 路径密钥"
-                copyMessage="已复制 Gemini 免 OAuth MCP 地址"
-              />
+              <GeminiAddress key={geminiMcpUrl} url={geminiMcpUrl} />
             </FieldRow>
             <p className="text-muted-foreground mt-1.5 text-xs">
               Advanced 留空；完整 URL 就是凭据，不要提交到 issue、日志或公开仓库。
             </p>
-            {!status.publicGeminiMcpUrl && mcpPathEnabled && (
-              <p className="text-warn mt-1.5 text-xs">
-                尚未在「星图组网」固定公网 publicUrl；请确认上方地址是 Gemini 云端可访问的公网 HTTPS 地址。
-              </p>
-            )}
-            {!mcpPathEnabled && (
-              <p className="text-muted-foreground mt-1.5 text-xs">
-                当前开关已关闭，Gemini 保存该 URL 后也会返回 404；重新开启即可恢复。
-              </p>
-            )}
           </>
         ) : (
-          <p className="text-muted-foreground m-0 text-[13px]">
-            未检测到 mcp-path.txt。Docker 与 Windows 托盘首启会自动生成；手工启动时请先生成该文件并重启服务。
+          <p className="text-warn m-0 text-[13px]" role="status">
+            {updatingGemini ? "正在更新私密地址…" : error ? "无法刷新接入状态，请检查服务连接。" :
+              geminiUnavailableReason || (mcpPathEnabled ? "公网 HTTPS 私密地址尚未通过探测。" : "密钥路径已关闭。")}
           </p>
         )}
+        <ul className="mt-4 grid grid-cols-2 gap-2 text-[13px] lg:grid-cols-4">
+          {([ ["公网可达", stages?.reachable], ["初始化成功", stages?.initialized],
+              ["工具已发现", stages?.discovered], ["工具调用成功", stages?.called] ] as const).map(([label, ok]) => (
+            <li key={label} className={ok ? "text-live" : "text-muted-foreground"}>
+              {label} · {ok ? "已确认" : "未确认"}
+            </li>
+          ))}
+        </ul>
+        <p className="text-muted-foreground mt-2 text-xs">这些阶段只反映当前私密地址的探测和请求，无法确认客户端身份。请在 Gemini 新对话中调用 list_projects 核对结果。</p>
         <ol className="m-0 mt-4 list-decimal space-y-2.5 pl-5 text-[13px]">
-          <li>反向代理需转发 POST /mcp/*，并避免把完整密钥路径写入访问日志。</li>
+          <li>反向代理需将 /mcp/* 的 GET、HEAD、POST、OPTIONS 转发给 Astra，并在访问日志中隐藏密钥路径。</li>
           <li>若 Gemini 不显示 Connected Apps，请使用英文界面、美国出口，并开启 Gemini Apps Activity。</li>
         </ol>
       </Block>

@@ -1,5 +1,6 @@
+import { pollStatus } from "./poll";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { api } from "./api";
+import { api, type ApiResult } from "./api";
 import type { PageId, RemoteStatus, StatusResponse } from "./types";
 
 interface StatusCtx {
@@ -8,6 +9,8 @@ interface StatusCtx {
   error: string | null;
   locked: boolean;
   refresh: () => Promise<void>;
+  updatingGemini: boolean;
+  updateGemini: (save: () => Promise<ApiResult>) => Promise<ApiResult>;
 }
 
 const Ctx = createContext<StatusCtx | null>(null);
@@ -18,8 +21,20 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
 
+  const [updatingGemini, setUpdatingGemini] = useState(false);
+  const saves = useRef(0);
+  const request = useRef(0);
+  const active = useRef(false);
+
   const refresh = useCallback(async () => {
-    const [s, r] = await Promise.all([api.status(), api.remote()]);
+    const id = ++request.current;
+    active.current = true;
+    const s = await pollStatus(api, r => {
+      if (id === request.current && r?.address) setRemote(r);
+    });
+    if (id !== request.current) return;
+    active.current = false;
+    if (!saves.current) setUpdatingGemini(false);
     const code = (s as (StatusResponse & { code?: string }) | null)?.code;
     if (code === "admin_auth_required" || code === "admin_locked") {
       setLocked(true);
@@ -31,16 +46,29 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     } else {
       setError(s?.error || "状态获取失败");
     }
-    if (r && r.address) setRemote(r);
   }, []);
+
+  async function updateGemini(save: () => Promise<ApiResult>) {
+    saves.current++;
+    setUpdatingGemini(true);
+    try {
+      return await save();
+    } finally {
+      saves.current--;
+      void refresh();
+    }
+  }
 
   useEffect(() => {
     void refresh();
     const iv = window.setInterval(() => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden && !active.current) void refresh();
     }, 5000);
     const onVis = () => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden) {
+        setUpdatingGemini(true);
+        void refresh();
+      }
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -49,7 +77,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     };
   }, [refresh]);
 
-  return <Ctx.Provider value={{ status, remote, error, locked, refresh }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ status, remote, error, locked, refresh, updatingGemini, updateGemini }}>{children}</Ctx.Provider>;
 }
 
 export function useStatus(): StatusCtx {
