@@ -59,7 +59,7 @@ export function ProjectsPage() {
     setMode(p.mode || "direct");
     setDesc(p.description || "");
     setWildcard(p.sdks === "*");
-    setChecked(new Set(Array.isArray(p.sdks) ? p.sdks : sdks.map((s) => s.name)));
+    setChecked(new Set(p.sdks === "*" ? sdks.map((s) => s.name) : p.sdks ?? []));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -99,15 +99,18 @@ export function ProjectsPage() {
       return;
     }
     setSaving(true);
-    const res = await api.saveProject(update);
-    if (res.ok) {
-      toast(`项目 ${project} 已保存`);
-      resetForm();
-      await refresh();
-    } else {
-      toast(res.error || "保存失败");
+    try {
+      const res = await api.saveProject(update);
+      if (res.ok) {
+        toast(`项目 ${project} 已保存`);
+        resetForm();
+        await refresh();
+      } else {
+        toast(res.error || "保存失败");
+      }
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
   }
 
   async function doRemove(id: string) {
@@ -162,7 +165,7 @@ export function ProjectsPage() {
                   size="sm"
                   onClick={() => {
                     setWildcard(false);
-                  setMode("readonly");
+                    setMode("readonly");
                     setChecked(new Set(sdks.some((s) => s.name === "fs_read") ? ["fs_read"] : []));
                   }}
                 >

@@ -1593,6 +1593,21 @@ test("project save distinguishes empty grants from restoring script defaults", a
   assert.deepEqual(f.read().new.sdks, []);
 });
 
+test("project save follows a managed configuration symlink", async t => {
+  const f = await projectFixture(t, { demo: { sdks: [], deny: ["sample.py"] } });
+  const target = path.join(f.root, "managed.json");
+  fs.renameSync(f.file, target);
+  try {
+    fs.symlinkSync(path.relative(path.dirname(f.file), target), f.file, "file");
+  } catch (err) {
+    if (process.platform === "win32" && err.code === "EPERM") return t.skip("Creating file symlinks requires Windows privileges");
+    throw err;
+  }
+  assert.equal((await f.save({ project: "demo", description: "edited" })).status, 200);
+  assert.ok(fs.lstatSync(f.file).isSymbolicLink());
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")).demo, { ...f.initial.demo, description: "edited" });
+});
+
 test("project save rejects invalid input and failed replacements without publishing", async t => {
   const f = await projectFixture(t, { demo: { sdks: [], description: "before" } });
   const before = fs.readFileSync(f.file);

@@ -112,7 +112,10 @@ export function loadProjectsConfig(configPath) {
 
 export function saveProjectsConfig(configPath, cfg) {
   const resolved = path.resolve(configPath);
-  writeSecretFile(resolved, JSON.stringify(cfg, null, 2) + "\n");
+  const target = fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? fs.realpathSync(resolved)
+    : resolved;
+  writeSecretFile(target, JSON.stringify(cfg, null, 2) + "\n");
   return cfg;
 }
 
