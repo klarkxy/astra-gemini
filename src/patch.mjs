@@ -101,6 +101,12 @@ function fileHash(root, rel) {
   return fs.lstatSync(abs, { throwIfNoEntry: false }) ? hashBuffer(fs.readFileSync(abs)) : null;
 }
 
+function checkBackupPath(rel) {
+  if (typeof rel !== "string" || /[\\\0]/.test(rel) || (process.platform === "win32" && rel.includes(":")) || rel.split("/").some(p => !p || p === "." || p === "..")) {
+    throw new Error("备份路径无效");
+  }
+}
+
 function entryDigest(m) {
   return hashBuffer(JSON.stringify([m.project, m.backupId, m.kind, m.identity, m.entries]));
 }
@@ -168,12 +174,9 @@ function load(dir, project, backupId, listing = false) {
   const seen = new Set();
   for (const e of m.entries) {
     const rel = e.path;
-    if (typeof rel !== "string" || /[\\\0]/.test(rel) || (process.platform === "win32" && rel.includes(":")) || rel.split("/").some(p => !p || p === "." || p === "..")) {
-      throw new Error("备份路径无效");
-    }
-    const key = process.platform === "win32" ? rel.toLowerCase() : rel;
-    if (seen.has(key)) throw new Error("备份路径重复");
-    seen.add(key);
+    checkBackupPath(rel);
+    if (seen.has(rel)) throw new Error("备份路径重复");
+    seen.add(rel);
     if (m.status !== undefined && (!validHash(e.before) || (m.status === "completed" && !validHash(e.after)))) {
       throw new Error("备份文件状态损坏");
     }
@@ -345,17 +348,17 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   const touchedPaths = [];
   // Git also reports metadata-only additions and deletions with no unified headers.
   const stats = spawnSync("git", ["apply", "--numstat", "-z", "-"], {
-    cwd: projectCfg.root, input: patch, encoding: "utf8"
+    cwd: projectCfg.root, input: patch
   });
-  if (stats.status !== 0) return { ok: false, dryRun, files: touchedPaths, error: stats.stderr || "git apply --numstat failed" };
-  const key = rel => process.platform === "win32" ? rel.toLowerCase() : rel;
+  if (stats.status !== 0) return { ok: false, dryRun, files: touchedPaths, error: stats.stderr?.toString() || "git apply --numstat failed" };
   const seen = new Set();
-  for (const record of stats.stdout.split("\0")) {
+  for (const record of new TextDecoder("utf-8", { fatal: true }).decode(stats.stdout).split("\0")) {
     if (!record) continue;
     const rel = record.replace(/^[^\t]+\t[^\t]+\t/, "");
-    if (!seen.has(key(rel))) {
+    checkBackupPath(rel);
+    if (!seen.has(rel)) {
       touchedPaths.push(rel);
-      seen.add(key(rel));
+      seen.add(rel);
     }
   }
   if (touchedPaths.length === 0) {

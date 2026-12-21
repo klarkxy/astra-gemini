@@ -338,6 +338,24 @@ test("rollback: Git quoted UTF-8 paths use the decoded filename exactly once", t
   assert.equal(read("中.txt"), "original\n");
 });
 
+test("rollback: distinct Unicode names survive JS case folding collisions", t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  const names = ["İ.txt", "i\u0307.txt"];
+  const patch = names.map(name => "--- /dev/null\n+++ b/" + name + "\n@@ -0,0 +1 @@\n+text\n").join("");
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.deepEqual(applied.files, names);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.ok(names.every(name => !fs.existsSync(file(name))));
+});
+
+test("rollback: reject literal backslashes before applying any file", { skip: process.platform === "win32" }, t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n--- /dev/null\n+++ "b/a\\\\b.txt"\n@@ -0,0 +1 @@\n+text\n';
+  assert.throws(() => applyPatch(base, cfg, { patch }), /备份路径无效/);
+  assert.equal(read("a"), "B\n");
+});
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });
