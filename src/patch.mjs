@@ -175,14 +175,15 @@ function validHash(value) {
   return value === null || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
 }
 
-function load(dir, project, backupId) {
+function load(dir, project, backupId, listing = false) {
   const m = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
-  if (m.project !== project || m.backupId !== backupId || typeof m.createdAt !== "string" ||
+  const sameDirectory = listing && process.platform === "win32" && typeof m.project === "string" && m.project.toLowerCase() === project.toLowerCase();
+  if ((!sameDirectory && m.project !== project) || m.backupId !== backupId || typeof m.createdAt !== "string" ||
       !Array.isArray(m.entries) || !m.entries.length) throw new Error("备份清单损坏");
   const seen = new Set();
   for (const e of m.entries) {
     const rel = e.path;
-    if (typeof rel !== "string" || /[\\:\0]/.test(rel) || rel.split("/").some(p => !p || p === "." || p === "..")) {
+    if (typeof rel !== "string" || /[\\\0]/.test(rel) || (process.platform === "win32" && rel.includes(":")) || rel.split("/").some(p => !p || p === "." || p === "..")) {
       throw new Error("备份路径无效");
     }
     const key = process.platform === "win32" ? rel.toLowerCase() : rel;
@@ -218,8 +219,9 @@ export function listBackups(bridgeRoot, projectId = null) {
     for (const backupId of fs.readdirSync(parent)) {
       const dir = path.join(parent, backupId);
       try {
-        const m = load(dir, project, backupId);
-        results.push({ project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind, recoverable: interruptedPatch(m),
+        const m = load(dir, project, backupId, true);
+        if (projectId && projectId !== m.project) continue;
+        results.push({ project: m.project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind, recoverable: interruptedPatch(m),
           files: m.entries.map(e => e.path), processed: m.progress?.processed,
           remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId ?? m.recoveryId });
       } catch {
@@ -250,7 +252,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     return { ok: false, conflicts, confirmation: revision, error: "文件状态已变化，请重新确认" };
   }
   const restored = [], removed = [];
-  if (!changes.length) return { ok: true, backupId, restored, removed };
+  if (!changes.length && !m.progress) return { ok: true, backupId, restored, removed };
   const paths = changes.map(e => e.path);
   let previous;
   if (m.progress) {
@@ -330,6 +332,9 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     }
   }
 
+  if (/^(?:new file mode|new mode) 120000\r?$/m.test(patch)) {
+    throw new Error("无法为符号链接创建可还原的补丁备份");
+  }
   const touchedPaths = parsePatchPaths(patch);
   if (touchedPaths.length === 0) {
     throw new Error("Could not parse any target file paths from unified diff patch.");
@@ -402,6 +407,30 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths);
   const { backupId } = manifest;
 
+  // Derive the expected bytes from the saved originals, independent of concurrent editor writes.
+  const preview = fs.mkdtempSync(path.join(dir, "preview-"));
+  try {
+    for (const entry of manifest.entries) {
+      if (entry.before === null) continue;
+      const dest = path.join(preview, entry.path);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(path.join(dir, "files", entry.path), dest);
+    }
+    const simulated = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--no-index", "--whitespace=nowarn", "-"], {
+      cwd: preview, input: patch, encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: dir }
+    });
+    if (simulated.status !== 0) throw new Error(simulated.stderr || "无法预演补丁");
+    for (const entry of manifest.entries) {
+      entry.after = fileHash(preview, entry.path);
+      if (fileHash(projectCfg.root, entry.path) !== entry.before) throw new Error("预演期间文件已变化: " + entry.path);
+    }
+  } catch (error) {
+    manifest.status = "failed";
+    save(dir, manifest);
+    return { ok: false, backupId, files: touchedPaths, error: error.message };
+  } finally {
+    fs.rmSync(preview, { recursive: true, force: true });
+  }
   manifest.ready = true;
   save(dir, manifest);
   const applied = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
@@ -423,7 +452,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   const postHashes = Object.create(null);
   try {
     for (const entry of manifest.entries) {
-      entry.after = fileHash(projectCfg.root, entry.path);
+      if (fileHash(projectCfg.root, entry.path) !== entry.after) throw new Error("补丁写入后文件已变化: " + entry.path);
       postHashes[entry.path] = entry.after;
     }
     manifest.status = "completed";

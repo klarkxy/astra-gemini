@@ -196,6 +196,68 @@ test("rollback: a failed manifest commit after git writes still allows confirmed
   assert.equal(read("a"), "B\n");
 });
 
+test("rollback: final progress failure retries without replacing the recovery point", t => {
+  const { base, rollback, id } = rollbackFixture(t);
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.basename(dest) === "manifest.json" && JSON.parse(fs.readFileSync(src, "utf8")).progress?.remaining.length === 0) {
+      throw new Error("ENOSPC");
+    }
+    return rename(src, dest);
+  });
+  const interrupted = rollback();
+  fault.mock.restore();
+  assert.equal(interrupted.ok, false);
+  const retry = rollback(rollback().confirmation);
+  assert.equal(retry.recoveryId, interrupted.recoveryId);
+  assert.equal(listBackups(base).find(b => b.backupId === id).remaining, undefined);
+});
+
+test("rollback: edit between git write and hashing is never trusted as patch output", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  const readFile = fs.readFileSync;
+  let edited = false;
+  const fault = t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === file("a") && readFile(name, "utf8") === "C\n") {
+      fs.writeFileSync(name, "manual");
+      edited = true;
+    }
+    return readFile(name, ...args);
+  });
+  const result = applyPatch(base, cfg, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
+  fault.mock.restore();
+  assert.equal(edited, true);
+  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, false);
+  assert.equal(read("a"), "manual");
+});
+
+test("rollback: case-distinct project aliases retain their own listing", t => {
+  const { base, cfg } = rollbackFixture(t);
+  const second = { ...cfg, id: "Demo", root: path.join(base, "second") };
+  fs.mkdirSync(second.root);
+  fs.writeFileSync(path.join(second.root, "a"), "B\n");
+  const applied = applyPatch(base, second, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(listBackups(base).find(b => b.backupId === applied.backupId).project, "Demo");
+  assert.equal(listBackups(base, "demo").length, 1);
+});
+
+test("rollback: POSIX colon names round-trip", { skip: process.platform === "win32" }, t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  const patch = "--- /dev/null\n+++ b/report:2026.txt\n@@ -0,0 +1 @@\n+content\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(fs.existsSync(file("report:2026.txt")), false);
+});
+
+test("rollback: reject a mixed symlink patch before writing ordinary files", t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\ndiff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a\n";
+  assert.throws(() => applyPatch(base, cfg, { patch }), /符号链接/);
+  assert.equal(read("a"), "B\n");
+});
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });
