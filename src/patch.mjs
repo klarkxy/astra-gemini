@@ -156,7 +156,14 @@ export function listBackups(bridgeRoot, projectId = null) {
   return results.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")).slice(0, 50);
 }
 
+function requireWritable(projectCfg) {
+  if (projectCfg.mode !== "direct") {
+    throw new Error(`Project "${projectCfg.id}" is configured as readonly. Writes are blocked.`);
+  }
+}
+
 export function rollbackBackup(bridgeRoot, projectCfg, backupId) {
+  requireWritable(projectCfg);
   if (!backupId || /[/\\]/.test(backupId) || backupId.includes("..")) {
     throw new Error(`Invalid backupId: ${backupId}`);
   }
@@ -187,9 +194,7 @@ export function rollbackBackup(bridgeRoot, projectCfg, backupId) {
 
 export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   const { patch, patchSha256 = null, expectedHashes = null, dryRun = false } = opts;
-  if (projectCfg.mode === "readonly") {
-    throw new Error(`Project "${projectCfg.id}" is configured as readonly. Patching is blocked.`);
-  }
+  requireWritable(projectCfg);
   if (typeof patch !== "string" || patch.trim() === "") {
     throw new Error("Missing required parameter: patch (unified diff string).");
   }

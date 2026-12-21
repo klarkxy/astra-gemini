@@ -59,7 +59,7 @@ function normalizeKnownHashes(input) {
 function listFilesViaGit(rootDir) {
   const res = spawnSync(
     "git",
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+    ["-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
     { cwd: rootDir, encoding: "buffer", maxBuffer: 20 * 1024 * 1024 }
   );
   if (res.status !== 0 || res.error) return null;

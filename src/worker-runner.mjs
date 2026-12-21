@@ -1,3 +1,4 @@
+import { projectPermissions } from "./registry.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -30,7 +31,7 @@ function discoverSdkFiles(bridgeRoot, projectId, allowlist, globalEnabledMap = {
         ? Boolean(globalEnabledMap[sdkName])
         : true;
       const projectAllowed =
-        allowlist === "*" || !Array.isArray(allowlist) ? true : allowlist.includes(sdkName);
+        allowlist === "*" || allowlist.includes(sdkName);
 
       if (!includeDisabled && (!globallyEnabled || !projectAllowed)) {
         continue;
@@ -79,10 +80,11 @@ async function main() {
     return;
   }
 
+  const permissions = projectPermissions(projectCfg);
   const sdkEntries = discoverSdkFiles(
     bridgeRoot,
-    projectCfg?.id || null,
-    projectCfg?.sdks ?? "*",
+    permissions.mode === "direct" ? projectCfg.id : null,
+    permissions.sdks,
     globalSdkEnabled,
     false
   );
@@ -104,6 +106,8 @@ async function main() {
   }
 
   if (action === "exec") {
+    if (permissions.mode !== "direct") throw new Error("exec_verify is blocked for readonly projects.");
+    if (!sdkEntries.length) throw new Error("exec_verify requires an enabled SDK.");
     if (!process.allowedNodeEnvironmentFlags?.has("--allow-net")) {
       process.stdout.write(
         JSON.stringify({
