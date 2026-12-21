@@ -284,6 +284,23 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     if (recovery.identity !== m.identity || !matches(recovery)) {
       throw new Error("保存恢复点期间项目已变化");
     }
+    const checked = new Set();
+    for (const e of changes) {
+      let folder = path.dirname(resolveSafePath(cfg.root, e.path));
+      while (!fs.existsSync(folder)) folder = path.dirname(folder);
+      if (checked.has(folder)) continue;
+      const probe = path.join(folder, ".astra-" + crypto.randomUUID());
+      fs.writeFileSync(probe, "", { flag: "wx" });
+      try {
+        fs.linkSync(probe, probe + ".link");
+        fs.unlinkSync(probe + ".link");
+      } catch {
+        throw new Error("无法在目标目录创建硬链接，已停止还原: " + e.path);
+      } finally {
+        fs.unlinkSync(probe);
+      }
+      checked.add(folder);
+    }
     m.progress = progress();
     save(dir, m);
     for (const e of changes) {
@@ -310,7 +327,12 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       } catch (error) {
         if (moved) {
           try {
-            fs.linkSync(displaced, dest);
+            try {
+              fs.linkSync(displaced, dest);
+            } catch (linkError) {
+              if (linkError.code === "EEXIST") throw linkError;
+              fs.copyFileSync(displaced, dest, fs.constants.COPYFILE_EXCL);
+            }
             fs.unlinkSync(displaced);
           } catch {
             throw new Error("请检查并保留原文件: " + path.relative(cfg.root, displaced));
@@ -320,7 +342,12 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       } finally {
         fs.rmSync(temp, { force: true });
       }
-      if (moved) fs.unlinkSync(displaced);
+      if (moved) {
+        if (hashBuffer(fs.readFileSync(displaced)) !== e.current) {
+          throw new Error("检测到并发保存，最新编辑保留在: " + path.relative(cfg.root, displaced));
+        }
+        fs.unlinkSync(displaced);
+      }
       (e.target === null ? removed : restored).push(e.path);
       processed.push(e.path);
       m.progress = progress();

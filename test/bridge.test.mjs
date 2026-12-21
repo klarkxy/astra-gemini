@@ -380,6 +380,33 @@ test("rollback: registered subdirectory is the root for all patch stages", t => 
   assert.equal(fs.existsSync(file("pkg/new.txt")), false);
 });
 
+test("rollback: unsupported links leave every original at its path", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" }); });
+  const result = rollback();
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.processed, []);
+  assert.equal(read("a"), "B\n");
+  assert.equal(read("new"), "added\n");
+  assert.equal(fs.existsSync(file("old")), false);
+});
+
+test("rollback: retain bytes written through an open handle during publication", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  const handle = fs.openSync(file("a"), "r+");
+  t.after(() => fs.closeSync(handle));
+  const link = fs.linkSync;
+  t.mock.method(fs, "linkSync", (src, dest) => {
+    if (dest === file("a")) fs.writeSync(handle, "late save");
+    return link(src, dest);
+  });
+  const result = rollback();
+  assert.equal(result.ok, false);
+  const retained = fs.readdirSync(file(".")).find(name => name.endsWith(".previous"));
+  assert.ok(retained && result.error.includes(retained));
+  assert.equal(read(retained), "late save");
+});
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });
