@@ -133,7 +133,6 @@ export function retentionPlan(records, verify, reserve = false) {
     if (folders.isSubsetOf(expected)) {
       record.owned = owned.filter(file => files.has(file));
       record.failedPreparation = failedPreparation;
-      record.initialPatch = initialPatch;
       record.folders = [...folders].sort((a, b) => b.length - a.length);
     }
   }
@@ -146,7 +145,7 @@ export function retentionPlan(records, verify, reserve = false) {
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
     if (!record.owned || protectedIds.has(record.view.backupId)) continue;
-    if (!reserve && !record.deleting && !record.initialPatch && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
+    if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
         bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
     selected.push(record);
     eligibleBytes += record.bytes;

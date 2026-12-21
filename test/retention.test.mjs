@@ -353,3 +353,37 @@ for (const code of ['ENOSPC', 'EDQUOT']) {
     assert.ok(applyPatch(base, cfg, { patch }).ok);
   });
 }
+
+test('regular cleanup at 900 MiB reclaims ten recent failed preparations for a 200 MiB write', t => {
+  const { base, dirs, manifest, file } = fixture(t, 12);
+  t.mock.restoreAll();
+  const failed = dirs.slice(0, 10);
+  const completed = dirs.slice(10);
+  for (const dir of failed) {
+    const m = JSON.parse(fs.readFileSync(manifest(dir)));
+    m.status = 'failed';
+    delete m.ready;
+    fs.writeFileSync(manifest(dir), JSON.stringify(m));
+  }
+  const MiB = 1024 ** 2;
+  const payloads = new Set(failed.map(dir => path.join(dir, 'files', 'a')));
+  const padding = 900 * MiB - backupPage(base).bytes;
+  const stat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (name, ...args) => {
+    const info = stat(name, ...args);
+    if (info && payloads.has(name)) {
+      info.size += Math.floor(padding / failed.length);
+      if (name === path.join(failed[0], 'files', 'a')) info.size += padding % failed.length;
+    }
+    return info;
+  });
+  const preview = backupPage(base);
+  assert.equal(preview.bytes, 900 * MiB);
+  assert.throws(() => assertBackupCapacity(base, 200 * MiB), /1 GiB/);
+  assert.equal(preview.eligible, 10);
+  assert.equal(cleanupBackups(base, preview.revision).removed, 10);
+  assert.doesNotThrow(() => assertBackupCapacity(base, 200 * MiB));
+  assert.equal(backupPage(base).total, 2);
+  for (const dir of completed) assert.equal(fs.readFileSync(path.join(dir, 'files', 'a'), 'utf8'), 'A\n');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+});
