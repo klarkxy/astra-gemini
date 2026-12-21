@@ -977,12 +977,12 @@ export function createOAuthServer({
       const used = hash ? state.usedRefreshTokens[hash] : undefined;
       if (used) {
         if (used.exp > Date.now() && used.fp === fp) {
-          const before = snapshotState();
+          revokeFamily(used.family);
           try {
-            revokeFamily(used.family);
             save();
           } catch {
-            state = before;
+            // Keep the family revoked. Only the replay marker is needed to retry the write.
+            state.usedRefreshTokens[hash] = used;
             onLog("OAuth 状态保存失败", "刷新重放吊销");
             sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
             return;
