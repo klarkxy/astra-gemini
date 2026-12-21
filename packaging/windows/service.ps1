@@ -28,7 +28,7 @@ function Wait-BridgeReady($Process, [int]$Port, [string]$LaunchId, [int]$Timeout
       if ($response.StatusCode -ne 200 -or !$LaunchId -or $response.Headers['X-Astra-Instance'] -cne $LaunchId) {
         throw "端口 $Port 的服务身份不符。请关闭占用端口的程序后重试。"
       }
-      if (!$Process.HasExited -and $clock.ElapsedMilliseconds -lt $TimeoutMs) { return }
+      if (!$Process.HasExited) { return }
     } catch [Net.WebException] {
       if ($_.Exception.Response) {
         $_.Exception.Response.Close()

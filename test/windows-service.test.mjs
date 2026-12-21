@@ -68,6 +68,14 @@ test('Windows tray waits for cold start, rejects conflicts and cleans up childre
       $child = [Diagnostics.Process]::GetProcessById([int][IO.File]::ReadAllText($env:TEST_CHILD))
       Expect-Failure { Wait-BridgeReady $service.Process $port 'other' 2000 } '身份'
       Wait-BridgeReady $service.Process $port $service.LaunchId 2000
+      # Cross the deadline only during the final process liveness check.
+      $boundary = [PSCustomObject]@{ Reads = 0 }
+      $boundary | Add-Member ScriptProperty HasExited {
+        $this.Reads++
+        if ($this.Reads -eq 2) { Start-Sleep -Milliseconds 650 }
+        return $service.Process.HasExited
+      }
+      Wait-BridgeReady $boundary $port $service.LaunchId 600
     } finally { Stop-BridgeProcess $service }
     if (!$child.WaitForExit(3000)) { throw 'Orphan child' }
     Assert-BridgePort $port

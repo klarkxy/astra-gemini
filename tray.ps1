@@ -39,11 +39,19 @@ function Read-BridgeSecrets {
 }
 
 function Open-BridgeConsole {
-  if (!$script:service) { throw "服务已停止，请先从托盘启动服务。" }
-  $currentAdminKey = Get-OrCreateToken "admin-key.txt"
-  Wait-BridgeReady $script:service.Process $Port $script:service.LaunchId 2000
-  try { Start-Process "$UiUrl#k=$currentAdminKey" }
-  catch { Show-BridgeError "无法打开控制台。请设置默认浏览器后双击托盘图标重试。" }
+  if ($script:openingConsole) { return }
+  $script:openingConsole = $true
+  try {
+    $itemOpen.Enabled = $false
+    if (!$script:service) { throw "服务已停止，请先从托盘启动服务。" }
+    $currentAdminKey = Get-OrCreateToken "admin-key.txt"
+    Wait-BridgeReady $script:service.Process $Port $script:service.LaunchId 2000
+    try { Start-Process "$UiUrl#k=$currentAdminKey" }
+    catch { Show-BridgeError "无法打开控制台。请设置默认浏览器后双击托盘图标重试。" }
+  } finally {
+    $script:openingConsole = $false
+    $itemOpen.Enabled = $true
+  }
 }
 
 function Show-BridgeError([string]$message) {

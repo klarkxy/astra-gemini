@@ -71,10 +71,15 @@ function Start-Process([string]$url) {
 }
 if ($Layout)`)
       .replace('[System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null',
-        '[IO.File]::WriteAllText((Join-Path $fixture "warning"), $message)')
+        `
+        [IO.File]::WriteAllText((Join-Path $fixture "warning"), $message)
+        if ($itemOpen.Enabled) { throw 'open action still enabled' }
+        $itemOpen.PerformClick()
+        Open-BridgeConsole`)
       .replace('$notify.Visible = $true', '$notify.Visible = $false')
       .replace(/^  +\$notify.ShowBalloonTip.*$/gm, '')
       .replace('  $openTimer.Start()', `
+  if (!$itemOpen.Enabled) { throw 'open action still disabled' }
   [IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
   [IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -94,7 +99,7 @@ if ($Layout)`)
       $link = $folder.ParseName('Astra Gemini.lnk').GetLink
       $psi = New-Object Diagnostics.ProcessStartInfo
       $psi.FileName = $link.Path
-      $psi.Arguments = $link.Arguments
+      $psi.Arguments = $link.Arguments -creplace '"source"', '"Source"'
       $psi.WorkingDirectory = $link.WorkingDirectory
       $psi.UseShellExecute = $false
       $p = [Diagnostics.Process]::Start($psi)

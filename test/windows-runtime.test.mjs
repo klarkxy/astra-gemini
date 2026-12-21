@@ -50,6 +50,7 @@ test("Windows runtime selects bundled Node without PATH, preserves data mode and
   const source = run("", path.dirname(process.execPath));
   assert.equal(source.status, 0, source.stderr);
   assert.equal(JSON.parse(source.stdout)[1], "source");
+  assert.equal(JSON.parse(run("Source", path.dirname(process.execPath)).stdout)[1], "source");
   assert.match(run("source").stderr, /node.exe/);
   fs.mkdirSync(bin);
   assert.match(run("installed", path.dirname(process.execPath)).stderr, /node.exe/);
@@ -96,7 +97,7 @@ test("hung cloudflared check keeps health responsive, joins starts and cancels o
   t.after(() => server.close());
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const base = "http://127.0.0.1:" + server.address().port;
-  const post = action => fetch(base + "/api/tunnel/" + action, { method: "POST" }).then(r => r.json());
+  const post = (action, body) => fetch(base + "/api/tunnel/" + action, { method: "POST", body: JSON.stringify(body) }).then(r => r.json());
   const waitForCheck = async count => {
     for (let i = 0; i < 100 && checks.length < count; i++) await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(checks.length, count);
@@ -119,4 +120,51 @@ test("hung cloudflared check keeps health responsive, joins starts and cancels o
   assert.equal((await post("stop")).running, false);
   assert.match((await retry).error, /取消/);
   assert.ok(checks[1].killed);
+
+  assert.ok((await post("config", { mode: "named", token: "fixture-a", publicUrl: "https://old.invalid" })).ok);
+  const stale = post("start");
+  await waitForCheck(3);
+  assert.ok((await post("config", { mode: "quick", token: "fixture-b", publicUrl: "" })).ok);
+  const fresh = post("start");
+  await waitForCheck(4);
+  const result = await stale;
+  assert.equal(result.ok, false);
+  assert.match(result.error, /配置.*重试/);
+  assert.ok(checks[2].killed);
+  await post("stop");
+  assert.match((await fresh).error, /取消/);
+});
+
+test("late version callbacks cannot publish a superseded tunnel", async () => {
+  const config = { mode: "named", token: "fixture-a", publicUrl: "https://old.invalid" };
+  const probes = [];
+  const launches = [];
+  const manager = createTunnelManager(3939, () => config, {
+    execFileFn(file, args, options, done) { probes.push(done); },
+    spawnFn(file, args, options) {
+      launches.push({ quick: args.includes("--url"), named: Boolean(options.env?.TUNNEL_TOKEN) });
+      return { on() {}, kill() {} };
+    },
+    fetchFn: null
+  });
+  try {
+    const old = [manager.start(), manager.start()];
+    assert.equal(probes.length, 1);
+    Object.assign(config, { mode: "quick", token: "fixture-b", publicUrl: "" });
+    probes[0](null);
+    for (const result of await Promise.all(old)) assert.match(result.error, /配置.*重试/);
+    assert.equal(manager.status().publicUrl, null);
+    assert.deepEqual(launches, []);
+    const superseded = [manager.start(), manager.start()];
+    manager.invalidateConfig();
+    const retry = manager.start();
+    probes[1](null);
+    for (const result of await Promise.all(superseded)) assert.match(result.error, /配置.*重试/);
+    const joined = manager.start();
+    assert.equal(probes.length, 3);
+    assert.deepEqual(launches, []);
+    probes[2](null);
+    for (const result of await Promise.all([retry, joined])) assert.equal(result.ok, true);
+    assert.deepEqual(launches, [{ quick: true, named: false }]);
+  } finally { manager.stop(); }
 });

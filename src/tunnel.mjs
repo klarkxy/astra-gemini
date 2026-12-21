@@ -1,5 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 
+const CONFIG_CHANGED = "隧道配置已更新，请重试启动。";
 const QUIC_FAILURE_RE = /failed to dial (?:a )?quic|quic:\s*timeout|no recent network activity|udp.*blocked/i;
 const QUICK_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
 const QUICK_RATE_LIMIT_RE =
@@ -82,6 +83,14 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
       probeAbort = null;
     }
     verifying = false;
+  }
+
+  function invalidateConfig() {
+    if (!pending) return;
+    runGeneration += 1;
+    pending.controller.abort(CONFIG_CHANGED);
+    pending = null;
+    activeProtocol = "auto";
   }
 
   function stop() {
@@ -194,7 +203,7 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
     sawQuicFailure = false;
     registered = false;
 
-    const cfg = getTunnelConfig() || {};
+    const cfg = { ...getTunnelConfig() };
     const isNamed = cfg.mode === "named";
     if (isNamed && !cfg.token) {
       lastError = "命名隧道模式需要先保存 Tunnel Token";
@@ -210,7 +219,8 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
       : ["tunnel", "--no-autoupdate", ...(protoArg ? ["--protocol", protoArg] : []), "--url", `http://127.0.0.1:${localPort}`];
 
     const executable = tunnelExecutable();
-    if (spawnFn === spawn) {
+    if (spawnFn === spawn || deps.execFileFn) {
+      let probeError;
       try {
         await new Promise((resolve, reject) => {
           execFileFn(executable, ["--version"], {
@@ -218,15 +228,25 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
           }, error => error ? reject(error) : resolve());
         });
       } catch (error) {
-        if (gen !== runGeneration) return { ok: false, running: false, error: "隧道启动已取消" };
-        lastError = error.killed
+        probeError = error;
+      }
+      if (gen !== runGeneration) {
+        const error = signal.reason === CONFIG_CHANGED ? CONFIG_CHANGED : "隧道启动已取消";
+        return { ok: false, running: false, error };
+      }
+      if (probeError) {
+        lastError = probeError.killed
           ? "cloudflared 版本检查超时，请检查程序或修复安装后重试。"
           : process.env.ASTRA_CLOUDFLARED
             ? "cloudflared 不可用，请重新解压完整发行包或修复安装。"
             : "请安装 cloudflared，确认 cloudflared --version 可用后重启服务。";
         return { ok: false, running: false, error: lastError };
       }
-      if (gen !== runGeneration) return { ok: false, running: false, error: "隧道启动已取消" };
+    }
+    const current = getTunnelConfig() || {};
+    if (["mode", "token", "publicUrl", "protocol"].some(key => current[key] !== cfg[key])) {
+      activeProtocol = "auto";
+      return { ok: false, running: false, error: CONFIG_CHANGED };
     }
     let proc;
     try {
@@ -333,5 +353,5 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
     };
   }
 
-  return { start, stop, status };
+  return { start, stop, status, invalidateConfig };
 }

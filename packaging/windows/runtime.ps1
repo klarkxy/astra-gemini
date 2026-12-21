@@ -4,6 +4,7 @@ function Initialize-AstraRuntime([string]$Root) {
   if (-not $env:ASTRA_MODE) {
     $env:ASTRA_MODE = if (Test-Path -LiteralPath $bin -PathType Container) { 'portable' } else { 'source' }
   }
+  $env:ASTRA_MODE = $env:ASTRA_MODE.ToLowerInvariant()
   if ($env:ASTRA_MODE -ceq 'source') {
     $exe = (Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     $repair = '请安装 Node.js 26 LTS 并重新打开启动器。'

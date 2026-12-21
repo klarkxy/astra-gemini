@@ -1017,6 +1017,7 @@ export function createBridgeServer(options = {}) {
             publicUrl: typeof body.publicUrl === "string" ? body.publicUrl.trim() : prevTunnel.publicUrl || ""
           };
           saveSettings(bridgeRoot, { tunnel: tunnelCfg });
+          tunnel.invalidateConfig();
           geminiWindow();
           recordLog("隧道配置", `模式=${mode}${tunnelCfg.publicUrl ? ` (${tunnelCfg.publicUrl})` : ""}`);
           sendJson(req, res, 200, {
