@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { createBridgeServer } from "../src/server.mjs";
 import { loadIdentity } from "../src/identity.mjs";
 
 for (const mode of ["installed", "portable", "explicit", "source"]) {
@@ -41,22 +43,81 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
     ps(["-File", path.join(app, "install.ps1")], setup);
     assert.ok(fs.existsSync(path.join(expected, "identity.json")));
     assert.equal(loadIdentity(expected).address, address);
-    // Run the real tray startup through directory selection, with an isolated mutex and port.
+    const key = fs.readFileSync(path.join(expected, "admin-key.txt"), "utf8").trim();
+    const server = createBridgeServer({ bridgeRoot: expected, authMode: "bearer", authToken: "fixture", adminKey: key });
+    t.after(() => server.close());
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/status`)).status, 401);
+
+    // Keep the real event and WinForms loop. Replace the browser with a fresh HTTP client.
     const tray = fs.readFileSync("tray.ps1", "utf8");
-    const stop = tray.indexOf('} catch {', tray.indexOf('"prepare-data.ps1"'));
-    assert.ok(stop > 0);
-    const startup = tray.slice(0, stop)
-      .replace("AstraGeminiTrayMutex", "AstraTest" + path.basename(base))
-      .replace("$Port = 3939", "$Port = 0");
-    fs.writeFileSync(path.join(app, "tray.ps1"), startup +
-      '[IO.File]::WriteAllText((Join-Path $env:TEST_DESKTOP "result"), $DataRoot)\n} catch { exit 1 }');
+    const startup = tray.slice(0, tray.indexOf("function New-StatusIcon"))
+      .replace("AstraGeminiTrayOpen", "AstraTest" + path.basename(base))
+      .replace('$DataRoot = &', '[IO.File]::AppendAllText((Join-Path $fixture "initializations"), "1"); $DataRoot = &')
+      .replace("$Port = 3939", "$Port = " + port)
+      .replace("if ($Layout)", `
+$fixture = Split-Path -Parent $PSScriptRoot
+$env:LOCALAPPDATA = Join-Path $fixture 'local'
+function Start-Process([string]$url) {
+  $uri = [Uri]$url
+  if ($uri.AbsolutePath -ne '/ui' -or -not $uri.Fragment.StartsWith('#k=')) { throw 'missing login handoff' }
+  $headers = @{ 'X-Astra-Admin' = $uri.Fragment.Substring(3) }
+  $response = Invoke-WebRequest -UseBasicParsing -Uri ($uri.GetLeftPart('Authority') + '/api/status') -Headers $headers -TimeoutSec 10
+  [IO.File]::AppendAllText((Join-Path $fixture 'opened'), "$PID $($response.StatusCode)" + [Environment]::NewLine)
+}
+if ($Layout)`)
+      .replace('[System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Astra Gemini") | Out-Null', 'throw');
+    assert.ok(startup.includes("$openTimer.Add_Tick"));
+    fs.writeFileSync(path.join(app, "tray.ps1"), startup + `
+[IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
+[IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+$openTimer.Add_Tick({
+  if ((Test-Path -LiteralPath (Join-Path $fixture 'stop')) -or [DateTime]::UtcNow -gt $deadline) {
+    [System.Windows.Forms.Application]::ExitThread()
+  }
+})
+$openTimer.Start()
+[System.Windows.Forms.Application]::Run()
+`);
     const link = path.join(base, "Astra Gemini.lnk");
     assert.ok(fs.existsSync(link));
-    ps(["-Command", 'Start-Process -FilePath (Join-Path $env:TEST_DESKTOP "Astra Gemini.lnk") -Wait'], clean);
-    const result = path.join(base, "result");
-    for (let i = 0; i < 100 && !fs.existsSync(result); i++) await delay(100);
-    const resolved = fs.readFileSync(result, "utf8");
-    assert.equal(resolved, expected);
-    assert.equal(loadIdentity(resolved).address, address);
+    const launch = env => promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+      $ErrorActionPreference = 'Stop'
+      # Resolve the installed link without relying on an interactive Explorer shell.
+      $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $env:TEST_DESKTOP 'Astra Gemini.lnk'))
+      $psi = New-Object Diagnostics.ProcessStartInfo
+      $psi.FileName = $link.TargetPath
+      $psi.Arguments = $link.Arguments
+      $psi.WorkingDirectory = $link.WorkingDirectory
+      $psi.UseShellExecute = $false
+      $p = [Diagnostics.Process]::Start($psi)
+      $p.WaitForExit()
+      exit $p.ExitCode`], { cwd: base, env, timeout: 45000 });
+    const read = name => fs.readFileSync(path.join(base, name), "utf8").trim();
+    const waitFor = async name => {
+      for (let i = 0; i < 200; i++) {
+        if (fs.existsSync(path.join(base, name)) && read(name)) return read(name);
+        await delay(100);
+      }
+      assert.fail("tray failed to publish " + name);
+    };
+    const owner = launch(clean);
+    try {
+      const pid = await Promise.race([waitFor("owner"), owner.then(() => assert.fail("tray exited before initialization"))]);
+      assert.equal(read("roots"), expected);
+      if (mode === "installed" || mode === "explicit") {
+        const alternate = path.join(base, "unused");
+        await launch({ ...clean, ASTRA_BRIDGE_ROOT: alternate, ASTRA_MIGRATE_FROM: alternate });
+        assert.equal(await waitFor("opened"), pid + " 200");
+        assert.equal(read("roots"), expected);
+        assert.equal(read("initializations"), "1");
+        assert.ok(!fs.existsSync(alternate));
+      }
+    } finally {
+      fs.writeFileSync(path.join(base, "stop"), "");
+      await owner;
+    }
   });
 }

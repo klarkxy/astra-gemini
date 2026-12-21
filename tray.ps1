@@ -45,9 +45,12 @@ function Open-BridgeConsole {
 }
 
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, "Local\AstraGeminiTrayMutex", [ref]$createdNew)
+$openRequest = [System.Threading.EventWaitHandle]::new(
+  $false, [System.Threading.EventResetMode]::AutoReset, "Local\AstraGeminiTrayOpen", [ref]$createdNew
+)
 if (-not $createdNew) {
-  Start-Process $UiUrl
+  [void]$openRequest.Set()
+  $openRequest.Dispose()
   exit 0
 }
 
@@ -66,6 +69,12 @@ if (-not (Test-Path -LiteralPath $projectsFile)) {
   if (Test-Path -LiteralPath $exampleFile) { Copy-Item -LiteralPath $exampleFile $projectsFile }
   else { [IO.File]::WriteAllText($projectsFile, "{}") }
 }
+
+$openTimer = New-Object System.Windows.Forms.Timer
+$openTimer.Interval = 250
+$openTimer.Add_Tick({
+  if ($openRequest.WaitOne(0)) { Open-BridgeConsole }
+})
 
 function New-StatusIcon([bool]$running) {
   $bmp = New-Object System.Drawing.Bitmap 32, 32
@@ -172,11 +181,12 @@ $notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可随
 Open-BridgeConsole
 
 try {
+  $openTimer.Start()
   [System.Windows.Forms.Application]::Run()
 } finally {
   Stop-Bridge
   $notify.Visible = $false
   $notify.Dispose()
-  $mutex.ReleaseMutex()
-  $mutex.Dispose()
+  $openTimer.Dispose()
+  $openRequest.Dispose()
 }
