@@ -751,6 +751,15 @@ export function createBridgeServer(options = {}) {
     }
 
     if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
+      if (options.launchId && req.method === "HEAD" && isDirectLocalhost(req) &&
+          req.headers.host === "127.0.0.1:" + req.socket.localPort && req.headers["x-astra-ready"] === "1") {
+        if (!fs.existsSync(UI_HTML_PATH)) {
+          res.writeHead(503).end();
+          return;
+        }
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Astra-Instance", options.launchId);
+      }
       gemini.acknowledge(req.headers["x-astra-probe"]);
       sendJson(req, res, 200, {
         ok: true,
@@ -1354,7 +1363,9 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const host = process.env.HOST || "127.0.0.1";
   const port = Number(process.env.PORT || 3939);
-  const server = createBridgeServer({ port });
+  const launchId = process.env.ASTRA_LAUNCH_ID;
+  delete process.env.ASTRA_LAUNCH_ID;
+  const server = createBridgeServer({ port, launchId });
   server.listen(port, host, () => {
     console.log(`[astra-gemini] MCP: http://${host}:${port}/mcp | WS Tree: ws://${host}:${port}/ws/tree | GUI: http://${host}:${port}/ui`);
   });

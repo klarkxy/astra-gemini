@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { createBridgeServer } from "../src/server.mjs";
+import { createServer } from "node:net";
 import { loadIdentity } from "../src/identity.mjs";
 
 for (const mode of ["installed", "portable", "explicit", "source"]) {
@@ -23,10 +23,14 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
     for (const name of ["prepare-data.ps1", "projects.example.json"]) {
       fs.copyFileSync(name, path.join(app, name));
     }
-    // Redirect the shortcut to the fixture and omit the unrelated full bridge self-test.
+    fs.cpSync("packaging/windows", path.join(app, "packaging/windows"), { recursive: true });
+    if (mode !== "source") {
+      fs.mkdirSync(path.join(app, "runtime"));
+      fs.copyFileSync(process.execPath, path.join(app, "runtime/node.exe"));
+    }
+    // Redirect the shortcut to the fixture.
     const installer = fs.readFileSync("install.ps1", "utf8")
-      .replace('[Environment]::GetFolderPath("Desktop")', '$env:TEST_DESKTOP')
-      .replace('node --test test/bridge.test.mjs', '');
+      .replace('[Environment]::GetFolderPath("Desktop")', '$env:TEST_DESKTOP');
     assert.ok(installer.includes('$desktop = $env:TEST_DESKTOP'));
     fs.writeFileSync(path.join(app, "install.ps1"), installer);
     const clean = { ...process.env, LOCALAPPDATA: local, TEST_DESKTOP: base, PORT: "0" };
@@ -43,12 +47,10 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
     ps(["-File", path.join(app, "install.ps1")], setup);
     assert.ok(fs.existsSync(path.join(expected, "identity.json")));
     assert.equal(loadIdentity(expected).address, address);
-    const key = fs.readFileSync(path.join(expected, "admin-key.txt"), "utf8").trim();
-    const server = createBridgeServer({ bridgeRoot: expected, authMode: "bearer", authToken: "fixture", adminKey: key });
-    t.after(() => server.close());
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const port = server.address().port;
-    assert.equal((await fetch(`http://127.0.0.1:${port}/api/status`)).status, 401);
+    const socket = createServer();
+    await new Promise(resolve => socket.listen(0, "127.0.0.1", resolve));
+    const port = socket.address().port;
+    await new Promise(resolve => socket.close(resolve));
 
     // Keep the real event and WinForms loop. Replace the browser with a fresh HTTP client.
     const tray = fs.readFileSync("tray.ps1", "utf8");
@@ -67,9 +69,13 @@ function Start-Process([string]$url) {
   [IO.File]::AppendAllText((Join-Path $fixture 'opened'), "$PID $($response.StatusCode)" + [Environment]::NewLine)
 }
 if ($Layout)`)
-      .replace('[System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Astra Gemini") | Out-Null', 'throw');
+      .replace('[System.Windows.Forms.MessageBox]::Show($failure.Exception.Message, "Astra Gemini") | Out-Null', 'throw $failure');
     assert.ok(startup.includes("$openTimer.Add_Tick"));
-    fs.writeFileSync(path.join(app, "tray.ps1"), startup + `
+    fs.writeFileSync(path.join(app, "tray.ps1"), startup +
+      tray.slice(tray.indexOf("function Start-Bridge {"), tray.indexOf("$menu = New-Object")) + `
+function Update-TrayUi {}
+Start-Bridge
+try {
 [IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
 [IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
 $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -80,6 +86,7 @@ $openTimer.Add_Tick({
 })
 $openTimer.Start()
 [System.Windows.Forms.Application]::Run()
+} finally { Stop-Bridge }
 `);
     const link = path.join(base, "Astra Gemini.lnk");
     assert.ok(fs.existsSync(link));
@@ -108,6 +115,7 @@ $openTimer.Start()
     try {
       const pid = await Promise.race([waitFor("owner"), owner.then(() => assert.fail("tray exited before initialization"))]);
       assert.equal(read("roots"), expected);
+      assert.equal((await fetch(`http://127.0.0.1:${port}/api/status`)).status, 401);
       if (mode === "installed" || mode === "explicit") {
         const alternate = path.join(base, "unused");
         await launch({ ...clean, ASTRA_BRIDGE_ROOT: alternate, ASTRA_MIGRATE_FROM: alternate });

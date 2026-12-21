@@ -1,9 +1,12 @@
 ﻿#Requires -Version 5.1
 $ErrorActionPreference = "Stop"
-if (-not $env:ASTRA_MODE) { $env:ASTRA_MODE = "source" }
+if (-not (Get-Variable NodeExe -ValueOnly -ErrorAction SilentlyContinue)) {
+  . (Join-Path $PSScriptRoot 'packaging/windows/runtime.ps1')
+  $NodeExe = Initialize-AstraRuntime $PSScriptRoot
+}
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = "node"
+$psi.FileName = $NodeExe
 $psi.Arguments = '"' + (Join-Path $PSScriptRoot 'src/data-root.mjs') + '"'
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true

@@ -5,22 +5,24 @@ const QUICK_URL_RE = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
 const QUICK_RATE_LIMIT_RE =
   /(?:\bHTTP(?:\/[\d.]+)?\s+|\bstatus(?:[_\s-]*code)?[=:\s"]*)429\b|Too\s+Many\s+Requests|error\s+code:\s*1015/i;
 
-export function checkEnvironment() {
-  const probe = (cmd, args = ["--version"]) => {
-    const needsShell = process.platform === "win32" && ["npm", "pnpm"].includes(cmd);
-    const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000, shell: needsShell });
-    if (res.error || res.status !== 0) return { available: false, version: "" };
-    const text = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "";
-    return { available: true, version: text };
-  };
+const tunnelExecutable = () => process.env.ASTRA_CLOUDFLARED || "cloudflared";
 
+function probe(cmd, args = ["--version"]) {
+  const needsShell = process.platform === "win32" && ["npm", "pnpm"].includes(cmd);
+  const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000, windowsHide: true, shell: needsShell });
+  if (res.error || res.status !== 0) return { available: false, version: "" };
+  const text = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "";
+  return { available: true, version: text };
+}
+
+export function checkEnvironment() {
   return {
     node: { available: true, version: process.version },
     git: probe("git"),
     pnpm: probe("pnpm"),
     npm: probe("npm"),
     python: probe("python3").available ? probe("python3") : probe("python"),
-    cloudflared: probe("cloudflared")
+    cloudflared: probe(tunnelExecutable())
   };
 }
 
@@ -194,10 +196,17 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
       ? ["tunnel", "--no-autoupdate", ...(protoArg ? ["--protocol", protoArg] : []), "run"]
       : ["tunnel", "--no-autoupdate", ...(protoArg ? ["--protocol", protoArg] : []), "--url", `http://127.0.0.1:${localPort}`];
 
+    const executable = tunnelExecutable();
+    if (spawnFn === spawn && !probe(executable).available) {
+      lastError = process.env.ASTRA_CLOUDFLARED
+        ? "cloudflared 不可用，请重新解压完整发行包或修复安装。"
+        : "请安装 cloudflared，确认 cloudflared --version 可用后重启服务。";
+      return { ok: false, running: false, error: lastError };
+    }
     let proc;
     try {
       proc = spawnFn(
-        "cloudflared",
+        executable,
         args,
         isNamed
           ? {
@@ -252,7 +261,8 @@ export function createTunnelManager(portOrGetter, getTunnelConfig = () => null, 
     proc.on("error", (err) => {
       if (gen !== runGeneration) return;
       cancelProbe();
-      lastError = err.message;
+      runGeneration += 1;
+      lastError = err.code === "ENOENT" ? "请安装或修复 cloudflared 后重启服务。" : err.message;
       child = null;
       publicUrl = null;
       verified = false;

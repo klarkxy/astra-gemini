@@ -3,22 +3,20 @@ $ErrorActionPreference = "Stop"
 
 Write-Host "=== Astra Gemini (星空双子座) v0.1.0 一键初始化 ===" -ForegroundColor Cyan
 
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  Write-Error "未检测到 Node.js (>= 25)，请先安装 Node.js 后重试。"
-}
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-  Write-Error "未检测到 Git for Windows，请先安装 Git 后重试。"
-}
-
-Write-Host "环境已就绪：Node $(node -v) | $(git --version)" -ForegroundColor Green
-
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = $PSScriptRoot
 Set-Location -LiteralPath $root
+. (Join-Path $root 'packaging/windows/runtime.ps1')
+$NodeExe = Initialize-AstraRuntime $root
+if (-not (Test-AstraGit)) {
+  Write-Warning '使用补丁或 Git SDK 前，请安装 Git for Windows 并重启托盘。本地读取仍可使用。'
+}
 $DataRoot = & (Join-Path $root "prepare-data.ps1")
 
 $projectsFile = Join-Path $DataRoot "projects.json"
 if (-not (Test-Path -LiteralPath $projectsFile)) {
-  Copy-Item -LiteralPath (Join-Path $root "projects.example.json") $projectsFile
+  $exampleFile = Join-Path $root 'projects.example.json'
+  if (Test-Path -LiteralPath $exampleFile -PathType Leaf) { Copy-Item -LiteralPath $exampleFile $projectsFile }
+  else { [IO.File]::WriteAllText($projectsFile, '{}') }
   Write-Host "已生成 projects.json（启动后可直接在网页控制台里可视化编辑）" -ForegroundColor Yellow
 }
 
@@ -32,11 +30,9 @@ foreach ($name in @("token.txt", "join-token.txt", "admin-key.txt", "mcp-path.tx
     Set-Content -LiteralPath $tokenFile -Value $token -Encoding ASCII -NoNewline
     Write-Host "已生成随机 Token 并保存到 $name" -ForegroundColor Green
   }
-  icacls $tokenFile /inheritance:r /grant:r "*${currentSid}:F" | Out-Null
+  & "$env:SystemRoot\System32\icacls.exe" $tokenFile /inheritance:r /grant:r "*${currentSid}:F" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "无法设置 $name 的访问权限，请检查数据目录权限后重试。" }
 }
-
-Write-Host "正在运行内置自动化自检（含三层树状 WebSocket 组网测试）..." -ForegroundColor Cyan
-node --test test/bridge.test.mjs
 
 try {
   $desktop = [Environment]::GetFolderPath("Desktop")
@@ -53,11 +49,9 @@ try {
   $sc = $folder.ParseName("Astra Gemini.lnk").GetLink
   $sc.Path = $target
   $arguments = '-NoP -NonI -EP Bypass -W Hidden -File "' + (Join-Path $root 'tray.ps1') + '"'
-  $mode = if ($env:ASTRA_MODE) { $env:ASTRA_MODE } else { "source" }
-  if ($mode -notin @("installed", "portable", "source", "docker")) { throw "未知 ASTRA_MODE" }
-  $arguments += ' -Layout "' + $mode + '"'
+  $arguments += ' -Layout "' + $env:ASTRA_MODE + '"'
   if ($env:ASTRA_BRIDGE_ROOT -or $env:KIMI_BRIDGE_ROOT) {
-    $arguments += ' -ExplicitRoot "' + $DataRoot + '"'
+    $arguments += ' -ExplicitRoot "' + ($DataRoot -replace '(\\+)$', '$1$1') + '"'
   }
   $sc.WorkingDirectory = $root
   $sc.Description = "启动 Astra Gemini (星空双子座) 托盘与本地控制台"
