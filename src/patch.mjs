@@ -193,6 +193,7 @@ function checkBackupPath(rel) {
 function entryDigest(m) {
   const fields = [m.project, m.backupId, m.kind, m.identity, m.entries];
   if (m.preparing === true) fields.push("preparing");
+  if (m.preview !== undefined) fields.push(["preview", m.preview]);
   return hashBuffer(JSON.stringify(fields));
 }
 
@@ -207,6 +208,48 @@ function save(dir, manifest) {
   }
 }
 
+function previewInputs(root, paths) {
+  const attributes = new Map();
+  for (const rel of paths) {
+    for (let folder = path.posix.dirname(rel); ; folder = path.posix.dirname(folder)) {
+      const name = path.posix.join(folder, '.gitattributes');
+      if (!paths.includes(name) && !attributes.has(name)) {
+        const file = resolveSafePath(root, name);
+        if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+          patchBytes(file);
+          attributes.set(name, fileHash(root, name));
+        }
+      }
+      if (folder === '.') break;
+    }
+  }
+  return { name: 'preview-' + crypto.randomUUID(), attributes: [...attributes] };
+}
+
+function previewFiles(dir, manifest) {
+  const { name, attributes } = manifest.preview;
+  if (!/^preview-[a-f0-9-]{36}$/.test(name)) throw new Error('预演目录无效');
+  const inputs = [...manifest.entries, ...attributes.map(([path, before]) => ({ path, before }))];
+  return inputs.map(({ path: rel, before, after }) => {
+    checkBackupPath(rel);
+    const current = fileHash(dir, name + '/' + rel);
+    if (current !== null && current !== before && current !== after) throw new Error('预演文件已变化，请保留原件');
+    return path.join(dir, name, rel);
+  });
+}
+
+function removePreview(dir, manifest) {
+  const root = path.join(dir, manifest.preview.name);
+  const folders = new Set([root]);
+  for (const file of previewFiles(dir, manifest)) {
+    if (fs.lstatSync(file, { throwIfNoEntry: false })) fs.rmSync(file);
+    for (let p = path.dirname(file); p !== root; p = path.dirname(p)) folders.add(p);
+  }
+  for (const folder of [...folders].sort((a, b) => b.length - a.length)) {
+    if (fs.lstatSync(folder, { throwIfNoEntry: false })) fs.rmdirSync(folder);
+  }
+}
+
 function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTargets, previous) {
   const createdAt = new Date().toISOString();
   const backupId = createdAt.replace(/[:.]/g, "-") + "_" + crypto.randomBytes(6).toString("hex");
@@ -216,6 +259,7 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
   entries.push(...carried);
   const manifest = { backupId, createdAt, project: cfg.id, identity: identity(cfg.root),
     kind: recoveryTargets ? "recovery" : "patch", status: "pending", entries };
+  if (!recoveryTargets) manifest.preview = previewInputs(cfg.root, paths);
   const sources = entries.map((entry, i) => {
     if (entry.before === null) return null;
     const root = i < paths.length ? cfg.root : path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId, "files");
@@ -365,14 +409,14 @@ function intact(dir, m) {
 
 export function backupPage(root, page = 1, reserve = false) {
   const records = inventory(root);
-  const { summary } = retentionPlan(records, intact, reserve);
+  const { summary } = retentionPlan(records, intact, reserve, previewFiles);
   const { pageSize } = summary;
   page = Math.max(1, Math.min(Math.trunc(Number(page)) || 1, Math.ceil(records.length / pageSize)));
   return { ...summary, page, backups: records.slice((page - 1) * pageSize, page * pageSize).map(r => r.view) };
 }
 
 export function cleanupBackups(root, revision, reserve = false) {
-  return withBackupLock(root, () => removeSelected(retentionPlan(inventory(root), intact, reserve), revision));
+  return withBackupLock(root, () => removeSelected(retentionPlan(inventory(root), intact, reserve, previewFiles), revision));
 }
 
 function requireWritable(projectCfg) {
@@ -698,31 +742,23 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
   const { backupId } = manifest;
 
   // Derive the expected bytes from the saved originals, independent of concurrent editor writes.
-  let preview, outputSizes;
+  const preview = path.join(dir, manifest.preview.name);
+  let outputSizes;
   try {
-    preview = fs.mkdtempSync(path.join(dir, "preview-"));
+    fs.mkdirSync(preview);
     for (const entry of manifest.entries) {
       if (entry.before === null) continue;
       const dest = path.join(preview, entry.path);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(path.join(dir, "files", entry.path), dest);
+      fs.copyFileSync(path.join(dir, 'files', entry.path), dest, fs.constants.COPYFILE_EXCL);
     }
-    const attributes = new Set();
-    for (const entry of manifest.entries) {
-      for (let folder = path.dirname(entry.path); ; folder = path.dirname(folder)) {
-        attributes.add(path.join(folder, ".gitattributes"));
-        if (folder === ".") break;
-      }
-    }
-    for (const rel of attributes) {
+    for (const [rel, hash] of manifest.preview.attributes) {
       const source = resolveSafePath(projectCfg.root, rel);
-      if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isFile()) continue;
       const dest = path.join(preview, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      if (!fs.existsSync(dest)) {
-        checkSpace(dir, patchBytes(source), projectCfg.root, []);
-        fs.copyFileSync(source, dest);
-      }
+      checkSpace(dir, patchBytes(source), projectCfg.root, []);
+      fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
+      if (fileHash(preview, rel) !== hash) throw new Error('预演期间 Git 属性已变化');
     }
     const context = gitContext(preview);
     const simulated = spawnSync("git", [...context, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
@@ -734,10 +770,15 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
       if (fileHash(projectCfg.root, entry.path) !== entry.before) throw new Error("预演期间文件已变化: " + entry.path);
     }
     outputSizes = touchedPaths.map(rel => [rel, patchBytes(path.join(preview, rel))]);
+    // Keep verified output hashes recoverable until every preview file is gone.
+    try {
+      save(dir, manifest);
+    } finally {
+      removePreview(dir, manifest);
+    }
+    delete manifest.preview;
   } catch (error) {
     return { ok: false, backupId, files: touchedPaths, error: markFailed(dir, manifest, error).message };
-  } finally {
-    if (preview) fs.rmSync(preview, { recursive: true, force: true });
   }
   try {
     checkSpace(dir, Buffer.byteLength(JSON.stringify(manifest, null, 2)), projectCfg.root, outputSizes);

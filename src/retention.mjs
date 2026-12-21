@@ -120,7 +120,7 @@ export function assertBackupCapacity(root, additionalBytes) {
   }
 }
 
-export function retentionPlan(records, verify, reserve = false) {
+export function retentionPlan(records, verify, reserve = false, previewFiles) {
   const latest = new Set();
   const protectedIds = new Set();
   const referenced = new Set(records.flatMap(({ manifest: m }) =>
@@ -152,7 +152,7 @@ export function retentionPlan(records, verify, reserve = false) {
     }
     // A patch cannot start until ready is durable. Recheck this initial snapshot under the writer lock.
     const initialPatch = m.kind === "patch" && m.status === "pending" && m.ready === undefined &&
-      m.entries.every(entry => entry.after === undefined);
+      (m.preview !== undefined || m.entries.every(entry => entry.after === undefined));
     // Resumed recovery copies can already carry after hashes from the previous point.
     const initialRecovery = m.kind === "recovery" && m.preparing === true &&
       (m.status === "pending" || m.status === "completed") && m.ready === undefined && !referenced.has(m.backupId);
@@ -179,11 +179,17 @@ export function retentionPlan(records, verify, reserve = false) {
     }
     if (m.retained?.length) continue;
     const owned = m.entries.filter(e => e.before !== null).map(e => path.join(dir, "files", e.path));
+    const preview = failedPreparation && m.kind === "patch" && m.preview;
+    if (preview) {
+      try { owned.push(...previewFiles(dir, m)); }
+      catch { continue; }
+    }
     owned.push(path.join(dir, "manifest.json"));
     // A failed copy or interrupted deletion can leave only a subset of the declared files.
     if (!failedPreparation && !record.deleting && owned.length !== files.size) continue;
     if (!files.isSubsetOf(new Set(owned)) || ![...files].every(file => fs.lstatSync(file).isFile())) continue;
     const expected = new Set([path.join(dir, "retained")]);
+    if (preview) expected.add(path.join(dir, preview.name));
     for (const file of owned) {
       for (let p = path.dirname(file); p !== dir; p = path.dirname(p)) expected.add(p);
     }

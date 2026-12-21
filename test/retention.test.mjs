@@ -328,7 +328,7 @@ for (const code of ['ENOSPC', 'EDQUOT']) {
       if (path.basename(dest) === 'manifest.json') {
         const m = JSON.parse(fs.readFileSync(src));
         writes.push([m.status, m.ready]);
-        if (writes.length > 1) throw Object.assign(new Error('disk full'), { code });
+        if (m.ready || m.status === 'failed') throw Object.assign(new Error('disk full'), { code });
       }
       return rename(src, dest);
     });
@@ -336,7 +336,7 @@ for (const code of ['ENOSPC', 'EDQUOT']) {
     fault.mock.restore();
     assert.equal(result.ok, false);
     assert.match(result.error, new RegExp(code));
-    assert.deepEqual(writes, [['pending', undefined], ['pending', true], ['failed', undefined]]);
+    assert.deepEqual(writes, [['pending', undefined], ['pending', undefined], ['pending', true], ['failed', undefined]]);
     const dir = path.join(path.dirname(dirs[0]), result.backupId);
     const initial = JSON.parse(fs.readFileSync(manifest(dir)));
     assert.equal(initial.status, 'pending');
@@ -709,3 +709,131 @@ for (const receipt of ['valid', 'missing', 'damaged', 'replaced']) {
     assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
   });
 }
+
+const previewPatch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n';
+
+for (const stage of ['copyFileSync', 'rmSync']) test(`preview crash during ${stage} leaves a reclaimable preparation`, t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { applyPatch } from './src/patch.mjs';
+    const stage = '${stage}';
+    const original = fs[stage];
+    fs[stage] = (...args) => {
+      if (stage === 'rmSync' && args[0].includes('preview-')) process.exit(77);
+      const result = original(...args);
+      if (stage === 'copyFileSync' && args[1].includes('preview-')) process.exit(77);
+      return result;
+    };
+    applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] });
+  `, f.base, JSON.stringify(f.cfg), previewPatch], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  // Follow the existing crash recovery procedure only after the child has exited.
+  fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
+});
+
+function failPreviewRemoval(t, f) {
+  const remove = fs.rmSync;
+  let preview;
+  const fault = t.mock.method(fs, 'rmSync', (name, ...args) => {
+    if (String(name).includes('preview-')) {
+      preview = String(name).split(path.sep).slice(0, String(name).split(path.sep).findIndex(part => part.startsWith('preview-')) + 1).join(path.sep);
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    }
+    return remove(name, ...args);
+  });
+  try {
+    const result = applyPatch(f.base, f.cfg, { patch: previewPatch });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /EACCES/);
+  } catch (error) { if (error.code !== 'EACCES') throw error; }
+  finally { fault.mock.restore(); }
+  assert.ok(preview);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  return preview;
+}
+
+test('preview removal EACCES is retryable with Git attributes', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  fs.writeFileSync(path.join(f.cfg.root, '.gitattributes'), 'a -text\n');
+  const preview = failPreviewRemoval(t, f);
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(fs.existsSync(preview), false);
+  assert.equal(backupPage(f.base).total, 1);
+  assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
+});
+
+test('200 interrupted previews release quota and allow the next patch', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const preview = failPreviewRemoval(t, f);
+  const dir = path.dirname(preview);
+  const parent = path.dirname(dir);
+  const m = JSON.parse(fs.readFileSync(f.manifest(dir)));
+  const saved = path.join(f.base, 'original');
+  fs.renameSync(f.dirs[0], saved);
+  for (let i = 1; i < 200; i++) {
+    m.backupId = m.createdAt.replace(/[:.]/g, '-') + '_' + i.toString(16).padStart(12, '0');
+    m.entryDigest = crypto.hash('sha256', JSON.stringify([m.project, m.backupId, m.kind, m.identity, m.entries, ['preview', m.preview]]));
+    const copy = path.join(parent, m.backupId);
+    fs.cpSync(dir, copy, { recursive: true });
+    fs.writeFileSync(f.manifest(copy), JSON.stringify(m));
+  }
+  const apply = () => applyPatch(f.base, f.cfg, { patch: previewPatch });
+  assert.throws(apply, /200/);
+  const page = backupPage(f.base);
+  assert.equal(page.total, 200);
+  assert.equal(page.eligible, 200);
+  assert.equal(page.eligibleBytes, page.bytes);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 200);
+  assert.equal(backupPage(f.base).bytes, 0);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  fs.renameSync(saved, f.dirs[0]);
+  assert.ok(apply().ok);
+});
+
+test('preview ownership excludes added and replaced files and forged preview directories', t => {
+  const f = fixture(t, 1);
+  const preview = failPreviewRemoval(t, f);
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  const forged = path.join(path.dirname(preview), 'preview-' + crypto.randomUUID());
+  fs.mkdirSync(forged);
+  const files = [path.join(forged, 'a'), path.join(preview, 'unknown'), path.join(preview, 'a')];
+  for (const file of files) fs.writeFileSync(file, 'keep');
+  assert.throws(() => cleanupBackups(f.base, page.revision));
+  for (const reserve of [false, true]) {
+    const next = backupPage(f.base, 1, reserve);
+    assert.equal(next.eligible, 0);
+    assert.equal(cleanupBackups(f.base, next.revision, reserve).removed, 0);
+    for (const file of files) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+  }
+});
+
+test('preview snapshot ENOSPC after the initial manifest still permits cleanup', t => {
+  const f = fixture(t, 1);
+  const rename = fs.renameSync;
+  let writes = 0;
+  const fault = t.mock.method(fs, 'renameSync', (src, dest) => {
+    if (path.basename(dest) === 'manifest.json' && ++writes > 1) {
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    }
+    return rename(src, dest);
+  });
+  const result = applyPatch(f.base, f.cfg, { patch: previewPatch });
+  fault.mock.restore();
+  assert.equal(result.ok, false);
+  assert.equal(writes, 3);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
+  assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
+});
