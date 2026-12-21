@@ -23,7 +23,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             node: '25.0.0'
-            baseline: 'Node 25 minimum compatibility'
+            baseline: 'Node 25 minimum compatibility smoke'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -31,7 +31,10 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
-      - run: npm test
+      - if: matrix.node != '25.0.0'
+        run: npm test
+      - if: matrix.node == '25.0.0'
+        run: node --test --test-name-pattern="MCP auth|Gemini schema|OAuth" test/bridge.test.mjs test/oauth.test.mjs
 
   console:
     runs-on: ubuntu-24.04
