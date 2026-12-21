@@ -190,6 +190,14 @@ test("rollback: failed recovery copy stops writes, interrupted restore records p
   assert.deepEqual(listBackups(base).find(m => m.backupId === id).remaining, ["old", "new"]);
   assert.equal(read("a"), "A\n");
   assert.equal(read("new"), "added\n");
+  const recoveryPath = path.join(base, ".bridge-backup", "demo", result.recoveryId, "manifest.json");
+  const saved = fs.readFileSync(recoveryPath, "utf8");
+  const damaged = JSON.parse(saved);
+  damaged.entries = damaged.entries.filter(e => e.path !== "a");
+  fs.writeFileSync(recoveryPath, JSON.stringify(damaged));
+  assert.throws(() => rollback());
+  assert.equal(fs.existsSync(file("old")), false);
+  fs.writeFileSync(recoveryPath, saved);
   const retry = rollback();
   assert.equal(retry.ok, true);
   assert.equal(retry.recoveryId, result.recoveryId);
@@ -301,6 +309,21 @@ test("rollback: unprefixed blank context preserves the following creation", t =>
   assert.equal(fs.existsSync(file("two")), true);
   assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
   assert.equal(fs.existsSync(file("two")), false);
+});
+
+test("rollback: metadata-only empty file participates in conflict detection and restore", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  const patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" +
+    "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(read("empty"), "");
+  fs.writeFileSync(file("empty"), "manual");
+  const blocked = rollbackBackup(base, cfg, applied.backupId);
+  assert.equal(blocked.ok, false);
+  assert.equal(read("a"), "C\n");
+  assert.equal(rollbackBackup(base, cfg, applied.backupId, blocked.confirmation).ok, true);
+  assert.equal(fs.existsSync(file("empty")), false);
 });
 
 function initTempGitRepo(dir, { largeFile = false } = {}) {

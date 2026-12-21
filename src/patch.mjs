@@ -294,6 +294,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     const priorDir = path.join(getBackupRoot(bridgeRoot, cfg.id), id);
     previous = load(priorDir, cfg.id, id);
     if (previous.kind !== "recovery" || previous.status !== "completed" || previous.identity !== m.identity ||
+        [...m.progress.processed, ...m.progress.remaining].some(rel => !previous.entries.some(e => e.path === rel)) ||
         previous.entries.some(e => !plan.some(p => p.path === e.path && p.target === e.after) ||
           (e.before !== null && fileHash(priorDir, "files/" + e.path) !== e.before))) {
       throw new Error("上次恢复点不完整，已停止还原");
@@ -367,7 +368,25 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   if (/^(?:new file mode|new mode) 120000\r?$/m.test(patch)) {
     throw new Error("无法为符号链接创建可还原的补丁备份");
   }
+  if (/^(?:rename from|rename to|copy from|copy to|old mode) /m.test(patch)) {
+    throw new Error("请将重命名、复制或权限变更拆成普通文件内容补丁");
+  }
   const touchedPaths = parsePatchPaths(patch);
+  // Git also reports metadata-only additions and deletions with no unified headers.
+  const stats = spawnSync("git", ["apply", "--numstat", "-z", "-"], {
+    cwd: projectCfg.root, input: patch, encoding: "utf8"
+  });
+  if (stats.status !== 0) return { ok: false, dryRun, files: touchedPaths, error: stats.stderr || "git apply --numstat failed" };
+  const key = rel => process.platform === "win32" ? rel.toLowerCase() : rel;
+  const seen = new Set(touchedPaths.map(key));
+  for (const record of stats.stdout.split("\0")) {
+    if (!record) continue;
+    const rel = record.replace(/^[^\t]+\t[^\t]+\t/, "");
+    if (!seen.has(key(rel))) {
+      touchedPaths.push(rel);
+      seen.add(key(rel));
+    }
+  }
   if (touchedPaths.length === 0) {
     throw new Error("Could not parse any target file paths from unified diff patch.");
   }
