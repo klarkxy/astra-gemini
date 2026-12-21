@@ -119,6 +119,19 @@ test("exec_verify reserves space for middle diagnostics before sampling large ed
   }
 });
 
+test("exec_verify preserves complete array endpoints with two large fields per row at 128 bytes", async t => {
+  const script = `const big = "中".repeat(500);
+    return Array.from({ length: 100 }, (_, i) => ({ a: big, id: "ID-" + i, path: '目录/"' + i, b: big }));`;
+  const out = await verify(t, script, 128);
+  assert.equal(out.truncated, true);
+  const rows = JSON.parse(out.result);
+  assert.equal(rows[0].id, "ID-0");
+  assert.equal(rows[0].path, '目录/"0');
+  assert.equal(rows.at(-1).id, "ID-99");
+  assert.equal(rows.at(-1).path, '目录/"99');
+  assert.equal((await verify(t, script, 128)).result, out.result);
+});
+
 test("exec_verify skips an oversized middle ID to retain a short path", async t => {
   const out = await verify(t, 'return { a: 1, b: 2, id: "x".repeat(500), path: "src/a", c: 3, d: 4 }', 40);
   assert.equal(out.truncated, true);

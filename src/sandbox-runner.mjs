@@ -11,7 +11,39 @@ function sample(value, limit, depth = 0) {
   if (Array.isArray(value)) {
     const items = edges.map(key => sample(value[key], limit, depth + 1));
     if (keys.length > 4) items.splice(2, 0, "…");
-    return items;
+    if (jsonBytes(JSON.stringify(items)) <= limit) return items;
+
+    // Reserve both endpoints before spending the shared JSON budget on other fields.
+    const ends = items.length === 1 ? items : [items[0], items.at(-1)];
+    const rows = ends.map(() => Object.create(null));
+    const kept = [...rows];
+    const fits = () => jsonBytes(JSON.stringify(kept)) <= limit;
+    function addField(index, key) {
+      rows[index][key] = ends[index][key];
+      if (!fits()) delete rows[index][key];
+    }
+    for (const key of ["id", "path", "url", "file"]) {
+      ends.forEach((row, index) => {
+        if (row && Object.hasOwn(row, key)) addField(index, key);
+      });
+    }
+    if (!rows.some(row => Object.keys(row).length)) return items;
+    if (items.length > 2) {
+      kept.splice(1, 0, "…");
+      if (!fits()) kept.splice(1, 1);
+    }
+    ends.forEach((row, index) => {
+      if (row && typeof row === "object" && !Array.isArray(row)) {
+        for (const key of Object.keys(row)) {
+          if (!Object.hasOwn(rows[index], key)) addField(index, key);
+        }
+      } else {
+        const position = index ? kept.length - 1 : 0;
+        kept[position] = row;
+        if (!fits()) kept[position] = rows[index];
+      }
+    });
+    return kept;
   }
   const kept = Object.create(null);
   function tryKeep(key, item) {
