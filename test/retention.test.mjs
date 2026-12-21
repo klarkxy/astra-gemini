@@ -1,3 +1,4 @@
+import { assertBackupCapacity } from '../src/retention.mjs';
 import { createBridgeServer } from '../src/server.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -112,6 +113,12 @@ test('admin preview and cleanup fail closed on live configuration corruption and
   const url = 'http://127.0.0.1:' + server.address().port + '/api/backups';
   const preview = await (await fetch(url)).json();
   assert.equal(preview.total, 2);
+  const extended = await (await fetch(url + '?reserve=1')).json();
+  assert.notEqual(extended.revision, preview.revision);
+  const stale = await fetch(url + '/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ revision: preview.revision, reserve: true }) });
+  assert.equal(stale.status, 400);
+  assert.ok(dirs.every(d => fs.existsSync(d)));
   const clean = () => fetch(url + '/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: preview.revision }) });
   for (const name of ['settings.json', 'projects.json']) {
     const file = path.join(base, name);
@@ -154,6 +161,8 @@ test('a missing latest payload never displaces the previous usable backup', t =>
   fs.unlinkSync(path.join(dirs[0], 'files', 'a'));
   const preview = backupPage(base);
   assert.ok(preview.blocked);
+  assert.equal(preview.blockedReason, 'payload');
+  assert.equal(preview.backups[0].status, 'payload_missing');
   assert.throws(() => cleanupBackups(base, preview.revision));
   assert.equal(fs.readFileSync(path.join(dirs[1], 'files', 'a'), 'utf8'), 'A\n');
 });
@@ -223,4 +232,81 @@ test('failed preparations never replace a completed point or a ready interrupted
   assert.deepEqual(dirs.map(d => fs.existsSync(d)), [false, true, true, true]);
   assert.ok(backupPage(base).backups.some(b => b.recoverable));
   assert.equal(fs.readFileSync(path.join(dirs[3], 'files', 'a'), 'utf8'), 'A\n');
+});
+
+test('persistent ENOSPC on the first manifest leaves only recoverable preparation state', t => {
+  const { base, cfg, dirs, file } = fixture(t, 2);
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n';
+  const write = fs.writeFileSync;
+  const fault = t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    if (String(target).endsWith('.tmp')) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return write(target, ...args);
+  });
+  assert.throws(() => applyPatch(base, cfg, { patch }), /ENOSPC/);
+  fault.mock.restore();
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+  const page = backupPage(base);
+  assert.equal(page.blocked, false);
+  assert.ok(page.eligible > 0);
+  cleanupBackups(base, page.revision);
+  assert.deepEqual(fs.readdirSync(path.dirname(dirs[0])), [path.basename(dirs[0])]);
+  assert.ok(applyPatch(base, cfg, { patch }).ok);
+});
+
+test('960 MiB has a cleanup candidate before a 64 MiB write plus metadata', t => {
+  const { base, dirs } = fixture(t, 3);
+  t.mock.restoreAll();
+  const current = backupPage(base).bytes;
+  const stat = fs.lstatSync;
+  const large = path.join(dirs[2], 'files', 'a');
+  t.mock.method(fs, 'lstatSync', (name, ...args) => {
+    const info = stat(name, ...args);
+    if (name === large && info) info.size += 960 * 1024 ** 2 - current;
+    return info;
+  });
+  const page = backupPage(base);
+  const nextWrite = 64 * 1024 ** 2 + 1024;
+  assert.throws(() => assertBackupCapacity(base, nextWrite), /1 GiB/);
+  assert.equal(page.bytes, 960 * 1024 ** 2);
+  assert.equal(page.eligible, 1);
+  assert.equal(cleanupBackups(base, page.revision).removed, 1);
+  assert.doesNotThrow(() => assertBackupCapacity(base, nextWrite));
+  assert.ok(fs.existsSync(dirs[0]));
+});
+
+test('reserve preview needs separate confirmation and protects the last point', t => {
+  const { base, dirs } = fixture(t, 3);
+  t.mock.restoreAll();
+  const normal = backupPage(base);
+  assert.equal(normal.eligible, 0);
+  const reserve = backupPage(base, 1, true);
+  assert.equal(reserve.eligible, 2);
+  assert.throws(() => cleanupBackups(base, normal.revision, true));
+  assert.equal(cleanupBackups(base, reserve.revision, true).removed, 2);
+  assert.deepEqual(dirs.map(dir => fs.existsSync(dir)), [true, false, false]);
+});
+
+test('staged manifest can be reclaimed after publication fails but unexpected payloads are protected', t => {
+  const { base, cfg, dirs } = fixture(t, 1);
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n';
+  const rename = fs.renameSync;
+  let staged;
+  const fault = t.mock.method(fs, 'renameSync', (src, dest) => {
+    if (path.basename(src).startsWith('.preparing-')) {
+      staged = src;
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    }
+    return rename(src, dest);
+  });
+  assert.throws(() => applyPatch(base, cfg, { patch }), /ENOSPC/);
+  fault.mock.restore();
+  const preview = backupPage(base);
+  assert.equal(preview.eligible, 1);
+  const unknown = path.join(staged, 'unknown');
+  fs.writeFileSync(unknown, 'keep');
+  assert.throws(() => cleanupBackups(base, preview.revision));
+  assert.equal(fs.readFileSync(unknown, 'utf8'), 'keep');
+  fs.unlinkSync(unknown);
+  assert.equal(cleanupBackups(base, backupPage(base).revision).removed, 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(dirs[0])), [path.basename(dirs[0])]);
 });

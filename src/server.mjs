@@ -984,14 +984,14 @@ export function createBridgeServer(options = {}) {
         }
 
         if (req.method === "GET" && url.pathname === "/api/backups") {
-          sendJson(req, res, 200, { ok: true, ...backupPage(bridgeRoot, url.searchParams.get("page")) });
+          sendJson(req, res, 200, { ok: true, ...backupPage(bridgeRoot, url.searchParams.get("page"), url.searchParams.get("reserve") === "1") });
           return;
         }
 
         if (req.method === "POST" && url.pathname === "/api/backups/cleanup") {
           const body = JSON.parse(await readBody(req));
           checkConfiguration();
-          sendJson(req, res, 200, { ok: true, ...cleanupBackups(bridgeRoot, body.revision) });
+          sendJson(req, res, 200, { ok: true, ...cleanupBackups(bridgeRoot, body.revision, body.reserve === true) });
           return;
         }
 

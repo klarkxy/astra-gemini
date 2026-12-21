@@ -39,7 +39,8 @@ export function* backupDirectories(root, filter) {
       const dir = path.join(parent, backupId);
       if (!fs.lstatSync(dir).isDirectory()) continue;
       const deleting = backupId.startsWith(cleanupPrefix) && backupName.test(backupId.slice(cleanupPrefix.length));
-      yield { project, backupId: deleting ? backupId.slice(cleanupPrefix.length) : backupId, dir, deleting };
+      const preparing = backupId.startsWith('.preparing-') && backupName.test(backupId.slice('.preparing-'.length));
+      yield { project, backupId: deleting || preparing ? backupId.slice(backupId.indexOf('-') + 1) : backupId, dir, deleting, preparing };
     }
   }
 }
@@ -69,14 +70,14 @@ export function assertBackupCapacity(root, additionalBytes) {
     count++;
   }
   if (bytes > maxBytes || count > maxCount) {
-    throw new Error("备份将超过 200 份或 1 GiB，请先在备份页检查并确认清理，或离线归档旧备份");
+    throw new Error("备份将超过 200 份或 1 GiB，请在备份页确认清理，必要时清理受保护记录以外的近期历史，或离线归档旧备份");
   }
 }
 
-export function retentionPlan(records, verify) {
+export function retentionPlan(records, verify, reserve = false) {
   const latest = new Set();
   const protectedIds = new Set();
-  let blocked = false;
+  let blockedReason = null;
   let bytes = 0;
   for (const record of records) {
     const { dir, manifest: m } = record;
@@ -89,7 +90,12 @@ export function retentionPlan(records, verify) {
       record.folders = [];
       continue;
     }
-    if (!m) { blocked = true; continue; }
+    if (!m) { blockedReason = "manifest"; continue; }
+    if (record.preparing && !folders.size && files.size === 1 && files.has(path.join(dir, 'manifest.json'))) {
+      record.owned = [...files];
+      record.folders = [];
+      continue;
+    }
     const failedPreparation = m.status === "failed" && (m.ready === undefined || m.ready === false) &&
       m.progress === undefined && m.moving === undefined && !m.recoveryId && !m.retained?.length;
     if (m.progress || m.moving || (m.status !== "completed" && !failedPreparation)) {
@@ -98,12 +104,16 @@ export function retentionPlan(records, verify) {
     }
     if (!backupName.test(m.backupId) ||
         !m.backupId.startsWith(m.createdAt.replace(/[:.]/g, "-") + "_") || !Number.isFinite(Date.parse(m.createdAt))) {
-      blocked = true;
+      blockedReason = "manifest";
       continue;
     }
     const key = JSON.stringify([m.project, m.identity]);
     if (!record.deleting && !failedPreparation && !latest.has(key)) {
-      if (!verify(dir, m)) { blocked = true; continue; }
+      if (!verify(dir, m)) {
+        record.view.status = "payload_missing";
+        blockedReason ??= "payload";
+        continue;
+      }
       latest.add(key);
       continue;
     }
@@ -123,6 +133,7 @@ export function retentionPlan(records, verify) {
       record.folders = [...folders].sort((a, b) => b.length - a.length);
     }
   }
+  const blocked = blockedReason !== null;
   const selected = [];
   let eligibleBytes = 0;
   const cutoff = Date.now() - maxAge;
@@ -131,12 +142,15 @@ export function retentionPlan(records, verify) {
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
     if (!record.owned || protectedIds.has(record.view.backupId)) continue;
-    if (!record.deleting && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount && bytes - eligibleBytes <= maxBytes - 64 * 1024 ** 2) continue;
+    if (!reserve && !record.deleting && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
+        bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
     selected.push(record);
     eligibleBytes += record.bytes;
   }
-  const revision = crypto.hash("sha256", JSON.stringify([records.map(r => [r.view.project, r.view.backupId, r.deleting, r.manifest, r.bytes]), selected.map(r => r.view.backupId)]));
-  return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, pageSize } };
+  const revision = crypto.hash("sha256", JSON.stringify([reserve,
+    records.map(r => [r.view.project, r.view.backupId, r.deleting, r.preparing, r.manifest, r.bytes]),
+    selected.map(r => [r.view.project, r.view.backupId])]));
+  return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, blockedReason, pageSize } };
 }
 
 export function removeSelected({ selected, summary }, revision) {

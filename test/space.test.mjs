@@ -34,6 +34,45 @@ function separateVolumes(t, root, free) {
   return t.mock.method(fs, "statfsSync", folder => ({ bsize: 1, bavail: free(folder === root) }));
 }
 
+test("patch and rollback can back up read-only files", t => {
+  const f = fixture(t);
+  fs.chmodSync(f.file("a"), 0o444);
+  const applied = f.apply();
+  assert.equal(applied.ok, true, applied.error);
+  assert.deepEqual(f.contents(), ["new\n", "new\n"]);
+  fs.chmodSync(f.file("b"), 0o444);
+  const result = f.rollback(applied.backupId);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(f.contents(), ["old\n", "old\n"]);
+});
+
+test("rollback confirms oversized edits and saves a complete recovery point", t => {
+  const f = fixture(t);
+  const { backupId } = f.apply();
+  fs.truncateSync(f.file("b"), reserve);
+  fs.appendFileSync(f.file("b"), "x");
+  const blocked = f.rollback(backupId);
+  assert.deepEqual(blocked.conflicts.map(e => e.path), ["b"]);
+  assert.equal(listBackups(f.base).length, 1);
+  const space = t.mock.method(fs, "statfsSync", () => ({ bsize: 1, bavail: 2 * reserve - 1 }));
+  assert.throws(() => f.rollback(backupId, blocked.confirmation), /备份目录.*空间不足/);
+  assert.equal(fs.statSync(f.file("b")).size, reserve + 1);
+  space.mock.restore();
+  const result = f.rollback(backupId, blocked.confirmation);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(f.contents(), ["old\n", "old\n"]);
+  assert.equal(f.rollback(result.recoveryId).ok, true);
+  assert.equal(fs.statSync(f.file("b")).size, reserve + 1);
+  const fd = fs.openSync(f.file("b"), "r");
+  try {
+    const tail = Buffer.alloc(1);
+    fs.readSync(fd, tail, 0, 1, reserve);
+    assert.equal(tail.toString(), "x");
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
 test("patch refuses oversized originals before backup", t => {
   const f = fixture(t);
   fs.truncateSync(f.file("b"), reserve + 1);
@@ -74,14 +113,18 @@ test("patch and rollback reserve room for all files on the project volume", t =>
 
 test("backup flush failure prevents patch and recovery writes", t => {
   const f = fixture(t);
+  fs.chmodSync(f.file("a"), 0o444);
   const fault = t.mock.method(fs, "fsyncSync", () => { throw full(); });
   assert.throws(f.apply, /ENOSPC/);
+  assert.equal(fs.statSync(f.file("a")).mode & 0o200, 0);
   assert.deepEqual(f.contents(), ["old\n", "old\n"]);
   fault.mock.restore();
   const applied = f.apply();
   assert.equal(applied.ok, true, applied.error);
   t.mock.method(fs, "fsyncSync", () => { throw full(); });
+  fs.chmodSync(f.file("a"), 0o444);
   assert.throws(() => f.rollback(applied.backupId), /ENOSPC/);
+  assert.equal(fs.statSync(f.file("a")).mode & 0o200, 0);
   assert.deepEqual(f.contents(), ["new\n", "new\n"]);
   assert.equal(listBackups(f.base).find(m => m.backupId === applied.backupId).status, "completed");
 });

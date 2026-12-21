@@ -10,7 +10,11 @@ const FILE_LIMIT = 64 * 1024 * 1024;
 const SPACE_RESERVE = 64 * 1024 * 1024;
 
 function fileBytes(file) {
-  const size = fs.lstatSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  return fs.lstatSync(file, { throwIfNoEntry: false })?.size ?? 0;
+}
+
+function patchBytes(file) {
+  const size = fileBytes(file);
   if (size > FILE_LIMIT) throw new Error("单文件超过 64 MiB，请拆分后重试: " + path.basename(file));
   return size;
 }
@@ -162,8 +166,22 @@ function fileHash(root, rel) {
       throw new Error("路径类型已改变或包含链接: " + rel);
     }
   }
-  fileBytes(abs);
-  return fs.lstatSync(abs, { throwIfNoEntry: false }) ? hashBuffer(fs.readFileSync(abs)) : null;
+  return fs.lstatSync(abs, { throwIfNoEntry: false }) ? hashFileContents(abs) : null;
+}
+
+function hashFileContents(file) {
+  const chunkSize = 256 * 1024;
+  if (fileBytes(file) <= chunkSize) return hashBuffer(fs.readFileSync(file));
+  const hash = crypto.createHash("sha256");
+  const chunk = Buffer.allocUnsafe(chunkSize);
+  const fd = fs.openSync(file, "r");
+  try {
+    let count;
+    while ((count = fs.readSync(fd, chunk)) > 0) hash.update(chunk.subarray(0, count));
+    return hash.digest("hex");
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function checkBackupPath(rel) {
@@ -201,7 +219,8 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
     const root = i < paths.length ? cfg.root : path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId, "files");
     return resolveSafePath(root, entry.path);
   });
-  const originals = sources.reduce((sum, file) => sum + (file ? fileBytes(file) : 0), 0);
+  const measure = recoveryTargets ? fileBytes : patchBytes;
+  const originals = sources.reduce((sum, file) => sum + (file ? measure(file) : 0), 0);
   // Reserve a full digest for each patch result until the preview supplies the actual hashes.
   const digest = "0".repeat(64);
   const estimate = { ...manifest, status: "completed", entryDigest: digest,
@@ -213,19 +232,34 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
     ? sources.slice(0, paths.length).reduce((sum, file) => sum + (file ? fileBytes(file) : 0), 0) : 0;
   assertBackupCapacity(bridgeRoot, originals + metadata + retainedBytes + (recoveryTargets ? extraBytes : 0));
   checkSpace(dir, originals + 2 * metadata + extraBytes, cfg.root, writes);
+  // Publish the directory only once the first manifest is durable.
+  const staging = path.join(path.dirname(dir), '.preparing-' + backupId);
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    save(dir, manifest);
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.mkdirSync(staging);
+    save(staging, manifest);
+    fs.renameSync(staging, dir);
+  } catch (error) {
+    throw storageError(error);
+  }
+  try {
     for (const [i, entry] of entries.entries()) {
       if (entry.before !== null) {
         const dest = path.join(dir, "files", entry.path);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(sources[i], dest, fs.constants.COPYFILE_EXCL);
-        const fd = fs.openSync(dest, "r+");
+        const mode = fs.statSync(dest).mode & 0o777;
+        const readOnly = !(mode & 0o200);
+        if (readOnly) fs.chmodSync(dest, mode | 0o200);
         try {
-          fs.fsyncSync(fd);
+          const fd = fs.openSync(dest, "r+");
+          try {
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
         } finally {
-          fs.closeSync(fd);
+          if (readOnly) fs.chmodSync(dest, mode);
         }
         if (fileHash(dir, "files/" + entry.path) !== entry.before) throw new Error("备份期间文件已变化");
       }
@@ -292,10 +326,14 @@ function inventory(root, filter) {
   for (const entry of backupDirectories(root, filter)) {
     const { dir, project, backupId } = entry;
     try {
-      if (entry.deleting) {
+      if (entry.deleting || entry.preparing) {
         const view = { project, backupId, createdAt: "", status: "failed", kind: "patch", files: [] };
         const manifest = fs.readdirSync(dir).length ? load(dir, project, backupId, true) : null;
-        records.push({ dir, deleting: true, manifest, view });
+        if (entry.preparing && manifest && (manifest.status !== 'pending' || manifest.ready !== undefined ||
+            manifest.progress || manifest.moving || manifest.retained || manifest.recoveryId || fs.readdirSync(dir).length !== 1)) {
+          throw new Error('准备目录状态异常');
+        }
+        records.push({ dir, deleting: true, preparing: entry.preparing, manifest, view });
         continue;
       }
       const m = load(dir, project, backupId, true);
@@ -321,16 +359,16 @@ function intact(dir, m) {
   catch { return false; }
 }
 
-export function backupPage(root, page = 1) {
+export function backupPage(root, page = 1, reserve = false) {
   const records = inventory(root);
-  const { summary } = retentionPlan(records, intact);
+  const { summary } = retentionPlan(records, intact, reserve);
   const { pageSize } = summary;
   page = Math.max(1, Math.min(Math.trunc(Number(page)) || 1, Math.ceil(records.length / pageSize)));
   return { ...summary, page, backups: records.slice((page - 1) * pageSize, page * pageSize).map(r => r.view) };
 }
 
-export function cleanupBackups(root, revision) {
-  return withBackupLock(root, () => removeSelected(retentionPlan(inventory(root), intact), revision));
+export function cleanupBackups(root, revision, reserve = false) {
+  return withBackupLock(root, () => removeSelected(retentionPlan(inventory(root), intact, reserve), revision));
 }
 
 function requireWritable(projectCfg) {
@@ -476,7 +514,7 @@ function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
       try {
         if (e.target !== null) {
           fs.copyFileSync(path.join(dir, "files", e.path), temp, fs.constants.COPYFILE_EXCL);
-          if (hashBuffer(fs.readFileSync(temp)) !== e.target) throw new Error("底稿已变化: " + e.path);
+          if (hashFileContents(temp) !== e.target) throw new Error("底稿已变化: " + e.path);
         }
         if (e.current !== null) {
           fs.renameSync(dest, displaced);
@@ -485,7 +523,7 @@ function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
           m.retained = [...(m.retained || []), record];
           save(recoveryDir, recovery);
           save(dir, m);
-          if (!fs.lstatSync(displaced).isFile() || hashBuffer(fs.readFileSync(displaced)) !== e.current) {
+          if (!fs.lstatSync(displaced).isFile() || hashFileContents(displaced) !== e.current) {
             throw new Error("还原期间文件已变化: " + e.path);
           }
         }
@@ -514,7 +552,7 @@ function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
       processed.push(e.path);
       m.progress = progress();
       save(dir, m);
-      if (moved && hashBuffer(fs.readFileSync(displaced)) !== e.current) {
+      if (moved && hashFileContents(displaced) !== e.current) {
         throw new Error("检测到并发保存，最新编辑保留在: " + m.retained.at(-1).location);
       }
     }
@@ -588,7 +626,7 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
     }
   }
 
-  const writes = touchedPaths.map(rel => [rel, fileBytes(resolveSafePath(projectCfg.root, rel))]);
+  const writes = touchedPaths.map(rel => [rel, patchBytes(resolveSafePath(projectCfg.root, rel))]);
   const expectedMap = normalizeExpectedHashes(expectedHashes);
   if (expectedMap) {
     for (const [rawRel, expHash] of Object.entries(expectedMap)) {
@@ -614,7 +652,7 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
           error: `Optimistic lock failed: "${rel}" was deleted or moved on disk.`
         };
       }
-      fileBytes(abs);
+      patchBytes(abs);
       const buf = fs.readFileSync(abs);
       const expStr = String(expHash).trim().toLowerCase();
       const actual = expStr.length === 32 ? hashBuffer(buf, "md5") : hashBuffer(buf, "sha256");
@@ -674,7 +712,7 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
       const dest = path.join(preview, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       if (!fs.existsSync(dest)) {
-        checkSpace(dir, fileBytes(source), projectCfg.root, []);
+        checkSpace(dir, patchBytes(source), projectCfg.root, []);
         fs.copyFileSync(source, dest);
       }
     }
@@ -687,7 +725,7 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
       entry.after = fileHash(preview, entry.path);
       if (fileHash(projectCfg.root, entry.path) !== entry.before) throw new Error("预演期间文件已变化: " + entry.path);
     }
-    outputSizes = touchedPaths.map(rel => [rel, fileBytes(path.join(preview, rel))]);
+    outputSizes = touchedPaths.map(rel => [rel, patchBytes(path.join(preview, rel))]);
   } catch (error) {
     return { ok: false, backupId, files: touchedPaths, error: markFailed(dir, manifest, error).message };
   } finally {
