@@ -93,8 +93,22 @@ test("rollback: the returned recovery ID selects this edit among similar recover
   assert.equal(points.length, 2);
   assert.deepEqual(points[0].files, points[1].files);
   assert.notEqual(first.recoveryId, second.recoveryId);
-  assert.equal(rollbackBackup(base, cfg, second.recoveryId).ok, true);
+  const source = listBackups(base).find(b => b.kind === "patch");
+  assert.equal(source.recoveryId, second.recoveryId);
+  assert.equal(source.remaining, undefined);
+  assert.equal(rollbackBackup(base, cfg, source.recoveryId).ok, true);
   assert.equal(read("a"), "later edit");
+});
+
+test("rollback: Windows case variants share one backup entry", { skip: process.platform !== "win32" }, t => {
+  const { base, cfg, read } = rollbackFixture(t);
+  const patch = "--- a/a\n+++ b/A\n@@ -1 +1 @@\n-B\n+C\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(read("a"), "C\n");
+  assert.deepEqual(applied.files, ["a"]);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(read("a"), "B\n");
 });
 
 test("rollback: reject alias reuse, moved and replaced directories", t => {

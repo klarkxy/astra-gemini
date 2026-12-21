@@ -80,7 +80,7 @@ export function normalizeExpectedHashes(input) {
 }
 
 export function parsePatchPaths(patchText) {
-  const paths = new Set();
+  const paths = new Map();
   const lines = patchText.split(/\r?\n/);
   for (const line of lines) {
     if (line.startsWith("--- ") || line.startsWith("+++ ")) {
@@ -91,10 +91,14 @@ export function parsePatchPaths(patchText) {
       if (raw.startsWith("a/") || raw.startsWith("b/")) {
         raw = raw.slice(2);
       }
-      if (raw) paths.add(raw);
+      if (raw) {
+        const rel = normalizeRelPath(raw);
+        const key = process.platform === "win32" ? rel.toLowerCase() : rel;
+        if (!paths.has(key)) paths.set(key, rel);
+      }
     }
   }
-  return Array.from(paths);
+  return Array.from(paths.values());
 }
 
 function getBackupRoot(bridgeRoot, projectId) {
@@ -182,6 +186,9 @@ function load(dir, project, backupId) {
     }
   }
   if (m.status === undefined) return { ...m, progress: undefined, status: "legacy", kind: "patch" };
+  if (m.recoveryId !== undefined && (typeof m.recoveryId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(m.recoveryId))) {
+    throw new Error("恢复点编号无效");
+  }
   if (m.progress !== undefined) {
     const { processed, remaining, recoveryId } = m.progress;
     if (!Array.isArray(processed) || !Array.isArray(remaining) || typeof recoveryId !== "string" ||
@@ -207,7 +214,7 @@ export function listBackups(bridgeRoot, projectId = null) {
         const m = load(dir, project, backupId);
         results.push({ project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind,
           files: m.entries.map(e => e.path), processed: m.progress?.processed,
-          remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId });
+          remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId ?? m.recoveryId });
       } catch {
         results.push({ project, backupId, createdAt: "", status: "corrupt", kind: "patch", files: [] });
       }
@@ -272,6 +279,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       m.progress = progress();
       save(dir, m);
     }
+    m.recoveryId = recoveryId;
     delete m.progress;
     save(dir, m);
     return { ok: true, backupId, restored, removed, recoveryId };
