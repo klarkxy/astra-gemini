@@ -26,6 +26,9 @@ export function resolveDataRoot({ root, env = process.env, programRoot = program
 }
 
 function readRecord(root) {
+  if (/\.incomplete-[a-z0-9]{6}$/i.test(path.basename(root))) {
+    throw new Error("备份未完成，请从原目录重试或选择已验证的正式备份");
+  }
   const file = path.join(root, record);
   if (!stat(file)) return null;
   if (!stat(file).isFile()) throw new Error("数据版本记录异常，请恢复");
@@ -142,6 +145,35 @@ function verify(source, dest, files) {
   }
 }
 
+function publishDirectory(stage, target) {
+  // Windows can briefly retain handles after closing files in the staged tree.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(stage, target);
+      break;
+    } catch (err) {
+      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(err.code) ||
+          attempt >= 5 || stat(target)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+    }
+  }
+}
+
+function createBackup(source, target, files) {
+  const prefix = target + ".incomplete-";
+  const pending = fs.mkdtempSync(prefix);
+  const backup = target + ".backup-" + pending.slice(prefix.length);
+  try {
+    privateDirectory(pending);
+    copyAndVerify(source, pending, files);
+    publishDirectory(pending, backup);
+  } catch (err) {
+    fs.rmSync(pending, { recursive: true, force: true, maxRetries: 3 });
+    throw err;
+  }
+  return backup;
+}
+
 function migrate(source, target, env) {
   if (!stat(source)?.isDirectory()) throw new Error("请选择有效的旧数据目录");
   const relative = path.relative(source, target);
@@ -158,9 +190,7 @@ function migrate(source, target, env) {
     String(env.PORT || 3939), env.HOST || "127.0.0.1"], { timeout: 5000 });
   if (probe.status !== 0) throw new Error("请先停止旧服务并确认监听端口已释放");
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-  const backup = fs.mkdtempSync(target + ".backup-");
-  privateDirectory(backup);
-  copyAndVerify(source, backup, files);
+  const backup = createBackup(source, target, files);
   const stage = fs.mkdtempSync(target + ".stage-");
   try {
     privateDirectory(stage);
@@ -168,17 +198,7 @@ function migrate(source, target, env) {
     verify(source, stage, files);
     saveRecord(stage, { backup: path.basename(backup), files: files.length, identity: files.includes("identity.json") });
     if (stat(target)) fs.rmdirSync(target); // Only an empty directory can be removed.
-    // Windows can briefly retain handles after closing files in the staged tree.
-    for (let attempt = 0; ; attempt++) {
-      try {
-        fs.renameSync(stage, target);
-        break;
-      } catch (err) {
-        if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(err.code) ||
-            attempt >= 5 || stat(target)) throw err;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
-      }
-    }
+    publishDirectory(stage, target);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 });
   }

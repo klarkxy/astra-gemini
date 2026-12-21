@@ -32,4 +32,5 @@ docker/demo/dist
 .astra-data.json
 data
 data.backup-*
+data.incomplete-*
 data.stage-*

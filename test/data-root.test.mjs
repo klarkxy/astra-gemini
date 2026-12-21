@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -214,4 +215,40 @@ test("re-migration requires the recorded identity before backup and preserves it
   assert.equal(loadIdentity(prepareDataRoot({ root: b })).address, address);
   assert.deepEqual(fs.readFileSync(path.join(b, "identity.json")), fs.readFileSync(identity));
   assert.equal(JSON.parse(fs.readFileSync(path.join(b, ".astra-data.json"), "utf8")).migration.identity, true);
+});
+
+test("an interrupted backup is never published, retry produces a restorable backup", t => {
+  const { programRoot, target, base, boot, env } = fixture(t);
+  const address = loadIdentity(programRoot).address;
+  fs.writeFileSync(path.join(programRoot, "projects.json"), "{}");
+  const snapshot = dir => fs.readdirSync(dir).sort().map(name => [name, fs.readFileSync(path.join(dir, name))]);
+  const original = snapshot(programRoot);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { prepareDataRoot } from "./src/data-root.mjs";
+    const copy = fs.copyFileSync;
+    fs.copyFileSync = (...args) => { copy(...args); process.exit(73); };
+    prepareDataRoot(JSON.parse(fs.readFileSync(0, "utf8")));
+  `], { input: JSON.stringify({ programRoot, env }) });
+  assert.equal(child.status, 73);
+  assert.deepEqual(snapshot(programRoot), original);
+  assert.ok(!fs.existsSync(target));
+  const parent = path.dirname(target);
+  const entries = () => fs.readdirSync(parent);
+  assert.ok(!entries().some(name => name.includes(".backup-")));
+  const unfinished = entries().find(name => name.includes(".incomplete-"));
+  assert.ok(unfinished);
+  const restore = source => prepareDataRoot({ env: { PORT: "0", ASTRA_MIGRATE_FROM: source,
+    ASTRA_BRIDGE_ROOT: path.join(base, "restored") } });
+  assert.throws(() => restore(path.join(parent, unfinished)), /未完成/);
+  assert.throws(() => prepareDataRoot({ root: path.join(parent, unfinished) }), /未完成/);
+  assert.equal(boot(), target);
+  const { migration } = JSON.parse(fs.readFileSync(path.join(target, ".astra-data.json"), "utf8"));
+  assert.deepEqual(entries().filter(name => name.includes(".backup-")), [migration.backup]);
+  const backup = path.join(parent, migration.backup);
+  assert.deepEqual(snapshot(backup), original);
+  const restored = restore(backup);
+  assert.equal(loadIdentity(restored).address, address);
+  assert.equal(fs.readFileSync(path.join(restored, "projects.json"), "utf8"), "{}");
+  assert.deepEqual(snapshot(programRoot), original);
 });

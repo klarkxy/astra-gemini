@@ -27,4 +27,5 @@ deploy/local.json
 /.astra-data.json
 /data/
 /data.backup-*/
+/data.incomplete-*/
 /data.stage-*/
