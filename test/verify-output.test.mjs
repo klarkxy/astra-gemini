@@ -85,6 +85,27 @@ test("exec_verify retains short identifiers between oversized fields", async t =
   assert.match(out.result, /run-7.*src\/a/);
 });
 
+test("exec_verify reserves space for middle diagnostics before sampling large edge fields", async t => {
+  const fields = { id: "run-7", path: '目录/🌍/a"b.js' };
+  const script = `const big = "x".repeat(500);
+    return { a: big, b: big, ...${JSON.stringify(fields)}, c: big, d: big };`;
+  const exact = Buffer.byteLength(JSON.stringify(JSON.stringify(fields)));
+  for (const limit of [exact, 256]) {
+    const out = await verify(t, script, limit);
+    assert.equal(out.truncated, true);
+    const parsed = JSON.parse(out.result);
+    assert.equal(parsed.id, fields.id);
+    assert.equal(parsed.path, fields.path);
+    assert.equal((await verify(t, script, limit)).result, out.result);
+  }
+});
+
+test("exec_verify skips an oversized middle ID to retain a short path", async t => {
+  const out = await verify(t, 'return { a: 1, b: 2, id: "x".repeat(500), path: "src/a", c: 3, d: 4 }', 40);
+  assert.equal(out.truncated, true);
+  assert.equal(JSON.parse(out.result).path, "src/a");
+});
+
 for (const expression of ["rows", "Object.fromEntries(rows.map(row => [row.path, row.id]))"]) {
   test(`exec_verify retains first and last paths and IDs in ${expression}`, async t => {
     const out = await verify(t, `

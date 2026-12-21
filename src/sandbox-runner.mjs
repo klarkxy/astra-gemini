@@ -24,18 +24,36 @@ function preview(text, limit) {
   return text.slice(0, head) + marker + text.slice(text.length - tail);
 }
 
-function sample(value, width, depth = 0) {
+function sample(value, limit, depth = 0) {
+  const width = Math.max(16, Math.floor(limit / 8));
   if (typeof value === "string") return preview(value, width);
   if (!value || typeof value !== "object") return value;
   if (depth >= 4) return "…";
   const keys = Object.keys(value);
   const edges = keys.length <= 4 ? keys : [...keys.slice(0, 2), ...keys.slice(-2)];
   if (Array.isArray(value)) {
-    const items = edges.map(key => sample(value[key], width, depth + 1));
+    const items = edges.map(key => sample(value[key], limit, depth + 1));
     if (keys.length > 4) items.splice(2, 0, "…");
     return items;
   }
-  return Object.fromEntries(edges.map(key => [key, sample(value[key], width, depth + 1)]));
+  const kept = Object.create(null);
+  function tryKeep(key, item) {
+    kept[key] = item;
+    // The structured preview itself travels as a JSON string.
+    if (jsonBytes(JSON.stringify(kept)) > limit) delete kept[key];
+  }
+  for (const key of ["id", "path", "url", "file"]) {
+    if (!Object.hasOwn(value, key)) continue;
+    const item = value[key];
+    if (typeof item === "string" || typeof item === "number") tryKeep(key, item);
+  }
+  if (!Object.keys(kept).length) {
+    return Object.fromEntries(edges.map(key => [key, sample(value[key], limit, depth + 1)]));
+  }
+  for (const key of edges) {
+    if (!Object.hasOwn(kept, key)) tryKeep(key, sample(value[key], limit, depth + 1));
+  }
+  return kept;
 }
 
 function formatLogArg(arg) {
@@ -150,7 +168,7 @@ async function run({ script, maxOutputBytes = 8192, sdkShape = {} }) {
     if (Buffer.byteLength(json) > limit) {
       truncated = true;
       if (serializedResult && typeof serializedResult === "object") {
-        const compact = JSON.stringify(sample(serializedResult, Math.max(16, Math.floor(limit / 8))));
+        const compact = JSON.stringify(sample(serializedResult, limit));
         serializedResult = preview(compact, limit);
       } else {
         serializedResult = preview(typeof serializedResult === "string" ? serializedResult : json, limit);
