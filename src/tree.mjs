@@ -305,8 +305,7 @@ export function createTreeManager({
           const entry = pendingCalls.get(msg.id);
           pendingCalls.delete(msg.id);
           clearTimeout(entry.timer);
-          if (msg.error) entry.reject(new Error(msg.error));
-          else entry.resolve(msg.result);
+          entry.resolve(msg);
         }
       });
 
@@ -482,12 +481,17 @@ export function createTreeManager({
       if (allowDirectUpgrade && isDirectEnabled()) {
         const direct = await tryEstablishDirectTunnel(targetNodePath);
         if (direct) {
+          let response;
           try {
             directStats.directCalls += 1;
-            return await sendDirectRpc(targetNodePath, toolName, { ...args, project: leafProjectName }, callTimeoutMs);
+            response = await sendDirectRpc(targetNodePath, toolName, { ...args, project: leafProjectName }, callTimeoutMs);
           } catch {
             directTunnels.delete(targetNodePath);
             directStats.directFallbacks += 1;
+          }
+          if (response) {
+            if (response.error) throw new Error(response.error);
+            return response.result;
           }
         }
       }

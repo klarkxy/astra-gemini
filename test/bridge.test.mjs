@@ -846,7 +846,7 @@ test("Astra Gemini exec_verify sandbox: permission model blocks escapes, sdk cal
   }
 });
 
-test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + Ticket Security", async () => {
+test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + Ticket Security", async t => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-direct-"));
   const leafRepo = path.join(tmpBase, "leaf-repo");
   initTempGitRepo(leafRepo, { largeFile: true });
@@ -916,6 +916,36 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
     assert.equal(status.directTunnels.length, 1);
     assert.equal(status.directStats.directCalls, 1);
     assert.equal(status.directStats.relayCalls, 0);
+
+    await t.test("direct queue timeout never replays a write through the relay", async () => {
+      const probe = path.join(leafDir, "sdks", "projects", "leaf-app");
+      fs.mkdirSync(probe, { recursive: true });
+      fs.writeFileSync(path.join(probe, "npm.mjs"),
+        `import fs from "node:fs";
+        import { setTimeout as delay } from "node:timers/promises";
+        export function createSdk() {
+          return {
+            async hold() { fs.writeFileSync("busy", ""); await delay(5500); },
+            write() { fs.writeFileSync("replayed", ""); }
+          };
+        }`);
+      const busy = rpc(`http://127.0.0.1:${leafPort}`, "l-tok", "tools/call", {
+        name: "exec_verify", arguments: { project: "leaf-app", script: "await sdk.npm.hold()" }
+      });
+      assert.ok(await waitUntil(() => fs.existsSync(path.join(leafRepo, "busy"))));
+      const reply = await rpc(rootUrl, "r-tok", "tools/call", {
+        name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: "await sdk.npm.write()" }
+      });
+      assert.equal((await busy).body.result.isError, false);
+      assert.equal(fs.existsSync(path.join(leafRepo, "replayed")), false);
+      assert.equal(reply.body.result.isError, true);
+      assert.match(reply.body.result.content[0].text, /timeout/i);
+      const after = rootServer.tree.getTreeStatus();
+      assert.equal(after.directStats.directCalls, 2);
+      assert.equal(after.directStats.relayCalls, 0);
+      assert.equal(after.directStats.directFallbacks, 0);
+      assert.equal(after.directTunnels.length, 1);
+    });
   } finally {
     leafServer.close();
     branchServer.close();
