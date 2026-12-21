@@ -191,7 +191,9 @@ function checkBackupPath(rel) {
 }
 
 function entryDigest(m) {
-  return hashBuffer(JSON.stringify([m.project, m.backupId, m.kind, m.identity, m.entries]));
+  const fields = [m.project, m.backupId, m.kind, m.identity, m.entries];
+  if (m.preparing === true) fields.push("preparing");
+  return hashBuffer(JSON.stringify(fields));
 }
 
 function save(dir, manifest) {
@@ -237,6 +239,7 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
   try {
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     fs.mkdirSync(staging);
+    if (recoveryTargets) manifest.preparing = true;
     save(staging, manifest);
     fs.renameSync(staging, dir);
   } catch (error) {
@@ -266,6 +269,7 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
       if (recoveryTargets && i < paths.length) entry.after = recoveryTargets[i];
     }
     if (recoveryTargets) {
+      delete manifest.preparing;
       manifest.status = "completed";
       save(dir, manifest);
     }

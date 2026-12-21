@@ -77,6 +77,7 @@ export function assertBackupCapacity(root, additionalBytes) {
 export function retentionPlan(records, verify, reserve = false) {
   const latest = new Set();
   const protectedIds = new Set();
+  const referenced = new Set(records.map(r => r.manifest?.recoveryId).filter(Boolean));
   let blockedReason = null;
   let bytes = 0;
   for (const record of records) {
@@ -99,7 +100,10 @@ export function retentionPlan(records, verify, reserve = false) {
     // A patch cannot start until ready is durable. Recheck this initial snapshot under the writer lock.
     const initialPatch = m.kind === "patch" && m.status === "pending" && m.ready === undefined &&
       m.entries.every(entry => entry.after === undefined);
-    const failedPreparation = (initialPatch || (m.status === "failed" && (m.ready === undefined || m.ready === false))) &&
+    // Resumed recovery copies can already carry after hashes from the previous point.
+    const initialRecovery = m.kind === "recovery" && m.status === "pending" && m.preparing === true &&
+      m.ready === undefined && !referenced.has(m.backupId);
+    const failedPreparation = (initialPatch || initialRecovery || (m.status === "failed" && (m.ready === undefined || m.ready === false))) &&
       m.progress === undefined && m.moving === undefined && !m.recoveryId && !m.retained?.length;
     if (m.progress || m.moving || (m.status !== "completed" && !failedPreparation)) {
       for (const id of [m.progress?.recoveryId, m.moving?.recoveryId, m.recoveryId]) if (id) protectedIds.add(id);

@@ -387,3 +387,121 @@ test('regular cleanup at 900 MiB reclaims ten recent failed preparations for a 2
   for (const dir of completed) assert.equal(fs.readFileSync(path.join(dir, 'files', 'a'), 'utf8'), 'A\n');
   assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
 });
+
+function interruptRecovery(t, f, code, confirmation) {
+  const writes = [];
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, 'renameSync', (src, dest) => {
+    if (path.basename(dest) === 'manifest.json') {
+      const m = JSON.parse(fs.readFileSync(src));
+      if (m.kind === 'recovery') {
+        writes.push(m);
+        if (m.status !== 'pending') throw Object.assign(new Error('disk full'), { code });
+      }
+    }
+    return rename(src, dest);
+  });
+  try {
+    assert.throws(() => rollbackBackup(f.base, f.cfg, f.id, confirmation), new RegExp(code));
+  } finally {
+    fault.mock.restore();
+  }
+  assert.deepEqual(writes.map(m => m.status), ['pending', 'completed', 'failed']);
+  const dir = path.join(path.dirname(f.dirs[0]), writes[0].backupId);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.manifest(dir))), writes[0]);
+  return dir;
+}
+
+for (const code of ['ENOSPC', 'EDQUOT']) {
+  test(`orphan recovery preparation after ${code} can be cleaned without losing the original`, t => {
+    const f = fixture(t, 1);
+    const dir = interruptRecovery(t, f, code);
+    const original = f.manifest(f.dirs[0]);
+    const saved = fs.readFileSync(original);
+    const pending = JSON.parse(fs.readFileSync(f.manifest(dir)));
+    const preview = backupPage(f.base);
+    assert.equal(preview.eligible, 1);
+    assert.equal(backupPage(f.base, 1, true).eligible, 1);
+    const legacy = { ...pending };
+    delete legacy.preparing;
+    legacy.entryDigest = crypto.hash('sha256', JSON.stringify([legacy.project, legacy.backupId, legacy.kind, legacy.identity, legacy.entries]));
+    fs.writeFileSync(f.manifest(dir), JSON.stringify(legacy));
+    const protectedPage = backupPage(f.base, 1, true);
+    assert.equal(protectedPage.blocked, false);
+    assert.equal(protectedPage.eligible, 0);
+    fs.writeFileSync(f.manifest(dir), JSON.stringify({ ...pending, ready: true }));
+    assert.equal(backupPage(f.base, 1, true).eligible, 0);
+    fs.writeFileSync(f.manifest(dir), JSON.stringify(pending));
+    fs.writeFileSync(original, JSON.stringify({ ...JSON.parse(saved), recoveryId: pending.backupId }));
+    assert.throws(() => cleanupBackups(f.base, preview.revision));
+    assert.equal(backupPage(f.base, 1, true).eligible, 0);
+    fs.writeFileSync(original, saved);
+    const reserve = code === 'EDQUOT';
+    assert.equal(cleanupBackups(f.base, backupPage(f.base, 1, reserve).revision, reserve).removed, 1);
+    assert.equal(fs.existsSync(dir), false);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+    assert.ok(rollbackBackup(f.base, f.cfg, f.id).ok);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
+  });
+}
+
+test('200 orphan recovery preparations release the count quota for a new patch', t => {
+  const f = fixture(t, 1);
+  const dir = interruptRecovery(t, f, 'ENOSPC');
+  const m = JSON.parse(fs.readFileSync(f.manifest(dir)));
+  assert.equal(m.preparing, true);
+  const parent = path.dirname(dir);
+  const saved = path.join(f.base, 'original');
+  fs.renameSync(f.dirs[0], saved);
+  for (let i = 1; i < 200; i++) {
+    m.backupId = m.createdAt.replace(/[:.]/g, '-') + '_' + i.toString(16).padStart(12, '0');
+    m.entryDigest = crypto.hash('sha256', JSON.stringify([m.project, m.backupId, m.kind, m.identity, m.entries, 'preparing']));
+    const copy = path.join(parent, m.backupId);
+    fs.cpSync(dir, copy, { recursive: true });
+    fs.writeFileSync(f.manifest(copy), JSON.stringify(m));
+  }
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n';
+  assert.throws(() => applyPatch(f.base, f.cfg, { patch }), /200/);
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 200);
+  assert.equal(backupPage(f.base, 1, true).eligible, 200);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 200);
+  fs.renameSync(saved, f.dirs[0]);
+  assert.ok(applyPatch(f.base, f.cfg, { patch }).ok);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'C\n');
+});
+
+test('resumed recovery preparation keeps the prior point and its carried values', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const b = path.join(f.cfg.root, 'b');
+  fs.writeFileSync(b, 'old\n');
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-old\n+new\n';
+  f.id = applyPatch(f.base, f.cfg, { patch }).backupId;
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, 'linkSync', (src, dest) => {
+    if (dest === b && path.basename(src).startsWith('.astra-')) throw new Error('interrupted');
+    return link(src, dest);
+  });
+  const first = rollbackBackup(f.base, f.cfg, f.id);
+  fault.mock.restore();
+  assert.deepEqual(first.remaining, ['b']);
+  const prior = path.join(path.dirname(f.dirs[0]), first.recoveryId);
+  const priorManifest = fs.readFileSync(f.manifest(prior));
+  fs.writeFileSync(b, 'manual\n');
+  const conflict = rollbackBackup(f.base, f.cfg, f.id);
+  const orphan = interruptRecovery(t, f, 'EDQUOT', conflict.confirmation);
+  const carried = JSON.parse(fs.readFileSync(f.manifest(orphan))).entries.find(e => e.path === 'a');
+  assert.ok(carried.after);
+  const page = backupPage(f.base);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.deepEqual(fs.readFileSync(f.manifest(prior)), priorManifest);
+  assert.equal(fs.readFileSync(path.join(prior, 'files', 'a'), 'utf8'), 'C\n');
+  assert.equal(fs.readFileSync(b, 'utf8'), 'manual\n');
+  const done = rollbackBackup(f.base, f.cfg, f.id, conflict.confirmation);
+  assert.ok(done.ok, done.error);
+  assert.ok(rollbackBackup(f.base, f.cfg, done.recoveryId).ok);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'C\n');
+  assert.equal(fs.readFileSync(b, 'utf8'), 'manual\n');
+});
