@@ -38,19 +38,31 @@ function Read-BridgeSecrets {
   }
 }
 
-function Open-BridgeConsole {
-  if ($script:openingConsole) { return }
-  $script:openingConsole = $true
+function Invoke-TrayAction([scriptblock]$Action) {
+  if ($script:trayBusy) { return }
+  $script:trayBusy = $true
   try {
     $itemOpen.Enabled = $false
+    $itemToggle.Enabled = $false
+    & $Action
+    return $true
+  } catch {
+    Show-BridgeError $_.Exception.Message
+    return $false
+  } finally {
+    $itemOpen.Enabled = $true
+    $itemToggle.Enabled = $true
+    $script:trayBusy = $false
+  }
+}
+
+function Open-BridgeConsole {
+  Invoke-TrayAction {
     if (!$script:service) { throw "服务已停止，请先从托盘启动服务。" }
     $currentAdminKey = Get-OrCreateToken "admin-key.txt"
     Wait-BridgeReady $script:service.Process $Port $script:service.LaunchId 2000
     try { Start-Process "$UiUrl#k=$currentAdminKey" }
     catch { Show-BridgeError "无法打开控制台。请设置默认浏览器后双击托盘图标重试。" }
-  } finally {
-    $script:openingConsole = $false
-    $itemOpen.Enabled = $true
   }
 }
 
@@ -92,7 +104,7 @@ try {
 $openTimer = New-Object System.Windows.Forms.Timer
 $openTimer.Interval = 250
 $openTimer.Add_Tick({
-  if ($openRequest.WaitOne(0)) { try { Open-BridgeConsole } catch { Show-BridgeError $_.Exception.Message } }
+  if ($openRequest.WaitOne(0)) { Open-BridgeConsole }
 })
 
 function New-StatusIcon([bool]$running) {
@@ -165,11 +177,11 @@ function Update-TrayUi {
   $itemToggle.Text = if ($running) { "停止服务" } else { "启动服务" }
 }
 
-$itemOpen.Add_Click({ try { Open-BridgeConsole } catch { Show-BridgeError $_.Exception.Message } })
+$itemOpen.Add_Click({ Open-BridgeConsole })
 $itemToggle.Add_Click({
-  try {
+  Invoke-TrayAction {
     if ($script:service -and -not $script:service.Process.HasExited) { Stop-Bridge } else { Start-Bridge }
-  } catch { Show-BridgeError $_.Exception.Message }
+  }
 })
 $itemCopyUrl.Add_Click({
   [System.Windows.Forms.Clipboard]::SetText($McpUrl)
@@ -189,11 +201,11 @@ $itemExit.Add_Click({
 })
 
 $notify.ContextMenuStrip = $menu
-$notify.Add_DoubleClick({ try { Open-BridgeConsole } catch { Show-BridgeError $_.Exception.Message } })
+$notify.Add_DoubleClick({ Open-BridgeConsole })
 
 try {
   Start-Bridge
-  Open-BridgeConsole
+  if (!(Open-BridgeConsole)) { exit 1 }
   if ($hasGit) {
     $notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可打开控制台。", [System.Windows.Forms.ToolTipIcon]::Info)
   } else {

@@ -57,6 +57,7 @@ for (const mode of ["installed", "portable", "explicit", "source"]) {
     const startup = tray
       .replace("AstraGeminiTrayOpen", "AstraTest" + path.basename(base))
       .replace('$DataRoot = &', '[IO.File]::AppendAllText((Join-Path $fixture "initializations"), "1"); $DataRoot = &')
+      .replace('Wait-BridgeReady $script:service.Process', '$script:attempts++; Wait-BridgeReady $script:service.Process')
       .replace("$Port = 3939", "$Port = " + port)
       .replace("if ($Layout)", `
 $fixture = Split-Path -Parent $PSScriptRoot
@@ -72,14 +73,28 @@ function Start-Process([string]$url) {
 if ($Layout)`)
       .replace('[System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null',
         `
+        if (Test-Path (Join-Path $fixture 'warning')) { throw ('nested warning: ' + $message) }
         [IO.File]::WriteAllText((Join-Path $fixture "warning"), $message)
-        if ($itemOpen.Enabled) { throw 'open action still enabled' }
+        $before = $script:attempts
+        $bridgePid = $script:service.Process.Id
+        if ($itemOpen.Enabled -or $itemToggle.Enabled) { throw 'open action still enabled' }
+        $itemToggle.PerformClick()
         $itemOpen.PerformClick()
-        Open-BridgeConsole`)
+        $notify.GetType().GetMethod("OnDoubleClick", [Reflection.BindingFlags]"Instance,NonPublic").Invoke($notify, @([EventArgs]::Empty))
+        [void]$openRequest.Set()
+        $openTimer.GetType().GetMethod("OnTick", [Reflection.BindingFlags]"Instance,NonPublic").Invoke($openTimer, @([EventArgs]::Empty))
+        if ($script:attempts -ne $before -or $script:service.Process.Id -ne $bridgePid -or $script:service.Process.HasExited) { throw 'reentrant tray action' }
+        [IO.File]::WriteAllText((Join-Path $fixture "guarded"), "yes")`)
       .replace('$notify.Visible = $true', '$notify.Visible = $false')
       .replace(/^  +\$notify.ShowBalloonTip.*$/gm, '')
       .replace('  $openTimer.Start()', `
-  if (!$itemOpen.Enabled) { throw 'open action still disabled' }
+  if ($ExplicitRoot) {
+    $originalId = $script:service.LaunchId
+    $script:service.LaunchId = 'wrong-instance'
+    $itemOpen.PerformClick()
+    $script:service.LaunchId = $originalId
+  }
+  if (!$itemOpen.Enabled -or !$itemToggle.Enabled) { throw 'open action still disabled' }
   [IO.File]::AppendAllText((Join-Path $fixture 'roots'), $DataRoot + [Environment]::NewLine)
   [IO.File]::WriteAllText((Join-Path $fixture 'owner'), [string]$PID)
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -119,6 +134,8 @@ if ($Layout)`)
       assert.equal(read("roots"), expected);
       assert.equal((await fetch(`http://127.0.0.1:${port}/api/status`)).status, 401);
       assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+      if (mode === "explicit" || mode === "installed") assert.equal(read("guarded"), "yes");
+      if (mode === "explicit") assert.match(read("warning"), /身份/);
       if (mode === "installed") {
         assert.match(read("warning"), /浏览器/);
         assert.ok(!fs.existsSync(path.join(base, "opened")));

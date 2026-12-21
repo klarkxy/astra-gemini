@@ -9,12 +9,16 @@ function Assert-BridgePort([int]$Port) {
   } finally { $listener.Stop() }
 }
 
+function Assert-BridgeAlive($Process, [int]$Port) {
+  if ($Process.HasExited) {
+    throw "服务提前退出（代码 $($Process.ExitCode)）。请检查端口 $Port、数据目录权限和配置后重试。"
+  }
+}
+
 function Wait-BridgeReady($Process, [int]$Port, [string]$LaunchId, [int]$TimeoutMs = 15000) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while ($clock.ElapsedMilliseconds -lt $TimeoutMs) {
-    if ($Process.HasExited) {
-      throw "服务提前退出（代码 $($Process.ExitCode)）。请检查端口 $Port、数据目录权限和配置后重试。"
-    }
+    Assert-BridgeAlive $Process $Port
     $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/health")
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
@@ -28,7 +32,8 @@ function Wait-BridgeReady($Process, [int]$Port, [string]$LaunchId, [int]$Timeout
       if ($response.StatusCode -ne 200 -or !$LaunchId -or $response.Headers['X-Astra-Instance'] -cne $LaunchId) {
         throw "端口 $Port 的服务身份不符。请关闭占用端口的程序后重试。"
       }
-      if (!$Process.HasExited) { return }
+      Assert-BridgeAlive $Process $Port
+      return
     } catch [Net.WebException] {
       if ($_.Exception.Response) {
         $_.Exception.Response.Close()

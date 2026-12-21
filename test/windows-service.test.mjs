@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -29,6 +29,42 @@ test('health identifies the launched instance only on direct local readiness pro
     assert.equal(response.headers.get('x-astra-instance'), expected);
     await response.text();
   }
+});
+
+test('readiness and UI reject directories and failed reads before sending success', async t => {
+  const dir = scratch(t);
+  const src = path.join(dir, 'src');
+  fs.cpSync('src', src, { recursive: true });
+  const ui = path.join(src, 'ui.html');
+  const { createBridgeServer } = await import(pathToFileURL(path.join(src, 'server.mjs')));
+  const launchId = randomUUID();
+  const server = createBridgeServer({ bridgeRoot: path.join(dir, 'data'), launchId, authMode: 'none' });
+  t.after(() => server.close());
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  async function check(status) {
+    const ready = await fetch(base + '/health', { method: 'HEAD', headers: { 'X-Astra-Ready': '1' } });
+    assert.equal(ready.status, status);
+    assert.equal(ready.headers.get('x-astra-instance'), status === 200 ? launchId : null);
+    const page = await fetch(base + '/ui');
+    assert.equal(page.status, status);
+    assert.equal(page.headers.get('x-astra-instance'), null);
+    if (status === 200) assert.equal(await page.text(), 'fixture');
+    else await page.text();
+  }
+  fs.renameSync(ui, ui + '.original');
+  fs.mkdirSync(ui);
+  await check(503);
+  fs.rmdirSync(ui);
+  writeFileSync(ui, 'fixture');
+  const read = fs.readFileSync;
+  const denied = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === ui) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return read(file, ...args);
+  });
+  await check(503);
+  denied.mock.restore();
+  await check(200);
 });
 
 test('Windows tray waits for cold start, rejects conflicts and cleans up children on stop or failure', {
@@ -76,6 +112,14 @@ test('Windows tray waits for cold start, rejects conflicts and cleans up childre
         return $service.Process.HasExited
       }
       Wait-BridgeReady $boundary $port $service.LaunchId 600
+      $exiting = [PSCustomObject]@{ Reads = 0; ExitCode = 73 }
+      $exiting | Add-Member ScriptProperty HasExited {
+        $this.Reads++
+        if ($this.Reads -eq 1) { return $false }
+        Start-Sleep -Milliseconds 650
+        return $true
+      }
+      Expect-Failure { Wait-BridgeReady $exiting $port $service.LaunchId 600 } '提前退出.*73'
     } finally { Stop-BridgeProcess $service }
     if (!$child.WaitForExit(3000)) { throw 'Orphan child' }
     Assert-BridgePort $port

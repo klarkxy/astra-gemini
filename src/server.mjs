@@ -289,6 +289,15 @@ function readSecretFileIfPresent(dir, name) {
   }
 }
 
+function readConsolePage() {
+  try {
+    if (!fs.statSync(UI_HTML_PATH).isFile()) return null;
+    return fs.readFileSync(UI_HTML_PATH);
+  } catch {
+    return null;
+  }
+}
+
 function isDirectLocalhost(req) {
   if (req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.headers["cf-ray"]) {
     return false;
@@ -753,7 +762,7 @@ export function createBridgeServer(options = {}) {
     if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
       if (options.launchId && req.method === "HEAD" && isDirectLocalhost(req) &&
           req.headers.host === "127.0.0.1:" + req.socket.localPort && req.headers["x-astra-ready"] === "1") {
-        if (!fs.existsSync(UI_HTML_PATH)) {
+        if (readConsolePage() === null) {
           res.writeHead(503).end();
           return;
         }
@@ -836,15 +845,16 @@ export function createBridgeServer(options = {}) {
       }
 
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui")) {
-        if (!fs.existsSync(UI_HTML_PATH)) {
-          sendJson(req, res, 404, { error: "UI page not found." });
+        const page = readConsolePage();
+        if (page === null) {
+          sendJson(req, res, 503, { error: "UI page unavailable." });
           return;
         }
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           ...(isPublicReq ? PUBLIC_UI_HEADERS : {})
         });
-        res.end(fs.readFileSync(UI_HTML_PATH, "utf8"));
+        res.end(page);
         return;
       }
 
