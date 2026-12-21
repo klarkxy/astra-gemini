@@ -514,8 +514,9 @@ function makeTempBridgeRoot(tmpBase, name) {
   return dir;
 }
 
-async function rpc(baseUrl, token, method, params = {}) {
+async function rpc(baseUrl, token, method, params = {}, signal) {
   const res = await fetch(`${baseUrl}/mcp`, {
+    signal,
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -933,15 +934,23 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
         name: "exec_verify", arguments: { project: "leaf-app", script: "await sdk.npm.hold()" }
       });
       assert.ok(await waitUntil(() => fs.existsSync(path.join(leafRepo, "busy"))));
-      const reply = await rpc(rootUrl, "r-tok", "tools/call", {
-        name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: "await sdk.npm.write()" }
-      });
+      const controller = new AbortController();
+      const write = { name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: "await sdk.npm.write()" } };
+      const reply = await rpc(rootUrl, "r-tok", "tools/call", write);
+      const cancelled = rpc(rootUrl, "r-tok", "tools/call", write, controller.signal);
+      assert.ok(await waitUntil(() => rootServer.tree.getTreeStatus().directStats.directCalls === 3));
+      controller.abort();
+      await assert.rejects(cancelled, { name: "AbortError" });
       assert.equal((await busy).body.result.isError, false);
+      const drained = await rpc(rootUrl, "r-tok", "tools/call", {
+        name: "list_sdks", arguments: { project: "branch/leaf/leaf-app" }
+      });
+      assert.equal(drained.body.result.isError, false);
       assert.equal(fs.existsSync(path.join(leafRepo, "replayed")), false);
       assert.equal(reply.body.result.isError, true);
       assert.match(reply.body.result.content[0].text, /timeout/i);
       const after = rootServer.tree.getTreeStatus();
-      assert.equal(after.directStats.directCalls, 2);
+      assert.equal(after.directStats.directCalls, 4);
       assert.equal(after.directStats.relayCalls, 0);
       assert.equal(after.directStats.directFallbacks, 0);
       assert.equal(after.directTunnels.length, 1);
@@ -954,7 +963,7 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
   }
 });
 
-test("Astra Gemini 3-tier Automatic Relay Fallback when Direct Tunnel candidates are unreachable", async () => {
+test("Astra Gemini 3-tier Automatic Relay Fallback and queued write cancellation after HTTP disconnect", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-fallback-"));
   const leafRepo = path.join(tmpBase, "leaf-repo");
   initTempGitRepo(leafRepo, { largeFile: true });
@@ -1022,6 +1031,44 @@ test("Astra Gemini 3-tier Automatic Relay Fallback when Direct Tunnel candidates
     assert.equal(status.directTunnels.length, 0);
     assert.equal(status.directStats.directFallbacks, 1);
     assert.equal(status.directStats.relayCalls, 1);
+
+    const probe = path.join(leafDir, "sdks", "projects", "leaf-app");
+    fs.mkdirSync(probe, { recursive: true });
+    fs.writeFileSync(path.join(probe, "fs_read.mjs"), `
+      import fs from "node:fs";
+      import { setTimeout as delay } from "node:timers/promises";
+      export function createSdk() {
+        return {
+          async hold() {
+            fs.writeFileSync("busy", "");
+            while (!fs.existsSync("release")) await delay(10);
+          },
+          write(value) { fs.appendFileSync("effects", value); }
+        };
+      }`);
+    const leafUrl = `http://127.0.0.1:${leafServer.address().port}`;
+    const busy = rpc(leafUrl, "l-tok", "tools/call", {
+      name: "exec_verify", arguments: { project: "leaf-app", script: "await sdk.fs_read.hold()", timeoutMs: 8000 }
+    });
+    try {
+      assert.ok(await waitUntil(() => fs.existsSync(path.join(leafRepo, "busy"))));
+      const controller = new AbortController();
+      const request = rpc(rootUrl, "r-tok", "tools/call", {
+        name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: 'await sdk.fs_read.write("cancelled")' }
+      }, controller.signal);
+      assert.ok(await waitUntil(() => branchServer.tree.getTreeStatus().directStats.relayCalls === 2));
+      controller.abort();
+      await assert.rejects(request, { name: "AbortError" });
+      await new Promise(resolve => setTimeout(resolve, 150));
+    } finally {
+      fs.writeFileSync(path.join(leafRepo, "release"), "");
+      assert.equal((await busy).body.result.isError, false);
+    }
+    const next = await rpc(rootUrl, "r-tok", "tools/call", {
+      name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: 'await sdk.fs_read.write("next")' }
+    });
+    assert.equal(next.body.result.isError, false);
+    assert.equal(fs.readFileSync(path.join(leafRepo, "effects"), "utf8"), "next");
   } finally {
     leafServer.close();
     branchServer.close();

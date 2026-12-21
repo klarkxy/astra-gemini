@@ -641,7 +641,7 @@ export function createBridgeServer(options = {}) {
     tree.connectUpstream(initialUpstream);
   }
 
-  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, signal, observation = {} } = {}) {
+  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, signal, remoteRequest = false, observation = {} } = {}) {
     const respond = (status, obj, extraHeaders = {}) => {
       observation.error = obj.error?.code || (obj.result?.isError ? "tool_error" : null);
       return { status, headers: extraHeaders, bodyText: JSON.stringify(obj) };
@@ -699,7 +699,7 @@ export function createBridgeServer(options = {}) {
         descriptorsFor: () => TOOLS,
         async callTool(name, args) {
           try {
-            const data = await tree.routeToolCall(name, args, { signal });
+            const data = await tree.routeToolCall(name, args, { signal, remoteRequest });
             const structured = data !== null && typeof data === "object" && !Array.isArray(data);
             return {
               content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
@@ -827,7 +827,9 @@ export function createBridgeServer(options = {}) {
         for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version"]) {
           if (req.headers[h] !== undefined) fwdHeaders[h] = req.headers[h];
         }
-        const remoteRes = await remote.proxyRequest(decodeURIComponent(targetMatch[1]), fwdHeaders, remoteBody);
+        const disconnect = new AbortController();
+        res.once("close", () => disconnect.abort());
+        const remoteRes = await remote.proxyRequest(decodeURIComponent(targetMatch[1]), fwdHeaders, remoteBody, disconnect.signal);
         sendRaw(req, res, remoteRes.status, remoteRes.bodyText, remoteRes.headers);
         return;
       }

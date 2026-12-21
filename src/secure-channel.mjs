@@ -54,6 +54,7 @@ export function openChannel({ duplex, role, identity, expectedPeerAddress = null
 function finish(sock, peerAddress, resolve, reject, initialOnRequest = null, pingIntervalMs = null) {
   let buf = Buffer.alloc(0);
   const pending = new Map();
+  const incoming = new Map();
   let lastSeen = Date.now();
   let onRequest = initialOnRequest;
   let closed = false;
@@ -123,18 +124,27 @@ function finish(sock, peerAddress, resolve, reject, initialOnRequest = null, pin
     if (msg.t === "res" && msg.id && pending.has(msg.id)) {
       stats.lastActivity = Date.now();
       const p = pending.get(msg.id);
-      pending.delete(msg.id);
-      clearTimeout(p.timer);
+      p.cleanup();
       if (msg.error) p.reject(new Error(msg.error));
       else p.resolve({ status: msg.status, headers: msg.headers || {}, body: msg.body ?? "" });
       return;
     }
-    if (msg.t === "req" && msg.id && onRequest) {
+    if (msg.t === "cancel") {
+      incoming.get(msg.id)?.abort();
+      return;
+    }
+    if (msg.t === "req" && msg.id && onRequest && !incoming.has(msg.id)) {
       stats.lastActivity = Date.now();
+      const controller = new AbortController();
+      incoming.set(msg.id, controller);
       Promise.resolve()
-        .then(() => onRequest({ headers: msg.headers || {}, bodyText: msg.body ?? "" }))
+        .then(() => {
+          controller.signal.throwIfAborted();
+          return onRequest({ headers: msg.headers || {}, bodyText: msg.body ?? "", signal: controller.signal });
+        })
         .then((res) => send({ t: "res", id: msg.id, status: res.status, headers: res.headers || {}, body: res.bodyText ?? "" }))
-        .catch((err) => send({ t: "res", id: msg.id, status: 502, headers: {}, body: "", error: err?.message || String(err) }));
+        .catch((err) => send({ t: "res", id: msg.id, status: 502, headers: {}, body: "", error: err?.message || String(err) }))
+        .finally(() => incoming.delete(msg.id));
     }
   }
 
@@ -142,11 +152,12 @@ function finish(sock, peerAddress, resolve, reject, initialOnRequest = null, pin
     if (closed) return;
     closed = true;
     clearInterval(heartbeat);
+    for (const controller of incoming.values()) controller.abort();
+    incoming.clear();
     for (const p of pending.values()) {
-      clearTimeout(p.timer);
+      p.cleanup();
       p.reject(new Error("安全通道已关闭。"));
     }
-    pending.clear();
     try {
       sock.destroy();
     } catch {
@@ -165,14 +176,25 @@ function finish(sock, peerAddress, resolve, reject, initialOnRequest = null, pin
     get closed() {
       return closed;
     },
-    request({ headers = {}, body = "", timeoutMs = 150_000 }) {
+    request({ headers = {}, body = "", timeoutMs = 150_000, signal }) {
       const id = crypto.randomBytes(8).toString("hex");
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
+        signal?.throwIfAborted();
+        if (closed) return reject(new Error("安全通道已关闭。"));
+        const cleanup = () => {
           pending.delete(id);
-          reject(new Error(`远程请求超时 (${timeoutMs}ms)。`));
-        }, timeoutMs);
-        pending.set(id, { resolve, reject, timer });
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const cancel = (reason) => {
+          cleanup();
+          send({ t: "cancel", id });
+          reject(reason);
+        };
+        const onAbort = () => cancel(signal.reason);
+        const timer = setTimeout(() => cancel(new Error(`远程请求超时 (${timeoutMs}ms)。`)), timeoutMs);
+        pending.set(id, { resolve, reject, cleanup });
+        signal?.addEventListener("abort", onAbort, { once: true });
         send({ t: "req", id, headers, body });
       });
     },
