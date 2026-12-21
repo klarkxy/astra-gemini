@@ -81,6 +81,7 @@ async function req<T>(method: string, url: string, body?: unknown, signal?: Abor
 }
 
 export interface ProjectUpdate {
+  intent: "create" | "update";
   project: string;
   root?: string;
   mode?: string;

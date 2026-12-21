@@ -64,7 +64,7 @@ export function ProjectsPage() {
   }
 
   const project = editing?.project ?? alias.trim();
-  const update: ProjectUpdate = { project };
+  const update: ProjectUpdate = { project, intent: editing ? "update" : "create" };
   const warnings: string[] = [];
   if (!editing || root.trim() !== (editing.root ?? "").trim()) {
     update.root = root.trim();

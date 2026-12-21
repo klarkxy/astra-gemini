@@ -1601,6 +1601,25 @@ test("project save distinguishes empty grants from restoring script defaults", a
   assert.deepEqual(f.read().new.sdks, []);
 });
 
+test("project save rejects stale create and update intents before publishing", async t => {
+  const f = await projectFixture(t, { demo: { mode: "readonly", sdks: [], deny: ["sample.py"] } });
+  const publish = t.mock.method(f.tree, "pushRegistrationToUpstream", () => {});
+  const edit = { project: "demo", root: path.dirname(f.root), intent: "update" };
+  fs.writeFileSync(f.file, "{}");
+  assert.equal((await f.save(edit)).status, 400);
+  assert.deepEqual(f.read(), {});
+  assert.equal(publish.mock.callCount(), 0);
+  const create = { ...f.initial.demo, project: "demo", intent: "create" };
+  assert.equal((await f.save(create)).status, 200);
+  const saved = f.read();
+  assert.equal((await f.save({ ...create, mode: "direct" })).status, 400);
+  assert.equal((await f.save({ ...edit, intent: null })).status, 400);
+  assert.deepEqual(f.read(), saved);
+  assert.equal(publish.mock.callCount(), 1);
+  assert.equal((await f.save(edit)).status, 200);
+  assert.deepEqual(f.read().demo, { ...saved.demo, root: edit.root });
+});
+
 test("project save follows a managed configuration symlink", async t => {
   const f = await projectFixture(t, { demo: { sdks: [], deny: ["sample.py"] } });
   const target = path.join(f.root, "managed.json");

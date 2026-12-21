@@ -127,7 +127,13 @@ export function upsertProject(configPath, projectId, entry) {
     throw new Error("项目配置必须是对象。");
   }
   const cfg = loadProjectsConfig(configPath);
-  const project = Object.hasOwn(cfg, projectId) ? { ...cfg[projectId] } : {
+  const exists = Object.hasOwn(cfg, projectId);
+  if (Object.hasOwn(entry, "intent")) {
+    if (!["create", "update"].includes(entry.intent)) throw new Error("项目操作必须是 create 或 update。");
+    if (exists && entry.intent === "create") throw new Error("项目别名已存在，请刷新后编辑。");
+    if (!exists && entry.intent === "update") throw new Error("项目已移除，请刷新列表。");
+  }
+  const project = exists ? { ...cfg[projectId] } : {
     mode: "direct",
     sdks: ["git", "pnpm", "npm", "python", "cargo", "go", "http", "fs_read"],
     description: ""
