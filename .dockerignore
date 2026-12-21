@@ -29,3 +29,7 @@ start.ps1
 .bridge-worktrees
 node_modules
 docker/demo/dist
+.astra-data.json
+data
+data.backup-*
+data.stage-*

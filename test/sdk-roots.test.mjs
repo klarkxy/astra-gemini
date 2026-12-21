@@ -1,0 +1,48 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const repo = fileURLToPath(new URL("../", import.meta.url));
+
+function addSdk(root, file, title) {
+  const target = path.join(root, "sdks", file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, 'export const meta = ' + JSON.stringify({ title }) +
+    '; export const createSdk = ctx => ({ root: () => ctx.bridgeRoot, title: () => meta.title });');
+}
+
+test("bundled and user SDKs respect project overrides and global switches", async t => {
+  const dir = fs.mkdtempSync(path.join(repo, ".sdk-roots-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const app = path.join(dir, "app");
+  const data = path.join(dir, "data");
+  const project = { id: "demo", root: dir, mode: "direct", sdks: ["fs_read", "git", "custom"] };
+  fs.cpSync(path.join(repo, "src"), path.join(app, "src"), {
+    recursive: true, filter: file => fs.statSync(file).isDirectory() || file.endsWith(".mjs")
+  });
+  fs.mkdirSync(path.join(app, "sdks/global"), { recursive: true });
+  for (const name of ["fs_read", "git", "worktree"]) {
+    fs.copyFileSync(path.join(repo, "sdks/global", name + ".mjs"), path.join(app, "sdks/global", name + ".mjs"));
+  }
+  const { listGlobalSdkCatalog, listSdks, execVerify } = await import(pathToFileURL(path.join(app, "src/sdk-loader.mjs")));
+  addSdk(data, "global/git.mjs", "user");
+  addSdk(data, "global/custom.mjs", "custom");
+  addSdk(data, "global/extra.mjs", "extra");
+  addSdk(data, "projects/demo/git.mjs", "project");
+  const catalog = await listGlobalSdkCatalog(path.relative(process.cwd(), data));
+  assert.equal(catalog.ok, true, catalog.error);
+  assert.deepEqual(catalog.sdks.map(s => s.name), ["custom", "extra", "fs_read", "git", "worktree"]);
+  assert.equal(catalog.sdks.find(s => s.name === "git").title, "user");
+  assert.equal(catalog.sdks.find(s => s.name === "worktree").enabled, false);
+  const list = await listSdks(data, project);
+  assert.deepEqual(list.sdks.map(s => [s.name, s.scope]), [["custom", "global"], ["fs_read", "global"], ["git", "project"]]);
+  const run = await execVerify(data, project, { script: "return [await sdk.git.title(), await sdk.custom.root(), typeof sdk.fs_read.grep];" });
+  assert.equal(run.ok, true, run.error);
+  assert.deepEqual(run.result, ["project", data, "function"]);
+  fs.writeFileSync(path.join(data, "settings.json"), JSON.stringify({ globalSdkEnabled: { git: false, fs_read: false } }));
+  assert.deepEqual((await listSdks(data, project)).sdks.map(s => s.name), ["custom"]);
+  assert.equal(fs.existsSync(path.join(app, "settings.json")), false);
+  assert.deepEqual((await listGlobalSdkCatalog(app)).sdks.map(s => s.name), ["fs_read", "git", "worktree"]);
+});

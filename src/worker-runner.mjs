@@ -1,3 +1,4 @@
+import { bundledSdks } from "./bundled-sdks.mjs";
 import { projectPermissions } from "./registry.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,17 +17,18 @@ async function readStdin() {
 }
 
 function discoverSdkFiles(bridgeRoot, projectId, allowlist, globalEnabledMap = {}, includeDisabled = false) {
-  const dirs = [
-    { scope: "global", dir: path.join(bridgeRoot, "sdks", "global") },
-    ...(projectId ? [{ scope: "project", dir: path.join(bridgeRoot, "sdks", "projects", projectId) }] : [])
-  ];
+  const app = path.resolve(__dirname, "..");
+  const roots = new Set([app, bridgeRoot]);
+  const dirs = Array.from(roots, (root) => ({ scope: "global", builtIn: root !== bridgeRoot, dir: path.join(root, "sdks", "global") }));
+  if (projectId) dirs.push({ scope: "project", dir: path.join(bridgeRoot, "sdks", "projects", projectId) });
 
   const found = new Map();
-  for (const { scope, dir } of dirs) {
+  for (const { scope, dir, builtIn } of dirs) {
     if (!fs.existsSync(dir)) continue;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".mjs")) continue;
       const sdkName = entry.name.slice(0, -4);
+      if (builtIn && !bundledSdks.has(sdkName)) continue;
       const globallyEnabled = Object.prototype.hasOwnProperty.call(globalEnabledMap, sdkName)
         ? Boolean(globalEnabledMap[sdkName])
         : true;

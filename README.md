@@ -38,6 +38,14 @@ Linux VPS 可结合 `docker-compose.host.yml` 启动后通过 SSH 隧道访问�
 npm run deploy:vps -- --host <ssh> --dry-run
 ```
 
+## 数据目录和旧版迁移
+
+显式 `ASTRA_BRIDGE_ROOT` 优先，其次兼容 `KIMI_BRIDGE_ROOT`。启动器通过 `ASTRA_MODE` 选择布局。源码默认 `source`，沿用仓库根目录。安装版 `installed` 使用 `%LOCALAPPDATA%\AstraGemini`，便携版 `portable` 使用程序旁的 `data`，Docker 使用 `/data`。升级只更新程序和内置 SDK。自定义 SDK 放在数据目录的 `sdks/global` 和 `sdks/projects/<项目名>`，同名时项目配置优先，其次是用户全局 SDK。
+
+1. 退出旧托盘并停止服务。安装版和便携版首次启动会查找程序旁的旧数据，安装版也检查已有便携目录。若有多份来源，用 `ASTRA_MIGRATE_FROM` 指定其中一个，并选择空目标。迁移完成后清除该变量。项目源码仍留在原位置。
+2. 启动前可运行 `node src/data-root.mjs`，按同样的环境配置执行迁移并输出目标路径。程序先在目标旁创建 `.backup-` 后缀的副本，再校验暂存文件并重命名。目标内 `.astra-data.json` 记录数据版本和备份名。请妥善保管含密钥的原件与备份。
+3. 中断时保留原目录，确认服务已停止后重试。恢复时把完整备份设为迁移来源，另选空目录作为目标。遇到较新版本，请改用相应版本的程序。
+
 ## 接入 Gemini Web
 
 1. 在控制台启动公网隧道，或在「星图组网」设置固定公网 HTTPS 地址。使用反向代理时，将 `/mcp/*` 的 `GET`、`HEAD`、`POST`、`OPTIONS` 转发给 Astra，保留路径和 `Accept` 请求头。允许 `HEAD /health`，并将两条路由的 `X-Astra-Probe` 请求头转发给同一个 Astra 实例。保留公网 Host 或改写为 `127.0.0.1:<监听端口>`。请在访问日志中隐藏密钥路径。

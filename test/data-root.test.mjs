@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import test from "node:test";
+import { prepareDataRoot, resolveDataRoot } from "../src/data-root.mjs";
+import { loadIdentity } from "../src/identity.mjs";
+
+function fixture(t, mode = "installed") {
+  const base = fs.mkdtempSync(path.resolve(".astra-data-test-"));
+  const programRoot = path.join(base, "旧版 程序");
+  fs.mkdirSync(programRoot);
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const env = { ASTRA_MODE: mode, LOCALAPPDATA: path.join(base, "用户 数据"), PORT: "0" };
+  const options = { programRoot, env };
+  const target = resolveDataRoot(options);
+  const boot = () => prepareDataRoot(options);
+  return { programRoot, target, env, boot, base };
+}
+
+test("empty source, explicit root, Docker old volume and portable relocation", t => {
+  const { programRoot, target, env, boot, base } = fixture(t, "portable");
+  assert.equal(resolveDataRoot({ programRoot, env: {} }), programRoot);
+  assert.equal(boot(), path.join(programRoot, "data"));
+  const address = loadIdentity(target).address;
+  const moved = path.join(base, "移动 后");
+  fs.renameSync(programRoot, moved);
+  assert.equal(loadIdentity(prepareDataRoot({ programRoot: moved, env })).address, address);
+  assert.equal(resolveDataRoot({ env: { ASTRA_MODE: "docker" } }), "/data");
+  env.ASTRA_BRIDGE_ROOT = path.join(base, "volume");
+  env.KIMI_BRIDGE_ROOT = moved;
+  fs.mkdirSync(env.ASTRA_BRIDGE_ROOT);
+  const file = path.join(env.ASTRA_BRIDGE_ROOT, "token.txt");
+  fs.writeFileSync(file, "existing");
+  for (const mode of ["docker", "installed", "portable", "source"]) {
+    env.ASTRA_MODE = mode;
+    assert.equal(boot(), env.ASTRA_BRIDGE_ROOT);
+    assert.equal(fs.readFileSync(file, "utf8"), "existing");
+  }
+});
+
+test("ambiguous sources, occupied destination and future versions never merge", t => {
+  const { programRoot, target, env, boot } = fixture(t);
+  const portable = path.join(programRoot, "data");
+  fs.mkdirSync(portable);
+  for (const dir of [programRoot, portable]) fs.writeFileSync(path.join(dir, "projects.json"), "{}");
+  assert.throws(boot, /多个来源/);
+  env.ASTRA_MIGRATE_FROM = portable;
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, "token.txt"), "retained");
+  assert.throws(boot, /非空/);
+  for (const dir of [target, portable]) fs.writeFileSync(path.join(dir, ".astra-data.json"), '{"version":99}');
+  assert.throws(boot, /版本/);
+  assert.equal(fs.readFileSync(path.join(target, "token.txt"), "utf8"), "retained");
+  env.ASTRA_BRIDGE_ROOT = target + "-other";
+  assert.throws(boot, /版本/);
+  assert.ok(!fs.existsSync(env.ASTRA_BRIDGE_ROOT));
+});
+
+test("corrupt identity survives migration and direct loading", t => {
+  const { programRoot, target, boot } = fixture(t);
+  const file = path.join(programRoot, "identity.json");
+  fs.writeFileSync(file, "{}");
+  assert.throws(boot);
+  assert.throws(() => loadIdentity(programRoot));
+  assert.equal(fs.readFileSync(file, "utf8"), "{}");
+  assert.ok(!fs.existsSync(target));
+});
+
+test("active service blocks copying", async t => {
+  const { programRoot, target, env, boot } = fixture(t);
+  fs.writeFileSync(path.join(programRoot, "projects.json"), "{}");
+  const server = net.createServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  env.PORT = String(server.address().port);
+  assert.throws(boot, /停止旧服务/);
+  assert.ok(!fs.existsSync(target));
+});
+
+for (const failure of ["corrupt copy", "interrupted rename"]) {
+  test(failure + ": keep original, verify backup and retry exactly once", t => {
+    const { programRoot, target, boot } = fixture(t);
+    const token = path.join(programRoot, "token.txt");
+    fs.writeFileSync(token, "original");
+    const global = path.join(programRoot, "sdks/global");
+    fs.mkdirSync(global, { recursive: true });
+    fs.copyFileSync("sdks/global/git.mjs", path.join(global, "git.mjs"));
+    fs.writeFileSync(path.join(global, "custom.mjs"), "export default 1");
+    fs.mkdirSync(target, { recursive: true });
+    const { copyFileSync, renameSync } = fs;
+    if (failure === "corrupt copy") {
+      t.mock.method(fs, "copyFileSync", (src, dst, flags) => {
+        copyFileSync(src, dst, flags);
+        if (dst.startsWith(target + ".stage-")) fs.writeFileSync(dst, "changed");
+      });
+    } else {
+      t.mock.method(fs, "renameSync", (src, dst) => {
+        if (dst === target) throw new Error("interrupted");
+        renameSync(src, dst);
+      });
+    }
+    assert.throws(boot, /校验失败|interrupted/);
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(token, "utf8"), "original");
+    assert.ok(!fs.existsSync(path.join(target, "token.txt")));
+    const backups = () => fs.readdirSync(path.dirname(target)).filter(n => n.includes(".backup-"));
+    assert.equal(backups().length, 1);
+    assert.equal(fs.readFileSync(path.join(path.dirname(target), backups()[0], "token.txt"), "utf8"), "original");
+    assert.equal(boot(), target);
+    assert.ok(!fs.existsSync(path.join(target, "sdks/global/git.mjs")));
+    assert.ok(fs.existsSync(path.join(target, "sdks/global/custom.mjs")));
+    fs.writeFileSync(path.join(target, "token.txt"), "rotated");
+    boot();
+    assert.equal(fs.readFileSync(path.join(target, "token.txt"), "utf8"), "rotated");
+    assert.equal(backups().length, 2);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(target).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(target, "token.txt")).mode & 0o777, 0o600);
+    }
+  });
+}
+
+test("a read-only legacy install stays untouched and missing migrated identity blocks restart", t => {
+  const { programRoot, target, boot } = fixture(t);
+  const address = loadIdentity(programRoot).address;
+  const file = path.join(programRoot, "identity.json");
+  fs.chmodSync(file, 0o400);
+  fs.chmodSync(programRoot, 0o500);
+  try {
+    assert.equal(loadIdentity(boot()).address, address);
+    assert.deepEqual(fs.readdirSync(programRoot), ["identity.json"]);
+    fs.renameSync(path.join(target, "identity.json"), path.join(target, "saved.json"));
+    assert.throws(boot, /身份文件缺失/);
+    assert.ok(!fs.existsSync(path.join(target, "identity.json")));
+  } finally {
+    fs.chmodSync(programRoot, 0o700);
+    fs.chmodSync(file, 0o600);
+  }
+});
