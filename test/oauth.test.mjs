@@ -961,7 +961,13 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     const failedReplay = await replay();
     assert.equal(failedReplay.status, 500);
     assert.equal(failedReplay.body.error, "server_error");
-    assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 200);
+    assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 401);
+    const revokedRefresh = await postToken(base, {
+      grant_type: "refresh_token", client_id: clientA, refresh_token: refreshed.body.refresh_token
+    });
+    assert.equal(revokedRefresh.status, 400);
+    assert.equal(revokedRefresh.body.error, "invalid_grant");
+    assert.equal((await replay()).status, 500);
     unblockWrites();
     const oldRefreshReplay = await replay();
     assert.equal(oldRefreshReplay.status, 400);
