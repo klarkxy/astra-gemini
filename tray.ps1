@@ -24,10 +24,9 @@ function Get-OrCreateToken([string]$fileName) {
     $t = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
     Set-Content -LiteralPath $file -Value $t -Encoding ASCII -NoNewline
   }
-  try {
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    icacls $file /inheritance:r /grant:r "*${sid}:F" | Out-Null
-  } catch {}
+  $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  & "$env:SystemRoot\System32\icacls.exe" $file /inheritance:r /grant:r "*${sid}:F" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "无法保护 $fileName。请检查数据目录权限。" }
   return (Get-Content -LiteralPath $file -Raw).Trim()
 }
 
@@ -44,13 +43,39 @@ function Show-PortableConflict {
   [System.Windows.Forms.MessageBox]::Show("当前便携实例未启动。请检查本机端口 $Port 是否已被其他服务占用。已有服务保持运行。", "Astra Gemini") | Out-Null
 }
 
-function Open-BridgeConsole {
-  if ($PortableInstance -and (!$script:nodeProc -or $script:nodeProc.HasExited)) {
-    Show-PortableConflict
-    return
+function Invoke-TrayAction([scriptblock]$Action, [switch]$Fatal) {
+  if ($script:trayBusy -or $script:exiting) { return }
+  $script:trayBusy = $true
+  try {
+    $itemOpen.Enabled = $false
+    $itemToggle.Enabled = $false
+    $itemExit.Enabled = $false
+    & $Action
+    return $true
+  } catch {
+    if ($Fatal) { Begin-TrayExit }
+    Show-BridgeError $_.Exception.Message
+    return $false
+  } finally {
+    $itemOpen.Enabled = !$script:exiting
+    $itemToggle.Enabled = !$script:exiting
+    $itemExit.Enabled = !$script:exiting
+    $script:trayBusy = $false
   }
-  $currentAdminKey = Get-OrCreateToken "admin-key.txt"
-  Start-Process "$UiUrl#k=$currentAdminKey"
+}
+
+function Open-BridgeConsole {
+  Invoke-TrayAction {
+    if (!$script:service) { throw "服务已停止，请先从托盘启动服务。" }
+    $currentAdminKey = Get-OrCreateToken "admin-key.txt"
+    Wait-BridgeReady $script:service.Process $Port $script:service.LaunchId 2000
+    try { Start-Process "$UiUrl#k=$currentAdminKey" }
+    catch { Show-BridgeError "无法打开控制台。请设置默认浏览器后双击托盘图标重试。" }
+  }
+}
+
+function Show-BridgeError([string]$message) {
+  [System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null
 }
 
 $eventName = 'Local\AstraGeminiTrayOpen'
@@ -75,25 +100,28 @@ if (-not $createdNew) {
 }
 
 try {
-  if ($PortableInstance) {
-    $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
-    try { $probe.ExclusiveAddressUse = $true; $probe.Start() }
-    catch { Show-PortableConflict; exit 1 }
-    finally { $probe.Stop() }
+  . (Join-Path $Root 'packaging/windows/service.ps1')
+  . (Join-Path $Root 'packaging/windows/runtime.ps1')
+  $NodeExe = Initialize-AstraRuntime $Root
+  try { Assert-BridgePort $Port } catch {
+    if (!$PortableInstance) { throw }
+    Show-PortableConflict
+    exit 1
   }
+  $hasGit = Test-AstraGit
   $env:HOST = "127.0.0.1"
   $env:PORT = "$Port"
   $DataRoot = & (Join-Path $Root "prepare-data.ps1")
+  $projectsFile = Join-Path $DataRoot "projects.json"
+  if (-not (Test-Path -LiteralPath $projectsFile)) {
+    $exampleFile = Join-Path $Root "projects.example.json"
+    if (Test-Path -LiteralPath $exampleFile) { Copy-Item -LiteralPath $exampleFile $projectsFile }
+    else { [IO.File]::WriteAllText($projectsFile, "{}") }
+  }
 } catch {
-  [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Astra Gemini") | Out-Null
+  Show-BridgeError $_.Exception.Message
+  $openRequest.Dispose()
   exit 1
-}
-
-$projectsFile = Join-Path $DataRoot "projects.json"
-if (-not (Test-Path -LiteralPath $projectsFile)) {
-  $exampleFile = Join-Path $Root "projects.example.json"
-  if (Test-Path -LiteralPath $exampleFile) { Copy-Item -LiteralPath $exampleFile $projectsFile }
-  else { [IO.File]::WriteAllText($projectsFile, "{}") }
 }
 
 $openTimer = New-Object System.Windows.Forms.Timer
@@ -117,7 +145,7 @@ function New-StatusIcon([bool]$running) {
   return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 }
 
-$script:nodeProc = $null
+$script:service = $null
 $script:iconRunning = New-StatusIcon $true
 $script:iconStopped = New-StatusIcon $false
 
@@ -126,10 +154,12 @@ $notify.Text = "Astra Gemini"
 $notify.Visible = $true
 
 function Start-Bridge {
-  if ($script:nodeProc -and -not $script:nodeProc.HasExited) { return }
+  if ($script:exiting) { return }
+  if ($script:service) { Stop-Bridge $script:service }
+  Assert-BridgePort $Port
   $secrets = Read-BridgeSecrets
   $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = "node"
+  $psi.FileName = $NodeExe
   $psi.Arguments = "src/server.mjs"
   $psi.WorkingDirectory = $Root
   $psi.UseShellExecute = $false
@@ -143,27 +173,14 @@ function Start-Bridge {
   $psi.EnvironmentVariables["ASTRA_JOIN_TOKEN"] = $secrets.JoinToken
   $psi.EnvironmentVariables["ASTRA_ADMIN_KEY"] = $secrets.AdminKey
   $psi.EnvironmentVariables["ASTRA_MCP_PATH_TOKEN"] = $secrets.McpPathToken
-  if ($PortableInstance) { $psi.RedirectStandardOutput = $true }
-  $script:nodeProc = [System.Diagnostics.Process]::Start($psi)
-  if ($PortableInstance) {
-    # Only our child can write to this pipe. A competing listener cannot satisfy readiness.
-    $ready = $script:nodeProc.StandardOutput.ReadLineAsync()
-    if (!$ready.Wait(15000) -or $ready.Result -notlike "*GUI: $UiUrl" -or $script:nodeProc.HasExited) {
-      Stop-Bridge
-      Show-PortableConflict
-      return
-    }
-    $script:drain = $script:nodeProc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
-  }
+  $script:service = Start-BridgeProcess $psi $Port
   Update-TrayUi
 }
 
-function Stop-Bridge {
-  if ($script:nodeProc -and -not $script:nodeProc.HasExited) {
-    try { $script:nodeProc.Kill() } catch {}
-    try { $script:nodeProc.WaitForExit(3000) } catch {}
-  }
-  $script:nodeProc = $null
+function Stop-Bridge($Expected) {
+  if (!$Expected -or ![object]::ReferenceEquals($Expected, $script:service)) { return }
+  Stop-BridgeProcess $Expected
+  $script:service = $null
   Update-TrayUi
 }
 
@@ -179,7 +196,7 @@ $menu.Items.Add("-") | Out-Null
 $itemExit = $menu.Items.Add("退出 Astra Gemini")
 
 function Update-TrayUi {
-  $running = ($script:nodeProc -and -not $script:nodeProc.HasExited)
+  $running = ($script:service -and -not $script:service.Process.HasExited)
   $notify.Icon = if ($running) { $script:iconRunning } else { $script:iconStopped }
   $notify.Text = if ($running) { "Astra Gemini (运行中 :$Port)" } else { "Astra Gemini (已停止)" }
   $itemToggle.Text = if ($running) { "停止服务" } else { "启动服务" }
@@ -187,7 +204,9 @@ function Update-TrayUi {
 
 $itemOpen.Add_Click({ Open-BridgeConsole })
 $itemToggle.Add_Click({
-  if ($script:nodeProc -and -not $script:nodeProc.HasExited) { Stop-Bridge } else { Start-Bridge }
+  Invoke-TrayAction {
+    if ($script:service -and -not $script:service.Process.HasExited) { Stop-Bridge $script:service } else { Start-Bridge }
+  }
 })
 $itemCopyUrl.Add_Click({
   [System.Windows.Forms.Clipboard]::SetText($McpUrl)
@@ -202,28 +221,42 @@ $itemCopyJoin.Add_Click({
   $notify.ShowBalloonTip(2000, "Astra Gemini", "已复制入网 Token（子节点 wss://<公网地址>/ws/tree 使用）", [System.Windows.Forms.ToolTipIcon]::Info)
 })
 $itemOpenDir.Add_Click({ Start-Process explorer.exe ('"' + $DataRoot + '"') })
+function Begin-TrayExit {
+  if ($script:exiting) { return }
+  $script:exiting = $true
+  $script:exitService = $script:service
+  $openTimer.Stop()
+  $itemOpen.Enabled = $false
+  $itemToggle.Enabled = $false
+  $itemExit.Enabled = $false
+}
+
 $itemExit.Add_Click({
-  Stop-Bridge
-  $notify.Visible = $false
-  $notify.Dispose()
+  if ($script:trayBusy -or $script:exiting) { return }
+  Begin-TrayExit
   [System.Windows.Forms.Application]::Exit()
 })
 
 $notify.ContextMenuStrip = $menu
 $notify.Add_DoubleClick({ Open-BridgeConsole })
 
-Start-Bridge
-if ($PortableInstance) {
-  if (!$script:nodeProc) { exit 1 }
-} else { Start-Sleep -Milliseconds 600 }
-$notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可随时打开星空双子座控制台。", [System.Windows.Forms.ToolTipIcon]::Info)
-Open-BridgeConsole
-
 try {
+  if (!(Invoke-TrayAction { Start-Bridge } -Fatal)) { exit 1 }
+  if (!(Open-BridgeConsole)) { exit 1 }
+  if ($hasGit) {
+    $notify.ShowBalloonTip(2500, "Astra Gemini 已启动", "双击托盘图标可打开控制台。", [System.Windows.Forms.ToolTipIcon]::Info)
+  } else {
+    $notify.ShowBalloonTip(6000, "Astra Gemini 已启动，Git 不可用", "使用补丁或 Git SDK 前，请安装 Git for Windows 并重启托盘。", [System.Windows.Forms.ToolTipIcon]::Warning)
+  }
   $openTimer.Start()
   [System.Windows.Forms.Application]::Run()
+} catch {
+  Begin-TrayExit
+  Show-BridgeError $_.Exception.Message
+  exit 1
 } finally {
-  Stop-Bridge
+  Begin-TrayExit
+  Stop-Bridge $script:exitService
   $notify.Visible = $false
   $notify.Dispose()
   $openTimer.Dispose()

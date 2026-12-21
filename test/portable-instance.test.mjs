@@ -9,6 +9,7 @@ test('portable CMD reports an occupied port without signalling the ordinary tray
 }, t => {
   const cwd = fs.mkdtempSync(path.resolve('.portable-instance-'));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }));
+  fs.cpSync('packaging/windows', path.join(cwd, 'packaging/windows'), { recursive: true });
   fs.mkdirSync(path.join(cwd, 'runtime'));
   fs.copyFileSync(process.execPath, path.join(cwd, 'runtime/node.exe'));
   fs.copyFileSync('Start-Portable.cmd', path.join(cwd, 'Start-Portable.cmd'));

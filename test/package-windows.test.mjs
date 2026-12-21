@@ -25,7 +25,7 @@ test('portable program excludes local state, example projects and extra SDKs', t
   }
   assert.deepEqual(programFiles(root), files);
   assert.equal(JSON.parse(files.get('package.json')).version, pkg.version);
-  for (const file of ['Start-Portable.cmd', 'src/ui.html', 'src/stock-sdk-history.mjs']) assert.ok(files.has(file));
+  for (const file of ['Start-Portable.cmd', 'packaging/windows/runtime.ps1', 'packaging/windows/service.ps1', 'src/ui.html', 'src/stock-sdk-history.mjs']) assert.ok(files.has(file));
   assert.equal([...files.keys()].filter(name => name.startsWith('sdks/global/')).length, 9);
   fs.appendFileSync(path.join(root, 'tray.ps1'), 'changed');
   assert.throws(() => programFiles(root), /SHA256 mismatch: tray.ps1/);
