@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeSecretFile } from "./secure-file.mjs";
 
 export const DEFAULT_DENY_PATTERNS = [
   ".env",
@@ -111,32 +112,68 @@ export function loadProjectsConfig(configPath) {
 
 export function saveProjectsConfig(configPath, cfg) {
   const resolved = path.resolve(configPath);
-  fs.writeFileSync(resolved, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  const target = fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? fs.realpathSync(resolved)
+    : resolved;
+  writeSecretFile(target, JSON.stringify(cfg, null, 2) + "\n");
   return cfg;
 }
 
 export function upsertProject(configPath, projectId, entry) {
-  if (!projectId || !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId)) {
+  if (typeof projectId !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId)) {
     throw new Error("项目别名只能包含字母、数字、短横线或下划线（1~64 字符）。");
   }
-  if (!entry || typeof entry.root !== "string" || !entry.root.trim()) {
-    throw new Error("请填写有效的本地项目目录路径。");
-  }
-  const mode = entry.mode || "direct";
-  if (!["readonly", "direct"].includes(mode)) {
-    throw new Error('权限模式只能是 "readonly" 或 "direct"。');
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error("项目配置必须是对象。");
   }
   const cfg = loadProjectsConfig(configPath);
-  cfg[projectId] = {
-    root: entry.root.trim(),
-    mode,
-    sdks: entry.sdks === "*" ? "*" : Array.isArray(entry.sdks) ? entry.sdks : ["git", "pnpm", "npm", "python", "cargo", "go", "http", "fs_read"],
-    ...(Array.isArray(entry.allowedScripts) && entry.allowedScripts.length > 0 ? { allowedScripts: entry.allowedScripts } : {}),
-    ...(Array.isArray(entry.deny) && entry.deny.length > 0 ? { deny: entry.deny } : {}),
-    description: typeof entry.description === "string" ? entry.description.trim() : ""
+  const exists = Object.hasOwn(cfg, projectId);
+  if (Object.hasOwn(entry, "intent")) {
+    if (!["create", "update"].includes(entry.intent)) throw new Error("项目操作必须是 create 或 update。");
+    if (exists && entry.intent === "create") throw new Error("项目别名已存在，请刷新后编辑。");
+    if (!exists && entry.intent === "update") throw new Error("项目已移除，请刷新列表。");
+  }
+  const project = exists ? { ...cfg[projectId] } : {
+    mode: "direct",
+    sdks: ["git", "pnpm", "npm", "python", "cargo", "go", "http", "fs_read"],
+    description: ""
   };
-  saveProjectsConfig(configPath, cfg);
-  return cfg[projectId];
+  if (Object.hasOwn(entry, "root")) {
+    if (typeof entry.root !== "string") throw new Error("项目目录路径必须是字符串。");
+    project.root = entry.root.trim();
+  }
+  if (typeof project.root !== "string" || !project.root.trim()) {
+    throw new Error("请填写有效的本地项目目录路径。");
+  }
+  if (Object.hasOwn(entry, "mode")) {
+    if (!["readonly", "direct"].includes(entry.mode)) {
+      throw new Error('权限模式只能是 "readonly" 或 "direct"。');
+    }
+    project.mode = entry.mode;
+  }
+  if (Object.hasOwn(entry, "description")) {
+    if (typeof entry.description !== "string") throw new Error("项目描述必须是字符串。");
+    project.description = entry.description.trim();
+  }
+  for (const key of ["sdks", "deny", "allowedScripts"]) {
+    if (!Object.hasOwn(entry, key)) continue;
+    const value = entry[key];
+    if (key === "allowedScripts" && value === null) {
+      delete project.allowedScripts;
+    } else if (key === "sdks" && value === "*") {
+      project.sdks = "*";
+    } else {
+      if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.trim())) {
+        throw new Error(key + " 必须是非空白字符串组成的数组。");
+      }
+      if (key === "sdks" && value.some((item) => item.trim() === "*")) {
+        throw new Error('SDK 通配符 "*" 必须单独使用。');
+      }
+      project[key] = value;
+    }
+  }
+  saveProjectsConfig(configPath, { ...cfg, [projectId]: project });
+  return project;
 }
 
 export function deleteProject(configPath, projectId) {
@@ -167,7 +204,7 @@ export function getProject(configPath, projectId) {
     throw new Error("Missing required parameter: project");
   }
   const cfg = loadProjectsConfig(configPath);
-  const entry = cfg[projectId];
+  const entry = Object.hasOwn(cfg, projectId) ? cfg[projectId] : undefined;
   if (!entry) {
     const available = Object.keys(cfg).join(", ") || "(none)";
     throw new Error(`Unknown project "${projectId}". Registered projects: ${available}`);

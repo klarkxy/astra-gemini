@@ -133,11 +133,13 @@ function save(dir, manifest) {
   }
 }
 
-function createBackup(bridgeRoot, cfg, paths, recoveryTargets) {
+function createBackup(bridgeRoot, cfg, paths, recoveryTargets, previous) {
   const createdAt = new Date().toISOString();
   const backupId = createdAt.replace(/[:.]/g, "-") + "_" + crypto.randomBytes(6).toString("hex");
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
   const entries = paths.map(rel => ({ path: rel, before: fileHash(cfg.root, rel) }));
+  const carried = previous?.entries.filter(e => !paths.includes(e.path)) ?? [];
+  entries.push(...carried);
   const manifest = { backupId, createdAt, project: cfg.id, identity: identity(cfg.root),
     kind: recoveryTargets ? "recovery" : "patch", status: "pending", entries };
   fs.mkdirSync(dir, { recursive: true });
@@ -147,10 +149,11 @@ function createBackup(bridgeRoot, cfg, paths, recoveryTargets) {
       if (entry.before !== null) {
         const dest = path.join(dir, "files", entry.path);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.copyFileSync(resolveSafePath(cfg.root, entry.path), dest, fs.constants.COPYFILE_EXCL);
+        const source = i < paths.length ? cfg.root : path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId, "files");
+        fs.copyFileSync(resolveSafePath(source, entry.path), dest, fs.constants.COPYFILE_EXCL);
         if (fileHash(dir, "files/" + entry.path) !== entry.before) throw new Error("备份期间文件已变化");
       }
-      if (recoveryTargets) entry.after = recoveryTargets[i];
+      if (recoveryTargets && i < paths.length) entry.after = recoveryTargets[i];
     }
     if (recoveryTargets) {
       manifest.status = "completed";
@@ -162,6 +165,10 @@ function createBackup(bridgeRoot, cfg, paths, recoveryTargets) {
     save(dir, manifest);
     throw error;
   }
+}
+
+function interruptedPatch(m) {
+  return m.kind === "patch" && m.ready === true && (m.status === "failed" || m.status === "pending");
 }
 
 function validHash(value) {
@@ -191,7 +198,7 @@ function load(dir, project, backupId) {
   }
   if (m.progress !== undefined) {
     const { processed, remaining, recoveryId } = m.progress;
-    if (!Array.isArray(processed) || !Array.isArray(remaining) || typeof recoveryId !== "string" ||
+    if (!Array.isArray(processed) || !Array.isArray(remaining) || typeof recoveryId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(recoveryId) ||
         ![...processed, ...remaining].every(rel => m.entries.some(e => e.path === rel))) {
       throw new Error("还原进度损坏");
     }
@@ -212,7 +219,7 @@ export function listBackups(bridgeRoot, projectId = null) {
       const dir = path.join(parent, backupId);
       try {
         const m = load(dir, project, backupId);
-        results.push({ project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind,
+        results.push({ project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind, recoverable: interruptedPatch(m),
           files: m.entries.map(e => e.path), processed: m.progress?.processed,
           remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId ?? m.recoveryId });
       } catch {
@@ -228,15 +235,15 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
   if (cfg.mode === "readonly") throw new Error("只读项目无法还原");
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
   const m = load(dir, cfg.id, backupId);
-  if (m.status !== "completed") throw new Error("仅可还原已完成且归属明确的备份");
+  if (m.status !== "completed" && !interruptedPatch(m)) throw new Error("仅可还原已完成且归属明确的备份");
   if (identity(cfg.root) !== m.identity) throw new Error("项目目录已变更，无法还原");
   const plan = m.entries.map(({ path: rel, before, after }) => {
     if (isDeniedPath(rel, cfg.deny)) throw new Error("受保护的路径: " + rel);
     if (before !== null && fileHash(dir, "files/" + rel) !== before) throw new Error("底稿缺失或损坏: " + rel);
-    return { path: rel, expected: after, current: fileHash(cfg.root, rel), target: before };
+    return { path: rel, expected: after ?? null, current: fileHash(cfg.root, rel), target: before };
   });
   const changes = plan.filter(e => e.current !== e.target);
-  const conflicts = plan.filter(e => e.current !== e.expected &&
+  const conflicts = interruptedPatch(m) ? changes : plan.filter(e => e.current !== e.expected &&
     !(e.current === e.target && m.progress?.processed.includes(e.path)));
   const revision = hashBuffer(JSON.stringify([cfg.id, m.identity, backupId, plan]));
   if ((conflicts.length || confirmation !== undefined) && confirmation !== revision) {
@@ -245,12 +252,25 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
   const restored = [], removed = [];
   if (!changes.length) return { ok: true, backupId, restored, removed };
   const paths = changes.map(e => e.path);
-  const recovery = createBackup(bridgeRoot, cfg, paths, changes.map(e => e.target)).manifest;
+  let previous;
+  if (m.progress) {
+    const id = m.progress.recoveryId;
+    const priorDir = path.join(getBackupRoot(bridgeRoot, cfg.id), id);
+    previous = load(priorDir, cfg.id, id);
+    if (previous.kind !== "recovery" || previous.status !== "completed" || previous.identity !== m.identity ||
+        previous.entries.some(e => !plan.some(p => p.path === e.path && p.target === e.after) ||
+          (e.before !== null && fileHash(priorDir, "files/" + e.path) !== e.before))) {
+      throw new Error("上次恢复点不完整，已停止还原");
+    }
+  }
+  const matches = point => changes.every(e => point.entries.some(p => p.path === e.path && p.before === e.current));
+  const recovery = previous && matches(previous) ? previous :
+    createBackup(bridgeRoot, cfg, paths, changes.map(e => e.target), previous).manifest;
   const recoveryId = recovery.backupId;
-  const processed = [];
-  const progress = () => ({ processed, remaining: paths.slice(processed.length), recoveryId });
+  const processed = recovery.entries.filter(e => !paths.includes(e.path)).map(e => e.path);
+  const progress = () => ({ processed, remaining: paths.filter(p => !processed.includes(p)), recoveryId });
   try {
-    if (recovery.identity !== m.identity || changes.some((e, i) => e.current !== recovery.entries[i].before)) {
+    if (recovery.identity !== m.identity || !matches(recovery)) {
       throw new Error("保存恢复点期间项目已变化");
     }
     m.progress = progress();
@@ -382,6 +402,8 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths);
   const { backupId } = manifest;
 
+  manifest.ready = true;
+  save(dir, manifest);
   const applied = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
     cwd: projectCfg.root,
     input: patch,

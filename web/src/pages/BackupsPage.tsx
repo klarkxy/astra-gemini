@@ -107,7 +107,7 @@ export function BackupsPage() {
                     <TableCell>{String(b.createdAt || "").replace("T", " ").slice(0, 19)}</TableCell>
                     <TableCell>
                       <strong>{b.project}</strong>
-                      <div>{b.kind === "recovery" ? "恢复点" : "补丁备份"} · {labels[b.status] || "未知"}</div>
+                      <div>{b.kind === "recovery" ? "恢复点" : "补丁备份"} · {labels[b.status] || "未知"}{b.recoverable && " · 可确认恢复底稿"}</div>
                       <code className="text-xs">{b.backupId}</code>
                     </TableCell>
                     <TableCell className="max-w-sm whitespace-normal break-all">
@@ -117,7 +117,7 @@ export function BackupsPage() {
                     <TableCell>
                       <div className="flex flex-col items-start gap-2">
                         <Button variant="outline" size="sm" className="text-destructive"
-                          disabled={busy || b.status !== "completed"} onClick={() => setDialog({ backup: b })}>
+                          disabled={busy || (b.status !== "completed" && !b.recoverable)} onClick={() => setDialog({ backup: b })}>
                           {b.remaining?.length && b.status === "completed" ? "重试还原" : "还原"}
                         </Button>
                         {recoveryButton(b.project, b.recoveryId)}
@@ -160,7 +160,7 @@ export function BackupsPage() {
             {confirmation && <p className="text-destructive text-sm">继续会先保存当前文件为恢复点，再按备份覆盖整批目标，包括删除备份中不存在的文件。</p>}
             <AlertDialogFooter>
               <AlertDialogCancel>取消</AlertDialogCancel>
-              <Button variant="destructive" disabled={busy || dialog.backup.status !== "completed"}
+              <Button variant="destructive" disabled={busy || (dialog.backup.status !== "completed" && !dialog.backup.recoverable)}
                 onClick={() => void restore(dialog.backup)}>
                 {confirmation ? "保存恢复点并覆盖整批" : result ? "重新检查并重试" : "确认还原"}
               </Button>

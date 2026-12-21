@@ -43,6 +43,7 @@ export interface RollbackResult extends RollbackProgress {
 export interface BackupInfo extends RollbackProgress {
   status: "pending" | "completed" | "failed" | "legacy" | "corrupt";
   kind: "patch" | "recovery";
+  recoverable?: boolean;
   project: string;
   backupId: string;
   createdAt: string;
