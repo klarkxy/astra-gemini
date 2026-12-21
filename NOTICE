@@ -12,3 +12,9 @@ The private URL probes and related tests adapt Gemini-Bridge.
 Copyright (c) 2026 Sword-New-New
 https://github.com/Sword-New-New/Gemini-Bridge/tree/6b89efcbd367b5a2b5f9f57ccdf103b4e14088d3dbcae15d5adff3f4ce48b9cd
 See third_party/Gemini-Bridge/LICENSE (MIT).
+
+Windows distributions include unmodified Node.js (Node.js contributors,
+MIT and included third-party terms, runtime/node.LICENSE) and cloudflared
+(Cloudflare, Inc., Apache-2.0, runtime/cloudflared.LICENSE). See
+runtime.json for versions, upstream locations and checksums. Git for
+Windows is optional and distributed separately.
