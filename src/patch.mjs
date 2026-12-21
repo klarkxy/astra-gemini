@@ -252,11 +252,10 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
   const plan = m.entries.map(({ path: rel, before, after }) => {
     if (isDeniedPath(rel, cfg.deny)) throw new Error("受保护的路径: " + rel);
     if (before !== null && fileHash(dir, "files/" + rel) !== before) throw new Error("底稿缺失或损坏: " + rel);
-    return { path: rel, expected: after ?? null, current: fileHash(cfg.root, rel), target: before };
+    return { path: rel, expected: m.progress?.processed.includes(rel) ? before : after ?? null, current: fileHash(cfg.root, rel), target: before };
   });
   const changes = plan.filter(e => e.current !== e.target);
-  const conflicts = interruptedPatch(m) ? changes : plan.filter(e => e.current !== e.expected &&
-    !(e.current === e.target && m.progress?.processed.includes(e.path)));
+  const conflicts = interruptedPatch(m) ? changes : plan.filter(e => e.current !== e.expected);
   const revision = hashBuffer(JSON.stringify([cfg.id, m.identity, backupId, plan]));
   if ((conflicts.length || confirmation !== undefined) && confirmation !== revision) {
     return { ok: false, conflicts, confirmation: revision, error: "文件状态已变化，请重新确认" };
@@ -276,9 +275,28 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       throw new Error("上次恢复点不完整，已停止还原");
     }
   }
-  const matches = point => changes.every(e => point.entries.some(p => p.path === e.path && p.before === e.current));
+  const moving = m.moving;
+  let wasMoved = false;
+  if (previous && moving?.recoveryId === previous.backupId && /^[a-f0-9-]{36}$/.test(moving.slot) &&
+      previous.entries.some(e => e.path === moving.path)) {
+    const store = moving.local ? path.join(cfg.root, ".bridge-backup", previous.backupId) :
+      path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId);
+    const retained = path.join(store, "retained", moving.slot, moving.path);
+    wasMoved = fs.lstatSync(retained, { throwIfNoEntry: false })?.isFile();
+    if (wasMoved) {
+      const location = (moving.local ? "项目目录/" : "桥接目录/") + path.relative(moving.local ? cfg.root : bridgeRoot, retained);
+      for (const record of [m, previous]) {
+        if (record.retained?.some(r => r.location === location)) continue;
+        record.retained = [...(record.retained || []), { path: moving.path, location }];
+        save(path.join(getBackupRoot(bridgeRoot, cfg.id), record.backupId), record);
+      }
+    }
+  }
+  const snapshot = changes.filter(e => !(previous && e.current === null && m.moving?.path === e.path &&
+    wasMoved));
+  const matches = point => snapshot.every(e => point.entries.some(p => p.path === e.path && p.before === e.current));
   const recovery = previous && matches(previous) ? previous :
-    createBackup(bridgeRoot, cfg, paths, changes.map(e => e.target), previous).manifest;
+    createBackup(bridgeRoot, cfg, snapshot.map(e => e.path), snapshot.map(e => e.target), previous).manifest;
   const recoveryId = recovery.backupId;
   const processed = recovery.entries.filter(e => !paths.includes(e.path)).map(e => e.path);
   const progress = () => ({ processed, retained: m.retained, remaining: paths.filter(p => !processed.includes(p)), recoveryId });
@@ -311,19 +329,18 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const temp = path.join(path.dirname(dest), ".astra-" + crypto.randomUUID());
       const recoveryDir = path.join(getBackupRoot(bridgeRoot, cfg.id), recoveryId);
-      let displaced;
+      let displaced, record;
       if (e.current !== null) {
         const local = fs.statSync(path.dirname(dest)).dev !== fs.statSync(recoveryDir).dev;
         const store = local ? path.join(cfg.root, ".bridge-backup", recoveryId) : recoveryDir;
         if (local) resolveSafePath(cfg.root, ".bridge-backup/" + recoveryId);
-        const retained = path.join(store, "retained", crypto.randomUUID(), e.path);
+        const slot = crypto.randomUUID();
+        const retained = path.join(store, "retained", slot, e.path);
         fs.mkdirSync(path.dirname(retained), { recursive: true });
         displaced = retained;
         const location = (local ? "项目目录/" : "桥接目录/") + path.relative(local ? cfg.root : bridgeRoot, retained);
-        const record = { path: e.path, location };
-        recovery.retained = [...(recovery.retained || []), record];
-        save(recoveryDir, recovery);
-        m.retained = [...(m.retained || []), record];
+        record = { path: e.path, location };
+        m.moving = { path: e.path, slot, local, recoveryId };
         save(dir, m);
       }
       let moved = false;
@@ -335,6 +352,10 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
         if (e.current !== null) {
           fs.renameSync(dest, displaced);
           moved = true;
+          recovery.retained = [...(recovery.retained || []), record];
+          m.retained = [...(m.retained || []), record];
+          save(recoveryDir, recovery);
+          save(dir, m);
           if (!fs.lstatSync(displaced).isFile() || hashBuffer(fs.readFileSync(displaced)) !== e.current) {
             throw new Error("还原期间文件已变化: " + e.path);
           }
@@ -360,6 +381,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
         fs.rmSync(temp, { force: true });
       }
       (e.target === null ? removed : restored).push(e.path);
+      if (m.moving?.path === e.path) delete m.moving;
       processed.push(e.path);
       m.progress = progress();
       save(dir, m);
@@ -368,6 +390,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       }
     }
     m.recoveryId = recoveryId;
+    delete m.moving;
     delete m.progress;
     save(dir, m);
     return { ok: true, backupId, restored, removed, recoveryId };

@@ -421,6 +421,47 @@ test("rollback: saves through an old descriptor remain accessible after success"
   assert.equal(fs.readFileSync(path.join(base, location.slice(5)), "utf8"), "post-return save");
 });
 
+test("rollback: retry treats a processed file edited back to patch output as a conflict", t => {
+  const { file, read, rollback } = rollbackFixture(t);
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, "linkSync", (a, b) => {
+    if (b === file("old")) throw new Error("ENOSPC");
+    link(a, b);
+  });
+  assert.deepEqual(rollback().processed, ["a"]);
+  fault.mock.restore();
+  fs.writeFileSync(file("a"), "B\n");
+  assert.equal(rollback().conflicts[0].path, "a");
+  assert.equal(read("a"), "B\n");
+  assert.equal(fs.existsSync(file("old")), false);
+});
+
+for (const moved of [false, true]) {
+  test("rollback: interruption at rename, moved=" + moved, t => {
+    const { base, cfg, file, read, rollback } = rollbackFixture(t);
+    fs.writeFileSync(file("a"), "manual");
+    const rename = fs.renameSync;
+    const fault = t.mock.method(fs, "renameSync", (a, b) => {
+      if (a !== file("a")) return rename(a, b);
+      if (moved) rename(a, b);
+      throw new Error("interrupted");
+    });
+    const failure = rollback(rollback().confirmation);
+    fault.mock.restore();
+    assert.equal(failure.ok, false);
+    if (!moved) {
+      assert.equal(read("a"), "manual");
+      assert.equal(failure.retained, undefined);
+      assert.ok(listBackups(base).every(b => !b.retained));
+    }
+    const retry = rollback(rollback().confirmation);
+    assert.equal(retry.ok, true);
+    assert.equal(retry.recoveryId, failure.recoveryId);
+    assert.equal(rollbackBackup(base, cfg, retry.recoveryId).ok, true);
+    assert.equal(read("a"), "manual");
+  });
+}
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });
