@@ -46,10 +46,29 @@ function Initialize-AstraRuntime([string]$Root) {
 function Test-AstraGit {
   $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $git) { return $false }
+  $psi = [Diagnostics.ProcessStartInfo]::new($git.Source, '--version')
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = $null
   try {
-    & $git.Source --version 2>$null | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    $proc = [Diagnostics.Process]::Start($psi)
+    [void]$proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+    [void]$proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+    return $proc.WaitForExit(1000) -and $proc.ExitCode -eq 0
   } catch {
     return $false
+  } finally {
+    if ($proc) {
+      try {
+        if (!$proc.HasExited) {
+          $proc.Kill()
+          [void]$proc.WaitForExit(500)
+        }
+      } catch [InvalidOperationException] {
+        # Git exited between the liveness check and Kill().
+      } finally { $proc.Dispose() }
+    }
   }
 }

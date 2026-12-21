@@ -35,6 +35,7 @@ test('readiness and UI reject directories and failed reads before sending succes
   const dir = scratch(t);
   const src = path.join(dir, 'src');
   fs.cpSync('src', src, { recursive: true });
+  fs.copyFileSync('package.json', path.join(dir, 'package.json'));
   const ui = path.join(src, 'ui.html');
   const { createBridgeServer } = await import(pathToFileURL(path.join(src, 'server.mjs')));
   const launchId = randomUUID();

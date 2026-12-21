@@ -1,7 +1,8 @@
 ﻿#Requires -Version 5.1
 param(
   [ValidateSet("installed", "portable", "source", "docker")][string]$Layout,
-  [string]$ExplicitRoot
+  [string]$ExplicitRoot,
+  [switch]$PortableInstance
 )
 if ($Layout) { $env:ASTRA_MODE = $Layout }
 if ($ExplicitRoot) { $env:ASTRA_BRIDGE_ROOT = $ExplicitRoot }
@@ -36,6 +37,10 @@ function Read-BridgeSecrets {
     AdminKey     = Get-OrCreateToken "admin-key.txt"
     McpPathToken = Get-OrCreateToken "mcp-path.txt"
   }
+}
+
+function Show-PortableConflict {
+  [System.Windows.Forms.MessageBox]::Show("当前便携实例未启动。请检查本机端口 $Port 是否已被其他服务占用。已有服务保持运行。", "Astra Gemini") | Out-Null
 }
 
 function Invoke-TrayAction([scriptblock]$Action, [switch]$Fatal) {
@@ -73,9 +78,20 @@ function Show-BridgeError([string]$message) {
   [System.Windows.Forms.MessageBox]::Show($message, "Astra Gemini") | Out-Null
 }
 
+$eventName = 'Local\AstraGeminiTrayOpen'
+if ($PortableInstance) {
+  $directory = if ($env:ASTRA_BRIDGE_ROOT) { $env:ASTRA_BRIDGE_ROOT }
+    elseif ($env:KIMI_BRIDGE_ROOT) { $env:KIMI_BRIDGE_ROOT }
+    elseif ($env:ASTRA_MODE -eq 'installed') { Join-Path $env:LOCALAPPDATA 'AstraGemini' }
+    else { Join-Path $Root 'data' }
+  $key = [IO.Path]::GetFullPath($directory).TrimEnd('\').ToUpperInvariant()
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try { $eventName += '-' + [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))) }
+  finally { $hash.Dispose() }
+}
 $createdNew = $false
 $openRequest = [System.Threading.EventWaitHandle]::new(
-  $false, [System.Threading.EventResetMode]::AutoReset, "Local\AstraGeminiTrayOpen", [ref]$createdNew
+  $false, [System.Threading.EventResetMode]::AutoReset, $eventName, [ref]$createdNew
 )
 if (-not $createdNew) {
   [void]$openRequest.Set()
@@ -87,7 +103,11 @@ try {
   . (Join-Path $Root 'packaging/windows/service.ps1')
   . (Join-Path $Root 'packaging/windows/runtime.ps1')
   $NodeExe = Initialize-AstraRuntime $Root
-  Assert-BridgePort $Port
+  try { Assert-BridgePort $Port } catch {
+    if (!$PortableInstance) { throw }
+    Show-PortableConflict
+    exit 1
+  }
   $hasGit = Test-AstraGit
   $env:HOST = "127.0.0.1"
   $env:PORT = "$Port"

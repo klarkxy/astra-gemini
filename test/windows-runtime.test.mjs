@@ -178,3 +178,38 @@ test("late version callbacks cannot publish a superseded tunnel", async () => {
     assert.deepEqual(launches, [{ quick: true, named: false }]);
   } finally { manager.stop(); }
 });
+
+test("hung Git returns unavailable within two seconds and leaves no probe process", {
+  skip: process.platform !== "win32"
+}, t => {
+  const dir = fs.mkdtempSync(path.join(root, ".git-probe-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const pidFile = path.join(dir, "pid");
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    . ./packaging/windows/runtime.ps1
+    Add-Type -OutputAssembly (Join-Path $env:TEST_BIN 'git.exe') -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+public class GitProbe {
+  public static void Main(string[] args) {
+    if (args.Length != 1 || args[0] != "--version") Environment.Exit(2);
+    System.IO.File.WriteAllText(Environment.GetEnvironmentVariable("TEST_PID"), System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+    System.Threading.Thread.Sleep(4000);
+  }
+}
+'@
+    $env:Path = $env:TEST_BIN
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $available = Test-AstraGit
+    $elapsed = $watch.ElapsedMilliseconds
+    $probe = [int][IO.File]::ReadAllText($env:TEST_PID)
+    $alive = [bool](Get-Process -Id $probe -ErrorAction SilentlyContinue)
+    @($available, $elapsed, $alive) | ConvertTo-Json -Compress
+  `], { cwd: root, env: { ...process.env, TEST_BIN: dir, TEST_PID: pidFile }, encoding: "utf8", timeout: 20000 });
+  assert.equal(result.status, 0, result.stderr);
+  const [available, elapsed, alive] = JSON.parse(result.stdout);
+  assert.ok(elapsed < 2000, `Git probe took ${elapsed}ms`);
+  assert.equal(available, false);
+  assert.equal(alive, false);
+  assert.throws(() => process.kill(Number(fs.readFileSync(pidFile, "utf8")), 0), { code: "ESRCH" });
+});
