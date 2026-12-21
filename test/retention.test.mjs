@@ -565,3 +565,27 @@ test('200 tombstones with missing or damaged manifests release quota', t => {
   assert.doesNotThrow(() => assertBackupCapacity(f.base, 1));
   assert.ok(rollbackBackup(f.base, f.cfg, f.id).ok);
 });
+
+test('failed recovery publication after association remains protected and resumable', t => {
+  const f = fixture(t, 1);
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, 'renameSync', (src, dest) => {
+    if (path.basename(dest) === 'manifest.json') {
+      const m = JSON.parse(fs.readFileSync(src));
+      if (m.kind === 'recovery' && !m.preparing && m.status === 'completed') {
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }
+    }
+    return rename(src, dest);
+  });
+  const result = rollbackBackup(f.base, f.cfg, f.id);
+  fault.mock.restore();
+  assert.match(result.error, /ENOSPC/);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  assert.equal(backupPage(f.base, 1, true).eligible, 0);
+  assert.throws(() => rollbackBackup(f.base, f.cfg, result.recoveryId), /仅可还原/);
+  const retry = rollbackBackup(f.base, f.cfg, f.id);
+  assert.ok(retry.ok, retry.error);
+  assert.equal(retry.recoveryId, result.recoveryId);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'A\n');
+});
