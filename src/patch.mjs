@@ -226,14 +226,58 @@ function previewInputs(root, paths) {
   return { name: 'preview-' + crypto.randomUUID(), attributes: [...attributes] };
 }
 
+// Interrupted Git writes have no output hashes yet. Reproduce them from verified
+// inputs in a private directory, never by applying a patch to the user's project.
+function rebuildPreview(dir, manifest) {
+  const { name, attributes, patch } = manifest.preview;
+  const inputs = [
+    ...manifest.entries.filter(e => e.before !== null).map(e => [e.path, e.before, 'files']),
+    ...attributes.map(([rel, hash]) => [rel, hash, name])
+  ];
+  const base = path.resolve(dir, '../../..');
+  const bytes = inputs.reduce((sum, [rel, , source]) => {
+    checkBackupPath(rel);
+    return sum + patchBytes(resolveSafePath(dir, source + '/' + rel));
+  }, 0);
+  checkSpace(base, bytes * 2 + Buffer.byteLength(patch), base, []);
+  const work = path.join(base, 'preview-' + crypto.randomUUID());
+  fs.mkdirSync(work, { mode: 0o700 });
+  const outputs = new Map();
+  try {
+    for (const [rel, hash, source] of inputs) {
+      if (fileHash(dir, source + '/' + rel) !== hash) throw new Error('预演输入已变化');
+      const dest = resolveSafePath(work, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(path.join(dir, source, rel), dest, fs.constants.COPYFILE_EXCL);
+    }
+    const result = spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '--no-index', '--whitespace=nowarn', '-'], {
+      cwd: work, input: patch, env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(work) }
+    });
+    if (result.status !== 0) throw new Error('无法验证中断的预演');
+    for (const e of manifest.entries) outputs.set(e.path, fileHash(work, e.path));
+    return outputs;
+  } finally {
+    // This directory was created exclusively for this invocation. Never recursively
+    // remove a recovered preview or any unexpected entries in the replay directory.
+    const replay = { preview: { name: path.basename(work), attributes },
+      entries: manifest.entries.map(e => ({ path: e.path, before: e.before, after: outputs.get(e.path) })) };
+    removePreview(base, replay);
+  }
+}
+
 function previewFiles(dir, manifest) {
   const { name, attributes } = manifest.preview;
   if (!/^preview-[a-f0-9-]{36}$/.test(name)) throw new Error('预演目录无效');
   const inputs = [...manifest.entries, ...attributes.map(([path, before]) => ({ path, before }))];
+  let rebuilt;
   return inputs.map(({ path: rel, before, after }) => {
     checkBackupPath(rel);
     const current = fileHash(dir, name + '/' + rel);
-    if (current !== null && current !== before && current !== after) throw new Error('预演文件已变化，请保留原件');
+    if (current !== null && current !== before && current !== after) {
+      if (after !== undefined || !manifest.preview.patch || manifest.ready !== undefined) throw new Error('预演文件已变化，请保留原件');
+      rebuilt ??= rebuildPreview(dir, manifest);
+      if (current !== rebuilt.get(rel)) throw new Error('预演文件已变化，请保留原件');
+    }
     return path.join(dir, name, rel);
   });
 }
@@ -250,7 +294,7 @@ function removePreview(dir, manifest) {
   }
 }
 
-function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTargets, previous) {
+function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, { recoveryTargets, previous, patch }) {
   const createdAt = new Date().toISOString();
   const backupId = createdAt.replace(/[:.]/g, "-") + "_" + crypto.randomBytes(6).toString("hex");
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
@@ -259,7 +303,7 @@ function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTarget
   entries.push(...carried);
   const manifest = { backupId, createdAt, project: cfg.id, identity: identity(cfg.root),
     kind: recoveryTargets ? "recovery" : "patch", status: "pending", entries };
-  if (!recoveryTargets) manifest.preview = previewInputs(cfg.root, paths);
+  if (!recoveryTargets) manifest.preview = { ...previewInputs(cfg.root, paths), patch };
   const sources = entries.map((entry, i) => {
     if (entry.before === null) return null;
     const root = i < paths.length ? cfg.root : path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId, "files");
@@ -498,7 +542,7 @@ function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
     wasMoved));
   const matches = point => snapshot.every(e => point.entries.some(p => p.path === e.path && p.before === e.current));
   const recovery = previous && matches(previous) ? previous :
-    createBackup(bridgeRoot, cfg, snapshot.map(e => e.path), writes, progressBytes, snapshot.map(e => e.target), previous).manifest;
+    createBackup(bridgeRoot, cfg, snapshot.map(e => e.path), writes, progressBytes, { recoveryTargets: snapshot.map(e => e.target), previous }).manifest;
   const recoveryId = recovery.backupId;
   const processed = recovery.entries.filter(e => !paths.includes(e.path)).map(e => e.path);
   const progress = () => ({ processed, retained: m.retained, remaining: paths.filter(p => !processed.includes(p)), recoveryId });
@@ -738,7 +782,7 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
   }
 
   const previewBytes = writes.reduce((sum, [, size]) => sum + size, Buffer.byteLength(patch));
-  const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths, writes, previewBytes);
+  const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths, writes, previewBytes, { patch });
   const { backupId } = manifest;
 
   // Derive the expected bytes from the saved originals, independent of concurrent editor writes.
@@ -770,7 +814,8 @@ function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
       if (fileHash(projectCfg.root, entry.path) !== entry.before) throw new Error("预演期间文件已变化: " + entry.path);
     }
     outputSizes = touchedPaths.map(rel => [rel, patchBytes(path.join(preview, rel))]);
-    // Keep verified output hashes recoverable until every preview file is gone.
+    // Once output hashes are available the patch is no longer needed for recovery.
+    delete manifest.preview.patch;
     try {
       save(dir, manifest);
     } finally {

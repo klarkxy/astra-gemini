@@ -837,3 +837,58 @@ test('preview snapshot ENOSPC after the initial manifest still permits cleanup',
   assert.equal(cleanupBackups(f.base, backupPage(f.base).revision).removed, 1);
   assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
 });
+
+for (const modified of [false, true]) test(`Git preview exits before output hashes are saved (modified=${modified})`, t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const originalBytes = backupPage(f.base).bytes;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    const run = cp.spawnSync;
+    cp.spawnSync = (cmd, args, opts) => {
+      const result = run(cmd, args, opts);
+      if (cmd === 'git' && args.includes('apply') && opts.cwd.includes('preview-') && result.status === 0) {
+        if (fs.readFileSync(path.join(opts.cwd, 'a'), 'utf8') !== 'C\\n') process.exit(78);
+        process.exit(77);
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+    const { applyPatch } = await import('./src/patch.mjs');
+    applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] });
+  `, f.base, JSON.stringify(f.cfg), previewPatch], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  const page = backupPage(f.base);
+  assert.equal(page.eligible, 1);
+  const parent = path.dirname(f.dirs[0]);
+  const dir = path.join(parent, fs.readdirSync(parent).find(id => id !== f.id));
+  const m = JSON.parse(fs.readFileSync(f.manifest(dir)));
+  assert.equal(m.entries[0].after, undefined);
+  assert.equal(m.ready, undefined);
+  const preview = path.join(dir, m.preview.name);
+  const output = path.join(preview, 'a');
+  assert.equal(fs.readFileSync(output, 'utf8'), 'C\n');
+  if (modified) {
+    fs.writeFileSync(output, 'X\n');
+    assert.throws(() => cleanupBackups(f.base, page.revision));
+    assert.equal(backupPage(f.base, 1, true).eligible, 0);
+    assert.equal(fs.readFileSync(output, 'utf8'), 'X\n');
+    fs.writeFileSync(output, 'C\n');
+    const unknown = path.join(preview, 'unknown');
+    fs.writeFileSync(unknown, 'keep');
+    const blocked = backupPage(f.base);
+    assert.equal(cleanupBackups(f.base, blocked.revision).removed, 0);
+    assert.equal(fs.readFileSync(unknown, 'utf8'), 'keep');
+    assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+    return;
+  }
+  assert.equal(page.eligibleBytes, page.bytes - originalBytes);
+  assert.equal(cleanupBackups(f.base, page.revision).removed, 1);
+  assert.equal(backupPage(f.base).bytes, originalBytes);
+  assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
+});
