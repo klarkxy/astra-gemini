@@ -291,6 +291,18 @@ test("rollback: preview honors project Git EOL attributes", t => {
   assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
 });
 
+test("rollback: unprefixed blank context preserves the following creation", t => {
+  const { base, cfg, file } = rollbackFixture(t);
+  fs.writeFileSync(file("one"), "first\n\nlast\n");
+  const patch = "--- a/one\n+++ b/one\n@@ -1,3 +1,3 @@\n-first\n+changed\n\n last\n" +
+    "--- /dev/null\n+++ b/two\n@@ -0,0 +1 @@\n+created\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  assert.equal(fs.existsSync(file("two")), true);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(fs.existsSync(file("two")), false);
+});
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });

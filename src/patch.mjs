@@ -91,8 +91,9 @@ export function parsePatchPaths(patchText) {
       continue;
     }
     if (removed || added) {
-      if (line.startsWith("-") || line.startsWith(" ")) removed--;
-      if (line.startsWith("+") || line.startsWith(" ")) added--;
+      const context = line === "" || line.startsWith(" ");
+      if (line.startsWith("-") || context) removed--;
+      if (line.startsWith("+") || context) added--;
       continue;
     }
     if (line.startsWith("--- ") || line.startsWith("+++ ")) {
