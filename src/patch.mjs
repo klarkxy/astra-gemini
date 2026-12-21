@@ -198,6 +198,8 @@ function entryDigest(m) {
   return hashBuffer(JSON.stringify(fields));
 }
 
+const temporaryManifest = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/;
+
 function save(dir, manifest) {
   manifest.entryDigest = entryDigest(manifest);
   const temp = path.join(dir, crypto.randomUUID() + ".tmp");
@@ -392,12 +394,13 @@ function expectedPreviewHash(dir, rel, before, hunks, output) {
   return hash.update(source.subarray(offset)).digest('hex');
 }
 
-function previewFiles(dir, manifest) {
+function previewFiles(dir, manifest, files) {
   const { name, attributes } = manifest.preview;
   if (!/^preview-[a-f0-9-]{36}$/.test(name)) throw new Error('预演目录无效');
   const inputs = [...manifest.entries, ...attributes.map(([path, before]) => ({ path, before }))];
+  const hashes = new Map();
   let changes;
-  return inputs.map(({ path: rel, before, after }) => {
+  const verified = inputs.map(({ path: rel, before, after }) => {
     checkBackupPath(rel);
     const current = fileHash(dir, name + '/' + rel);
     if (current !== null && current !== before && current !== after) {
@@ -405,8 +408,22 @@ function previewFiles(dir, manifest) {
       changes ??= previewHunks(manifest.preview.patch);
       if (current !== expectedPreviewHash(dir, rel, before, changes.get(rel), path.join(dir, name, rel))) throw new Error('预演文件已变化，请保留原件');
     }
+    hashes.set(rel, current);
     return path.join(dir, name, rel);
   });
+  if (files && manifest.status === 'pending' && manifest.ready === undefined && manifest.preview.patch) {
+    const temps = [...files].filter(file => path.dirname(file) === dir && temporaryManifest.test(path.basename(file)));
+    if (temps.length === 1 && fs.lstatSync(temps[0]).isFile()) {
+      // Reconstruct exactly what save() would publish. Never trust hashes from the temporary file.
+      const checkpoint = structuredClone(manifest);
+      delete checkpoint.preview.patch;
+      for (const entry of checkpoint.entries) entry.after = hashes.get(entry.path);
+      checkpoint.entryDigest = entryDigest(checkpoint);
+      const expected = Buffer.from(JSON.stringify(checkpoint, null, 2));
+      if (fs.statSync(temps[0]).size === expected.length && fs.readFileSync(temps[0]).equals(expected)) verified.push(temps[0]);
+    }
+  }
+  return verified;
 }
 
 function removePreview(dir, manifest) {
@@ -557,7 +574,7 @@ function inventory(root, filter) {
           const names = fs.readdirSync(dir);
           try {
             for (const name of names) {
-              if (name !== 'manifest.json' && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/.test(name)) throw new Error('未知暂存文件');
+              if (name !== 'manifest.json' && !temporaryManifest.test(name)) throw new Error('未知暂存文件');
               const m = load(dir, project, backupId, true, name);
               if (m.status !== 'pending' || m.ready !== undefined || m.progress || m.moving || m.retained || m.recoveryId ||
                   (manifest && manifest.entryDigest !== m.entryDigest)) throw new Error('暂存清单状态异常');

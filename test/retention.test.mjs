@@ -1162,3 +1162,57 @@ for (const published of [false, true]) test(`first temporary manifest survives h
   assert.ok(fs.existsSync(f.manifest(f.dirs[0])));
   assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
 });
+
+test('second manifest crash releases the slot and bytes only for the verified preview checkpoint', t => {
+  const f = fixture(t, 1);
+  t.mock.restoreAll();
+  const before = backupPage(f.base);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { applyPatch } from './src/patch.mjs';
+    const rename = fs.renameSync;
+    let writes = 0;
+    fs.renameSync = (src, dest) => {
+      if (dest.endsWith('manifest.json') && ++writes === 2) process.exit(77);
+      return rename(src, dest);
+    };
+    applyPatch(process.argv[1], JSON.parse(process.argv[2]), { patch: process.argv[3] });
+  `, f.base, JSON.stringify(f.cfg), previewPatch], { encoding: 'utf8' });
+  assert.equal(child.status, 77, child.stderr);
+  fs.rmdirSync(path.join(f.base, '.bridge-backup.lock'));
+  const parent = path.dirname(f.dirs[0]);
+  const dir = path.join(parent, fs.readdirSync(parent).find(n => n !== f.id));
+  const temp = path.join(dir, fs.readdirSync(dir).find(n => n.endsWith('.tmp')));
+  const old = JSON.parse(fs.readFileSync(f.manifest(dir)));
+  const saved = fs.readFileSync(temp);
+  const next = JSON.parse(saved);
+  assert.equal(old.entries[0].after, undefined);
+  assert.equal(next.entries[0].after, crypto.hash('sha256', 'C\n'));
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  const preview = backupPage(f.base);
+  assert.equal(preview.eligible, 1);
+  assert.equal(preview.eligibleBytes, preview.bytes - before.bytes);
+  const lock = path.join(f.base, '.bridge-backup.lock');
+  fs.mkdirSync(lock);
+  assert.throws(() => cleanupBackups(f.base, preview.revision), /正在进行/);
+  fs.rmdirSync(lock);
+  for (const invalid of ['unknown', JSON.stringify({ ...next, ready: true }), JSON.stringify({ ...next, createdAt: 'other' }),
+    fs.readFileSync(f.manifest(f.dirs[0]), 'utf8'), JSON.stringify({ ...next, progress: {} })]) {
+    fs.writeFileSync(temp, invalid);
+    assert.throws(() => cleanupBackups(f.base, preview.revision));
+    assert.equal(backupPage(f.base, 1, true).eligible, 0);
+    assert.equal(fs.readFileSync(temp, 'utf8'), invalid);
+  }
+  fs.writeFileSync(temp, saved);
+  const extra = path.join(dir, crypto.randomUUID() + '.tmp');
+  fs.writeFileSync(extra, 'keep');
+  assert.equal(backupPage(f.base).eligible, 0);
+  assert.equal(fs.readFileSync(extra, 'utf8'), 'keep');
+  fs.unlinkSync(extra);
+  const retry = backupPage(f.base);
+  assert.equal(cleanupBackups(f.base, retry.revision).removed, 1);
+  assert.equal(backupPage(f.base).total, before.total);
+  assert.equal(backupPage(f.base).bytes, before.bytes);
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  assert.ok(applyPatch(f.base, f.cfg, { patch: previewPatch }).ok);
+});

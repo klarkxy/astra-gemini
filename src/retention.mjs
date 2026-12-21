@@ -208,7 +208,7 @@ export function retentionPlan(records, verify, reserve = false, previewFiles, lo
     const owned = m.entries.filter(e => e.before !== null).map(e => path.join(dir, "files", e.path));
     const preview = failedPreparation && m.kind === "patch" && m.preview;
     if (preview) {
-      try { owned.push(...previewFiles(dir, m)); }
+      try { owned.push(...previewFiles(dir, m, files)); }
       catch { continue; }
     }
     owned.push(path.join(dir, "manifest.json"));
