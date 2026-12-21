@@ -304,6 +304,11 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     if (recovery.identity !== m.identity || !matches(recovery)) {
       throw new Error("保存恢复点期间项目已变化");
     }
+    const recoveryDir = path.join(getBackupRoot(bridgeRoot, cfg.id), recoveryId);
+    const local = fs.statSync(cfg.root).dev !== fs.statSync(recoveryDir).dev;
+    const store = local ? resolveSafePath(cfg.root, ".bridge-backup/" + recoveryId) : recoveryDir;
+    const retainedRoot = path.join(store, "retained");
+    fs.mkdirSync(retainedRoot, { recursive: true });
     const checked = new Set();
     for (const e of changes) {
       let folder = path.dirname(resolveSafePath(cfg.root, e.path));
@@ -319,6 +324,17 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       } finally {
         fs.unlinkSync(probe);
       }
+      const source = path.join(folder, ".astra-" + crypto.randomUUID());
+      const target = path.join(retainedRoot, path.basename(source));
+      fs.writeFileSync(source, "", { flag: "wx" });
+      try {
+        fs.renameSync(source, target);
+      } catch (error) {
+        fs.unlinkSync(source);
+        if (error.code === "EXDEV") throw new Error("目标与保留目录跨卷，整批还原已停止: " + e.path);
+        throw error;
+      }
+      fs.unlinkSync(target);
       checked.add(folder);
     }
     m.progress = progress();
@@ -328,14 +344,10 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       if (identity(cfg.root) !== m.identity || fileHash(cfg.root, e.path) !== e.current) throw new Error("文件已变化: " + e.path);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const temp = path.join(path.dirname(dest), ".astra-" + crypto.randomUUID());
-      const recoveryDir = path.join(getBackupRoot(bridgeRoot, cfg.id), recoveryId);
       let displaced, record;
       if (e.current !== null) {
-        const local = fs.statSync(path.dirname(dest)).dev !== fs.statSync(recoveryDir).dev;
-        const store = local ? path.join(cfg.root, ".bridge-backup", recoveryId) : recoveryDir;
-        if (local) resolveSafePath(cfg.root, ".bridge-backup/" + recoveryId);
         const slot = crypto.randomUUID();
-        const retained = path.join(store, "retained", slot, e.path);
+        const retained = path.join(retainedRoot, slot, e.path);
         fs.mkdirSync(path.dirname(retained), { recursive: true });
         displaced = retained;
         const location = (local ? "项目目录/" : "桥接目录/") + path.relative(local ? cfg.root : bridgeRoot, retained);

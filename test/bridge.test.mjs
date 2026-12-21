@@ -462,6 +462,28 @@ for (const moved of [false, true]) {
   });
 }
 
+test("rollback: a mounted second directory rejects the batch before displacing the first file", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.mkdirSync(file("mounted"));
+  fs.writeFileSync(file("mounted/b"), "B\n");
+  const patch = ["a", "mounted/b"].map(p => "--- a/" + p + "\n+++ b/" + p + "\n@@ -1 +1 @@\n-B\n+C\n").join("");
+  const applied = applyPatch(base, cfg, { patch });
+  assert.equal(applied.ok, true, applied.error);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.dirname(src) === file("mounted") && path.dirname(dest) !== file("mounted")) {
+      throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+    }
+    return rename(src, dest);
+  });
+  const result = rollbackBackup(base, cfg, applied.backupId);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.processed, []);
+  assert.equal(read("a"), "C\n");
+  assert.equal(read("mounted/b"), "C\n");
+  assert.match(result.error, /跨卷/);
+});
+
 function initTempGitRepo(dir, { largeFile = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   spawnSync("git", ["init"], { cwd: dir });
