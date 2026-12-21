@@ -30,6 +30,7 @@ function Progress({ processed, remaining }: Pick<BackupInfo, "processed" | "rema
 export function BackupsPage() {
   const { status, refresh } = useStatus();
   const [dialog, setDialog] = useState<Restore | null>(null);
+  const [saved, setSaved] = useState<{ project: string; id: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const backups = status?.backups || [];
   const result = dialog?.result;
@@ -40,11 +41,13 @@ export function BackupsPage() {
 
   async function restore(b: BackupInfo) {
     setDialog(null);
+    setSaved(null);
     setBusy(true);
     try {
       const res = await api.rollback(b.project, b.backupId, confirmation);
-      if (res.ok) toast("已还原目标文件");
-      else setDialog({ backup: b, result: res });
+      if (!res.ok) setDialog({ backup: b, result: res });
+      else if (res.recoveryId) setSaved({ project: b.project, id: res.recoveryId });
+      else toast("文件已是目标状态");
       await refresh();
     } finally {
       setBusy(false);
@@ -65,6 +68,12 @@ export function BackupsPage() {
   return (
     <>
       {head}
+      {saved && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-sm break-all">
+          已还原 {saved.project} 的目标文件。还原前的内容已保存到本次恢复点。
+          {recoveryButton(saved.project, saved.id)}
+        </div>
+      )}
       <Block>
         {!backups.length ? (
           <Empty className="border-border border border-dashed">

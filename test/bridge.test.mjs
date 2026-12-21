@@ -80,6 +80,23 @@ test("rollback: a locally removed addition stops other files even when already a
   assert.equal(rollback(blocked.confirmation).ok, true);
 });
 
+test("rollback: the returned recovery ID selects this edit among similar recovery points", t => {
+  const { base, cfg, file, read, rollback } = rollbackFixture(t);
+  const first = rollback();
+  assert.equal(first.ok, true);
+  fs.writeFileSync(file("a"), "later edit");
+  fs.writeFileSync(file("new"), "added\n");
+  fs.unlinkSync(file("old"));
+  const second = rollback(rollback().confirmation);
+  assert.equal(second.ok, true);
+  const points = listBackups(base).filter(b => b.kind === "recovery");
+  assert.equal(points.length, 2);
+  assert.deepEqual(points[0].files, points[1].files);
+  assert.notEqual(first.recoveryId, second.recoveryId);
+  assert.equal(rollbackBackup(base, cfg, second.recoveryId).ok, true);
+  assert.equal(read("a"), "later edit");
+});
+
 test("rollback: reject alias reuse, moved and replaced directories", t => {
   const { base, cfg, file, read, rollback } = rollbackFixture(t);
   const original = cfg.root;
