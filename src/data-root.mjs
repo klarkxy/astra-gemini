@@ -26,8 +26,8 @@ export function resolveDataRoot({ root, env = process.env, programRoot = program
 }
 
 function readRecord(root) {
-  if (/\.incomplete-[a-z0-9]{6}$/i.test(path.basename(root))) {
-    throw new Error("备份未完成，请从原目录重试或选择已验证的正式备份");
+  if (/\.(?:incomplete|stage)-[a-z0-9]{6}$/i.test(path.basename(root))) {
+    throw new Error("迁移未完成，请从原目录重试或选择已验证的正式备份");
   }
   const file = path.join(root, record);
   if (!stat(file)) return null;

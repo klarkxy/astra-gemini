@@ -252,3 +252,35 @@ test("an interrupted backup is never published, retry produces a restorable back
   assert.equal(fs.readFileSync(path.join(restored, "projects.json"), "utf8"), "{}");
   assert.deepEqual(snapshot(programRoot), original);
 });
+
+test("hard interruption before target publication leaves an unusable stage and a restorable backup", t => {
+  const { programRoot, target, env } = fixture(t);
+  const address = loadIdentity(programRoot).address;
+  const projects = JSON.stringify({ demo: { root: programRoot, mode: "readonly", sdks: [] } });
+  fs.writeFileSync(path.join(programRoot, "projects.json"), projects);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { prepareDataRoot } from "./src/data-root.mjs";
+    const { programRoot, target, env } = JSON.parse(fs.readFileSync(0, "utf8"));
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === target) process.exit(74);
+      rename(from, to);
+    };
+    prepareDataRoot({ programRoot, env });
+  `], { input: JSON.stringify({ programRoot, target, env }) });
+  assert.equal(child.status, 74);
+  assert.ok(!fs.existsSync(target));
+  const parent = path.dirname(target);
+  const entries = fs.readdirSync(parent);
+  const stage = path.join(parent, entries.find(name => name.includes(".stage-")));
+  const { migration } = JSON.parse(fs.readFileSync(path.join(stage, ".astra-data.json"), "utf8"));
+  assert.deepEqual(entries.filter(name => name.includes(".backup-")), [migration.backup]);
+  const restore = source => prepareDataRoot({ env: { PORT: "0", ASTRA_MIGRATE_FROM: source, ASTRA_BRIDGE_ROOT: target } });
+  assert.throws(() => prepareDataRoot({ root: stage }), /未完成/);
+  assert.throws(() => restore(stage), /未完成/);
+  assert.deepEqual(fs.readdirSync(parent), entries);
+  assert.equal(restore(path.join(parent, migration.backup)), target);
+  assert.equal(loadIdentity(target).address, address);
+  assert.equal(fs.readFileSync(path.join(target, "projects.json"), "utf8"), projects);
+});
