@@ -3,41 +3,74 @@ import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useStatus } from "@/lib/status";
-import type { BackupInfo } from "@/lib/types";
+import type { BackupInfo, RollbackResult } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Block, ConfirmDialog, PageHead, SkeletonRows } from "@/components/bits";
+import { Block, PageHead, SkeletonRows } from "@/components/bits";
+import {
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle
+} from "@/components/ui/alert-dialog";
+
+const labels = { pending: "处理中", completed: "已完成", failed: "失败", legacy: "旧版", corrupt: "已损坏" };
+
+type Restore = { backup: BackupInfo; result?: RollbackResult };
+
+function Progress({ processed, remaining }: Pick<BackupInfo, "processed" | "remaining">) {
+  if (!processed && !remaining) return null;
+  return (
+    <div className="text-xs whitespace-normal break-all">
+      <p>已处理：{processed?.join("、") || "无"}</p>
+      <p>未处理：{remaining?.join("、") || "无"}</p>
+    </div>
+  );
+}
 
 export function BackupsPage() {
   const { status, refresh } = useStatus();
-  const [target, setTarget] = useState<BackupInfo | null>(null);
+  const [dialog, setDialog] = useState<Restore | null>(null);
+  const [busy, setBusy] = useState(false);
+  const backups = status?.backups || [];
+  const result = dialog?.result;
+  const conflicts = result?.conflicts;
+  const confirmation = conflicts?.length ? result?.confirmation : undefined;
+  const head = <PageHead title="备份回滚" sub="仅还原 apply_patch 涉及的目标文件，无法撤销脚本执行产生的副作用。" />;
+  if (!status) return <>{head}<SkeletonRows /></>;
 
-  if (!status) {
-    return (
-      <>
-        <PageHead title="备份回滚" sub="AI 每次修改本机文件前都会自动保存底稿，可一键还原到修改前的状态。" />
-        <SkeletonRows />
-      </>
-    );
+  async function restore(b: BackupInfo) {
+    setDialog(null);
+    setBusy(true);
+    try {
+      const res = await api.rollback(b.project, b.backupId, confirmation);
+      if (res.ok) toast("已还原目标文件");
+      else setDialog({ backup: b, result: res });
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
   }
-  const backups = status.backups || [];
 
-  async function doRollback(b: BackupInfo) {
-    const res = await api.rollback(b.project, b.backupId);
-    toast(res.ok ? "已成功还原原文件！" : res.error || "还原失败");
-    refresh();
+  function recoveryButton(project: string, id?: string) {
+    if (!id) return null;
+    const point = backups.find(b => b.project === project && b.backupId === id && b.kind === "recovery");
+    return (
+      <Button size="sm" variant="outline" disabled={busy || point?.status !== "completed"}
+        onClick={() => point && setDialog({ backup: point })}>
+        还原恢复点 {id}
+      </Button>
+    );
   }
 
   return (
     <>
-      <PageHead title="备份回滚" sub="AI 每次修改本机文件前都会自动保存底稿，可一键还原到修改前的状态。" />
+      {head}
       <Block>
         {!backups.length ? (
           <Empty className="border-border border border-dashed">
             <EmptyHeader>
               <EmptyTitle>还没有自动备份记录</EmptyTitle>
-              <EmptyDescription>当 AI 修改过你的代码后，这里会自动出现可一键还原的快照。</EmptyDescription>
+              <EmptyDescription>使用 apply_patch 修改文件后，备份会显示在这里。</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
@@ -46,7 +79,7 @@ export function BackupsPage() {
               <TableRow>
                 <TableHead>时间</TableHead>
                 <TableHead>项目</TableHead>
-                <TableHead>改动文件</TableHead>
+                <TableHead>目标文件</TableHead>
                 <TableHead>操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -54,7 +87,7 @@ export function BackupsPage() {
               <AnimatePresence initial={false}>
                 {backups.map((b) => (
                   <motion.tr
-                    key={b.backupId}
+                    key={JSON.stringify([b.project, b.backupId])}
                     layout
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
@@ -63,10 +96,23 @@ export function BackupsPage() {
                     className="border-border border-b transition-colors"
                   >
                     <TableCell>{String(b.createdAt || "").replace("T", " ").slice(0, 19)}</TableCell>
-                    <TableCell><strong>{b.project}</strong></TableCell>
-                    <TableCell><code className="font-mono text-xs">{(b.files || []).join(", ")}</code></TableCell>
                     <TableCell>
-                      <Button variant="outline" size="sm" className="text-destructive" onClick={() => setTarget(b)}>一键还原</Button>
+                      <strong>{b.project}</strong>
+                      <div>{b.kind === "recovery" ? "恢复点" : "补丁备份"} · {labels[b.status] || "未知"}</div>
+                      <code className="text-xs">{b.backupId}</code>
+                    </TableCell>
+                    <TableCell className="max-w-sm whitespace-normal break-all">
+                      <code className="font-mono text-xs">{b.files?.join("、")}</code>
+                      <Progress {...b} />
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-col items-start gap-2">
+                        <Button variant="outline" size="sm" className="text-destructive"
+                          disabled={busy || b.status !== "completed"} onClick={() => setDialog({ backup: b })}>
+                          {b.remaining?.length && b.status === "completed" ? "重试还原" : "还原"}
+                        </Button>
+                        {recoveryButton(b.project, b.recoveryId)}
+                      </div>
                     </TableCell>
                   </motion.tr>
                 ))}
@@ -76,17 +122,43 @@ export function BackupsPage() {
         )}
       </Block>
 
-      <ConfirmDialog
-        open={target !== null}
-        onOpenChange={(o) => !o && setTarget(null)}
-        title="还原备份"
-        description={`确定将项目 "${target?.project}" 还原到这次备份前的状态？`}
-        confirmText="一键还原"
-        onConfirm={() => {
-          if (target) void doRollback(target);
-          setTarget(null);
-        }}
-      />
+      <AlertDialog open={!!dialog} onOpenChange={open => !open && setDialog(null)}>
+        {dialog && (
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {conflicts?.length ? "文件冲突，整批还原已中止" : result ? "还原失败" : "确认还原"}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="break-all">
+                {dialog.backup.project} · {dialog.backup.backupId}
+                <br />
+                {result?.error || (!result && "还原下列文件？如有冲突，整批操作会中止。")}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <div className="max-h-[45vh] space-y-3 overflow-auto text-sm break-all">
+              <p>整批目标：{dialog.backup.files?.join("、")}</p>
+              {conflicts?.map(c => (
+                <div key={c.path} className="border-t pt-2">
+                  <strong>{c.path}</strong>
+                  <p>预期：<code>{c.expected ?? "不存在"}</code></p>
+                  <p>当前：<code>{c.current ?? "不存在"}</code></p>
+                  <p>还原后：<code>{c.target ?? "不存在"}</code></p>
+                </div>
+              ))}
+              {result && <Progress {...result} />}
+              {recoveryButton(dialog.backup.project, result?.recoveryId)}
+            </div>
+            {confirmation && <p className="text-destructive text-sm">继续会先保存当前文件为恢复点，再按备份覆盖整批目标，包括删除备份中不存在的文件。</p>}
+            <AlertDialogFooter>
+              <AlertDialogCancel>取消</AlertDialogCancel>
+              <Button variant="destructive" disabled={busy || dialog.backup.status !== "completed"}
+                onClick={() => void restore(dialog.backup)}>
+                {confirmation ? "保存恢复点并覆盖整批" : result ? "重新检查并重试" : "确认还原"}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        )}
+      </AlertDialog>
     </>
   );
 }

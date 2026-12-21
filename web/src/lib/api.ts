@@ -1,6 +1,7 @@
 import type {
   EnvItem,
   RemoteStatus,
+  RollbackResult,
   StatusResponse
 } from "./types";
 
@@ -98,8 +99,8 @@ export const api = {
     req<ApiResult>("POST", "/api/tree/upstream", body),
   removeChild: (nodeId: string) =>
     req<ApiResult>("DELETE", `/api/tree/children/${encodeURIComponent(nodeId)}`),
-  rollback: (project: string, backupId: string) =>
-    req<ApiResult>("POST", "/api/backups/rollback", { project, backupId }),
+  rollback: (project: string, backupId: string, confirmation?: string) =>
+    req<RollbackResult>("POST", "/api/backups/rollback", { project, backupId, confirmation }),
   tunnelStart: () => req<ApiResult>("POST", "/api/tunnel/start"),
   tunnelStop: () => req<ApiResult>("POST", "/api/tunnel/stop"),
   saveTunnelConfig: (body: { mode: string; publicUrl: string; token?: string }) =>

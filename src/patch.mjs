@@ -101,88 +101,183 @@ function getBackupRoot(bridgeRoot, projectId) {
   return path.join(bridgeRoot, ".bridge-backup", projectId);
 }
 
-function createBackup(bridgeRoot, projectCfg, relPaths) {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const suffix = crypto.randomBytes(3).toString("hex");
-  const backupId = `${stamp}_${suffix}`;
-  const backupDir = path.join(getBackupRoot(bridgeRoot, projectCfg.id), backupId);
-  fs.mkdirSync(backupDir, { recursive: true });
+function identity(root) {
+  const real = fs.realpathSync.native(root);
+  const stat = fs.statSync(real, { bigint: true });
+  if (!stat.isDirectory()) throw new Error("项目根目录无效");
+  return hashBuffer(JSON.stringify([real, String(stat.dev), String(stat.ino)]));
+}
 
-  const entries = [];
-  for (const rel of relPaths) {
-    const abs = resolveSafePath(projectCfg.root, rel);
-    const existed = fs.existsSync(abs);
-    if (existed) {
-      const dest = path.join(backupDir, "files", rel);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(abs, dest);
+function fileHash(root, rel) {
+  const abs = resolveSafePath(root, rel);
+  for (let p = abs; p !== path.resolve(root); p = path.dirname(p)) {
+    const stat = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (stat && !(p === abs ? stat.isFile() : stat.isDirectory())) {
+      throw new Error("路径类型已改变或包含链接: " + rel);
     }
-    entries.push({ path: rel, existed });
   }
+  return fs.lstatSync(abs, { throwIfNoEntry: false }) ? hashBuffer(fs.readFileSync(abs)) : null;
+}
 
-  fs.writeFileSync(
-    path.join(backupDir, "manifest.json"),
-    JSON.stringify({ backupId, project: projectCfg.id, createdAt: new Date().toISOString(), entries }, null, 2),
-    "utf8"
-  );
-  return backupId;
+function save(dir, manifest) {
+  const temp = path.join(dir, crypto.randomUUID() + ".tmp");
+  try {
+    fs.writeFileSync(temp, JSON.stringify(manifest, null, 2), { flag: "wx", flush: true });
+    fs.renameSync(temp, path.join(dir, "manifest.json"));
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function createBackup(bridgeRoot, cfg, paths, recoveryTargets) {
+  const createdAt = new Date().toISOString();
+  const backupId = createdAt.replace(/[:.]/g, "-") + "_" + crypto.randomBytes(6).toString("hex");
+  const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
+  const entries = paths.map(rel => ({ path: rel, before: fileHash(cfg.root, rel) }));
+  const manifest = { backupId, createdAt, project: cfg.id, identity: identity(cfg.root),
+    kind: recoveryTargets ? "recovery" : "patch", status: "pending", entries };
+  fs.mkdirSync(dir, { recursive: true });
+  save(dir, manifest);
+  try {
+    for (const [i, entry] of entries.entries()) {
+      if (entry.before !== null) {
+        const dest = path.join(dir, "files", entry.path);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(resolveSafePath(cfg.root, entry.path), dest, fs.constants.COPYFILE_EXCL);
+        if (fileHash(dir, "files/" + entry.path) !== entry.before) throw new Error("备份期间文件已变化");
+      }
+      if (recoveryTargets) entry.after = recoveryTargets[i];
+    }
+    if (recoveryTargets) {
+      manifest.status = "completed";
+      save(dir, manifest);
+    }
+    return { dir, manifest };
+  } catch (error) {
+    manifest.status = "failed";
+    save(dir, manifest);
+    throw error;
+  }
+}
+
+function validHash(value) {
+  return value === null || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
+}
+
+function load(dir, project, backupId) {
+  const m = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+  if (m.project !== project || m.backupId !== backupId || typeof m.createdAt !== "string" ||
+      !Array.isArray(m.entries) || !m.entries.length) throw new Error("备份清单损坏");
+  const seen = new Set();
+  for (const e of m.entries) {
+    const rel = e.path;
+    if (typeof rel !== "string" || /[\\:\0]/.test(rel) || rel.split("/").some(p => !p || p === "." || p === "..")) {
+      throw new Error("备份路径无效");
+    }
+    const key = process.platform === "win32" ? rel.toLowerCase() : rel;
+    if (seen.has(key)) throw new Error("备份路径重复");
+    seen.add(key);
+    if (m.status !== undefined && (!validHash(e.before) || (m.status === "completed" && !validHash(e.after)))) {
+      throw new Error("备份文件状态损坏");
+    }
+  }
+  if (m.status === undefined) return { ...m, progress: undefined, status: "legacy", kind: "patch" };
+  if (m.progress !== undefined) {
+    const { processed, remaining, recoveryId } = m.progress;
+    if (!Array.isArray(processed) || !Array.isArray(remaining) || typeof recoveryId !== "string" ||
+        ![...processed, ...remaining].every(rel => m.entries.some(e => e.path === rel))) {
+      throw new Error("还原进度损坏");
+    }
+  }
+  if (!["completed", "pending", "failed"].includes(m.status) || !["patch", "recovery"].includes(m.kind) ||
+      !m.identity || !validHash(m.identity)) throw new Error("备份状态无效");
+  return m;
 }
 
 export function listBackups(bridgeRoot, projectId = null) {
   const base = path.join(bridgeRoot, ".bridge-backup");
   if (!fs.existsSync(base)) return [];
-  const projectDirs = projectId ? [projectId] : fs.readdirSync(base);
   const results = [];
-
-  for (const pid of projectDirs) {
-    const pDir = path.join(base, pid);
-    if (!fs.existsSync(pDir) || !fs.statSync(pDir).isDirectory()) continue;
-    for (const bid of fs.readdirSync(pDir)) {
-      const mPath = path.join(pDir, bid, "manifest.json");
-      if (!fs.existsSync(mPath)) continue;
+  for (const project of projectId ? [projectId] : fs.readdirSync(base)) {
+    const parent = path.join(base, project);
+    if (!fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const backupId of fs.readdirSync(parent)) {
+      const dir = path.join(parent, backupId);
       try {
-        const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
-        results.push({
-          project: m.project || pid,
-          backupId: m.backupId || bid,
-          createdAt: m.createdAt || "",
-          files: (m.entries || []).map((e) => e.path)
-        });
+        const m = load(dir, project, backupId);
+        results.push({ project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind,
+          files: m.entries.map(e => e.path), processed: m.progress?.processed,
+          remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId });
       } catch {
-        // ignore corrupt manifest
+        results.push({ project, backupId, createdAt: "", status: "corrupt", kind: "patch", files: [] });
       }
     }
   }
-  return results.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")).slice(0, 50);
+  return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
 }
 
-export function rollbackBackup(bridgeRoot, projectCfg, backupId) {
-  if (!backupId || /[/\\]/.test(backupId) || backupId.includes("..")) {
-    throw new Error(`Invalid backupId: ${backupId}`);
+export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
+  if (typeof backupId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(backupId)) throw new Error("Invalid backupId");
+  if (cfg.mode === "readonly") throw new Error("只读项目无法还原");
+  const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
+  const m = load(dir, cfg.id, backupId);
+  if (m.status !== "completed") throw new Error("仅可还原已完成且归属明确的备份");
+  if (identity(cfg.root) !== m.identity) throw new Error("项目目录已变更，无法还原");
+  const plan = m.entries.map(({ path: rel, before, after }) => {
+    if (isDeniedPath(rel, cfg.deny)) throw new Error("受保护的路径: " + rel);
+    if (before !== null && fileHash(dir, "files/" + rel) !== before) throw new Error("底稿缺失或损坏: " + rel);
+    return { path: rel, expected: after, current: fileHash(cfg.root, rel), target: before };
+  });
+  const changes = plan.filter(e => e.current !== e.target);
+  const conflicts = plan.filter(e => e.current !== e.expected &&
+    !(e.current === e.target && m.progress?.processed.includes(e.path)));
+  const revision = hashBuffer(JSON.stringify([cfg.id, m.identity, backupId, plan]));
+  if ((conflicts.length || confirmation !== undefined) && confirmation !== revision) {
+    return { ok: false, conflicts, confirmation: revision, error: "文件状态已变化，请重新确认" };
   }
-  const backupDir = path.join(getBackupRoot(bridgeRoot, projectCfg.id), backupId);
-  const manifestPath = path.join(backupDir, "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`Backup "${backupId}" not found for project "${projectCfg.id}".`);
-  }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const restored = [];
-  const removed = [];
-
-  for (const entry of manifest.entries) {
-    const abs = resolveSafePath(projectCfg.root, entry.path);
-    if (entry.existed) {
-      const src = path.join(backupDir, "files", entry.path);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.copyFileSync(src, abs);
-      restored.push(entry.path);
-    } else if (fs.existsSync(abs)) {
-      fs.unlinkSync(abs);
-      removed.push(entry.path);
+  const restored = [], removed = [];
+  if (!changes.length) return { ok: true, backupId, restored, removed };
+  const paths = changes.map(e => e.path);
+  const recovery = createBackup(bridgeRoot, cfg, paths, changes.map(e => e.target)).manifest;
+  const recoveryId = recovery.backupId;
+  const processed = [];
+  const progress = () => ({ processed, remaining: paths.slice(processed.length), recoveryId });
+  try {
+    if (recovery.identity !== m.identity || changes.some((e, i) => e.current !== recovery.entries[i].before)) {
+      throw new Error("保存恢复点期间项目已变化");
     }
+    m.progress = progress();
+    save(dir, m);
+    for (const e of changes) {
+      const dest = resolveSafePath(cfg.root, e.path);
+      if (identity(cfg.root) !== m.identity || fileHash(cfg.root, e.path) !== e.current) throw new Error("文件已变化: " + e.path);
+      if (e.target === null) {
+        fs.unlinkSync(dest);
+        removed.push(e.path);
+      } else {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        const temp = path.join(path.dirname(dest), ".astra-" + crypto.randomUUID());
+        try {
+          fs.copyFileSync(path.join(dir, "files", e.path), temp, fs.constants.COPYFILE_EXCL);
+          if (hashBuffer(fs.readFileSync(temp)) !== e.target || fileHash(cfg.root, e.path) !== e.current) {
+            throw new Error("还原期间文件已变化: " + e.path);
+          }
+          fs.renameSync(temp, dest);
+        } finally {
+          fs.rmSync(temp, { force: true });
+        }
+        restored.push(e.path);
+      }
+      processed.push(e.path);
+      m.progress = progress();
+      save(dir, m);
+    }
+    delete m.progress;
+    save(dir, m);
+    return { ok: true, backupId, restored, removed, recoveryId };
+  } catch (error) {
+    return { ok: false, error: error.message, ...progress() };
   }
-
-  return { ok: true, backupId, restored, removed };
 }
 
 export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
@@ -276,7 +371,8 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     return { ok: true, dryRun: true, patchSha256: actualPatchSha256, files: touchedPaths };
   }
 
-  const backupId = createBackup(bridgeRoot, projectCfg, touchedPaths);
+  const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths);
+  const { backupId } = manifest;
 
   const applied = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
     cwd: projectCfg.root,
@@ -284,6 +380,8 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     encoding: "utf8"
   });
   if (applied.status !== 0) {
+    manifest.status = "failed";
+    save(dir, manifest);
     return {
       ok: false,
       backupId,
@@ -292,10 +390,18 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     };
   }
 
-  const postHashes = {};
-  for (const rel of touchedPaths) {
-    const abs = resolveSafePath(projectCfg.root, rel);
-    postHashes[rel] = fs.existsSync(abs) ? hashBuffer(fs.readFileSync(abs), "sha256") : null;
+  const postHashes = Object.create(null);
+  try {
+    for (const entry of manifest.entries) {
+      entry.after = fileHash(projectCfg.root, entry.path);
+      postHashes[entry.path] = entry.after;
+    }
+    manifest.status = "completed";
+    save(dir, manifest);
+  } catch (error) {
+    manifest.status = "failed";
+    save(dir, manifest);
+    return { ok: false, backupId, files: touchedPaths, error: error.message };
   }
 
   return {

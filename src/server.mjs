@@ -992,8 +992,8 @@ export function createBridgeServer(options = {}) {
         if (req.method === "POST" && url.pathname === "/api/backups/rollback") {
           const body = JSON.parse(await readBody(req));
           const projectCfg = getProject(projectsConfigPath, body.project);
-          const result = rollbackBackup(bridgeRoot, projectCfg, body.backupId);
-          recordLog("一键还原", `${body.project} <- ${body.backupId}`);
+          const result = rollbackBackup(bridgeRoot, projectCfg, body.backupId, body.confirmation);
+          recordLog(result.ok ? "一键还原" : "还原未完成", `${body.project} <- ${body.backupId}`);
           sendJson(req, res, 200, result);
           return;
         }
