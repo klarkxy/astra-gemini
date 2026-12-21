@@ -736,7 +736,7 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
     const capturedJson = JSON.parse(capturedBody);
     assert.equal(capturedJson.error, "server_error");
     assert.equal(capturedJson.client_id, undefined);
-    assert.equal(logged.some((e) => e.event === "OAuth 状态持久化失败" && e.detail.includes("unwritable-dir")), true);
+    assert.equal(logged.some((e) => e.event === "OAuth 状态持久化失败" && /^unwritable-dir \([A-Z0-9_]+\)$/.test(e.detail)), true);
   } finally {
     server.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -781,7 +781,27 @@ test("AUTH_MODE=none stays open and OAuth authorize still fails closed without a
   }
 });
 
-test("OAuth persistence failures fail closed with rollback, and persisted state survives restart", async () => {
+test("Only persisted registrations consume the per-IP quota", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-quota-"));
+  const bridgeRoot = makeTempBridgeRoot(tmp, "bridge");
+  const statePath = path.join(bridgeRoot, "oauth-state.json");
+  const server = createBridgeServer({ bridgeRoot, authMode: "bearer", authToken: "quota-test", oauthRegisterLimit: 1 });
+  try {
+    await listenOn(server);
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const register = () => registerClient(base, { redirect_uris: ["https://client.example.com/cb"] });
+    fs.mkdirSync(statePath);
+    assert.equal((await register()).status, 500);
+    fs.rmdirSync(statePath);
+    assert.equal((await register()).status, 201);
+    assert.equal((await register()).status, 429);
+  } finally {
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("OAuth persistence failures fail closed with rollback, and persisted state survives restart", async (t) => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-persist-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   const clientToken = "persist-client-tok";
@@ -801,6 +821,7 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     nodeId: "oauth-persist",
     authMode: "bearer",
     authToken: clientToken,
+    adminKey: clientToken,
     oauthMaxClients: 1
   });
   await listenOn(server);
@@ -864,6 +885,23 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     assert.equal(stateAfterToken.includes(refresh1), false);
     assert.ok(stateAfterToken.includes(clientA));
 
+    const persisted = JSON.parse(stateAfterToken);
+    const digest = (token) => crypto.createHash("sha256").update(token).digest("hex");
+    assert.deepEqual(Object.keys(persisted.accessTokens), [digest(access1)]);
+    assert.deepEqual(Object.keys(persisted.refreshTokens), [digest(tokenRes.body.refresh_token)]);
+    assert.equal((await postToken(base, tokenFields)).body.error, "invalid_grant");
+    const checkLogs = async () => {
+      const status = await fetch(base + "/api/status", { headers: { "X-Astra-Admin": clientToken } });
+      const { logs } = await status.json();
+      assert.ok(logs.some(({ event }) => event === "OAuth 状态持久化失败"));
+      for (const { event, detail } of logs) {
+        for (const value of [tmpBase, clientToken, code1, verifier, access1, tokenRes.body.refresh_token, redirectUri]) {
+          assert.equal((event + detail).includes(value), false);
+        }
+      }
+    };
+    await checkLogs();
+
     // 3. Restart consistency: persisted client and token work after restart.
     server.close();
     server = createBridgeServer({
@@ -871,6 +909,7 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
       nodeId: "oauth-persist",
       authMode: "bearer",
       authToken: clientToken,
+      adminKey: clientToken,
       oauthMaxClients: 1
     });
     await listenOn(server);
@@ -889,6 +928,7 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     assert.equal(failedRefresh.body.error, "server_error");
     assert.equal(failedRefresh.body.access_token, undefined);
     assert.equal(failedRefresh.body.refresh_token, undefined);
+    await checkLogs();
     unblockWrites();
 
     const refreshed = await postToken(base, {
@@ -908,18 +948,50 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
       nodeId: "oauth-persist",
       authMode: "bearer",
       authToken: clientToken,
+      adminKey: clientToken,
       oauthMaxClients: 1
     });
     await listenOn(server);
     base = `http://127.0.0.1:${server.address().port}`;
     assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 200);
-    const oldRefreshReplay = await postToken(base, {
-      grant_type: "refresh_token",
-      client_id: clientA,
-      refresh_token: refresh1
+    const replay = () => postToken(base, {
+      grant_type: "refresh_token", client_id: clientA, refresh_token: tokenRes.body.refresh_token
     });
+    blockWrites();
+    const failedReplay = await replay();
+    assert.equal(failedReplay.status, 500);
+    assert.equal(failedReplay.body.error, "server_error");
+    assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 200);
+    unblockWrites();
+    const oldRefreshReplay = await replay();
     assert.equal(oldRefreshReplay.status, 400);
     assert.equal(oldRefreshReplay.body.error, "invalid_grant");
+    assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 401);
+    const revoked = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.deepEqual(revoked.accessTokens, {});
+    assert.deepEqual(revoked.refreshTokens, {});
+
+    const page2 = await getAuthorize(base, authParams);
+    const auth2 = await postAuthorize(base, { ...authParams, csrf: page2.csrf, password: clientToken });
+    const fresh = await postToken(base, { ...tokenFields, code: new URL(auth2.location).searchParams.get("code") });
+    assert.equal(fresh.status, 200);
+    const active = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const expiry = active.refreshTokens[digest(fresh.body.refresh_token)].exp;
+    t.mock.method(Date, "now", () => expiry);
+    const expired = () => postToken(base, {
+      grant_type: "refresh_token", client_id: clientA, refresh_token: fresh.body.refresh_token
+    });
+    blockWrites();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failedCleanup = await expired();
+      assert.equal(failedCleanup.status, 500);
+      assert.equal(failedCleanup.body.error, "server_error");
+    }
+    unblockWrites();
+    const cleaned = await expired();
+    assert.equal(cleaned.status, 400);
+    assert.equal(cleaned.body.error, "invalid_grant");
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")).refreshTokens, {});
   } finally {
     server.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
