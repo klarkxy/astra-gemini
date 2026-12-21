@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 const SUBCOMMANDS = ["build", "test", "vet"];
 
 export const meta = {
+  lazy: true,
   name: "go",
   title: "Go 构建与测试",
   category: "Go",

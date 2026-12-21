@@ -1,3 +1,4 @@
+import { createToolQueue } from "./tool-queue.mjs";
 import { projectPermissions } from "./registry.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -118,23 +119,21 @@ async function main() {
       return;
     }
 
-    const sdkNamespace = Object.create(null);
-    const ctx = {
-      bridgeRoot,
-      project: projectCfg
-    };
-
-    for (const entry of sdkEntries) {
-      const mod = await import(pathToFileURL(entry.file).href);
-      if (typeof mod.createSdk === "function") {
-        sdkNamespace[entry.name] = Object.freeze(mod.createSdk(ctx));
-      }
-    }
-    Object.freeze(sdkNamespace);
-
-    const sdkShape = {};
-    for (const [name, sdkObj] of Object.entries(sdkNamespace)) {
-      sdkShape[name] = Object.keys(sdkObj).filter((k) => typeof sdkObj[k] === "function");
+    const schedule = createToolQueue();
+    const registry = new Map();
+    const sdkShape = Object.create(null);
+    const ctx = { bridgeRoot, project: projectCfg };
+    for (const { name, file } of sdkEntries) {
+      const mod = await import(pathToFileURL(file).href);
+      if (typeof mod.createSdk !== "function") continue;
+      let instance;
+      const get = () => instance ??= Object.freeze(mod.createSdk(ctx));
+      const methods = mod.meta?.functions;
+      const names = mod.meta?.lazy === true && methods
+        ? Object.keys(methods)
+        : Object.keys(get()).filter((key) => typeof get()[key] === "function");
+      sdkShape[name] = names;
+      registry.set(name, { get, methods, names });
     }
 
     const clampedTimeout = Math.max(1000, Math.min(Number(timeoutMs) || 30_000, 120_000));
@@ -187,7 +186,7 @@ async function main() {
       });
 
       child.on("message", async (msg) => {
-        if (!msg || typeof msg !== "object") return;
+        if (settled || !msg || typeof msg !== "object") return;
         if (msg.type === "call") {
           const reply = (ok, valueOrError) => {
             try {
@@ -201,22 +200,30 @@ async function main() {
             }
           };
           const { sdk, fn, args } = msg;
+          const entry = registry.get(sdk);
           if (
             typeof sdk !== "string" ||
             typeof fn !== "string" ||
             !Array.isArray(args) ||
-            !Object.hasOwn(sdkNamespace, sdk) ||
-            !Object.hasOwn(sdkNamespace[sdk], fn) ||
-            typeof sdkNamespace[sdk][fn] !== "function"
+            !entry?.names.includes(fn)
           ) {
             reply(false, "Unknown SDK function.");
             return;
           }
           try {
-            const value = await sdkNamespace[sdk][fn](...args);
+            const readOnly = entry.methods?.[fn]?.readOnly === true;
+            const value = await schedule(readOnly, () => {
+              if (settled) return;
+              const instance = entry.get();
+              if (!Object.hasOwn(instance, fn) || typeof instance[fn] !== "function") {
+                throw new Error("Unknown SDK function.");
+              }
+              return instance[fn](...args);
+            });
+            if (settled) return;
             reply(true, JSON.parse(JSON.stringify(value ?? null)));
           } catch (err) {
-            reply(false, err?.message || String(err));
+            if (!settled) reply(false, err?.message || String(err));
           }
           return;
         }

@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 const SUBCOMMANDS = ["check", "test", "clippy", "build", "fmt"];
 
 export const meta = {
+  lazy: true,
   name: "cargo",
   title: "Rust / Cargo 验证",
   category: "Rust",

@@ -3,6 +3,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export const meta = {
+  lazy: true,
   name: "worktree",
   title: "Git Worktree 独立隔离区（可选）",
   category: "进阶隔离",

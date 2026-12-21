@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 const DEFAULT_ALLOWED_SCRIPTS = ["test", "lint", "typecheck", "check", "build", "verify"];
 
 export const meta = {
+  lazy: true,
   name: "pnpm",
   title: "pnpm 脚本与 Monorepo 验证",
   category: "前端 / Node",

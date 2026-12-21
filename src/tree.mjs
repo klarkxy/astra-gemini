@@ -189,6 +189,13 @@ export function createTreeManager({
     return entry.expiresAt >= Date.now();
   }
 
+  // Reserve 5s for worker shutdown and 1s for transport within the 10s RPC margin.
+  function queueSignal(ws) {
+    const closed = new AbortController();
+    ws.once("close", () => closed.abort());
+    return () => AbortSignal.any([closed.signal, AbortSignal.timeout(4000)]);
+  }
+
   function handleDirectUpgrade(req, socket, head) {
     const ticket = req.headers["x-astra-ticket"];
     if (!consumeDirectTicket(ticket)) {
@@ -200,6 +207,7 @@ export function createTreeManager({
     if (!ws) return;
 
     incomingDirectSockets.add(ws);
+    const pendingSignal = queueSignal(ws);
     onLog("直连隧道接入", "已完成一次性票据校验");
 
     ws.on("message", async (raw) => {
@@ -211,10 +219,10 @@ export function createTreeManager({
       }
       if (msg.type === "rpc/call" && msg.id) {
         try {
-          const result = await executeLocalTool(msg.tool, msg.args || {});
-          ws.sendJson({ type: "rpc/response", id: msg.id, result });
+          const result = await executeLocalTool(msg.tool, msg.args || {}, pendingSignal());
+          if (!ws.closed) ws.sendJson({ type: "rpc/response", id: msg.id, result });
         } catch (err) {
-          ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
+          if (!ws.closed) ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
         }
       }
     });
@@ -450,7 +458,7 @@ export function createTreeManager({
     ws.on("error", () => {});
   }
 
-  async function routeToolCall(toolName, args = {}, { allowDirectUpgrade = true } = {}) {
+  async function routeToolCall(toolName, args = {}, { allowDirectUpgrade = true, signal } = {}) {
     if (toolName === "list_projects") {
       return getAggregatedProjects({ includeRoot: false });
     }
@@ -498,7 +506,7 @@ export function createTreeManager({
       );
     }
 
-    return executeLocalTool(toolName, args);
+    return executeLocalTool(toolName, args, signal);
   }
 
   function clearUpstreamTimers() {
@@ -583,6 +591,7 @@ export function createTreeManager({
           }
         }, heartbeatIntervalMs);
 
+        const pendingSignal = queueSignal(ws);
         ws.on("message", async (raw) => {
           let msg;
           try {
@@ -596,10 +605,10 @@ export function createTreeManager({
           }
           if (msg.type === "rpc/call" && msg.id) {
             try {
-              const result = await routeToolCall(msg.tool, msg.args || {}, { allowDirectUpgrade: false });
-              ws.sendJson({ type: "rpc/response", id: msg.id, result });
+              const result = await routeToolCall(msg.tool, msg.args || {}, { allowDirectUpgrade: false, signal: pendingSignal() });
+              if (!ws.closed) ws.sendJson({ type: "rpc/response", id: msg.id, result });
             } catch (err) {
-              ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
+              if (!ws.closed) ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
             }
             return;
           }

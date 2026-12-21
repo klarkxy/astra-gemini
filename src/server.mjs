@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { deleteProject, getProject, listProjects, upsertProject } from "./registry.mjs";
 import { pullSnapshot } from "./snapshot.mjs";
 import { applyPatch, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
+import { createToolQueue } from "./tool-queue.mjs";
 import { execVerify, listGlobalSdkCatalog, listSdks } from "./sdk-loader.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
 import { checkEnvironment, createTunnelManager } from "./tunnel.mjs";
@@ -603,10 +604,15 @@ export function createBridgeServer(options = {}) {
     return tokenEqual(joinToken, token);
   }
 
+  const schedule = createToolQueue();
   const tree = createTreeManager({
     getNodeId: () => fixedNodeId || loadSettings(bridgeRoot).nodeId,
     getLocalProjects: (opts) => listProjects(projectsConfigPath, opts),
-    executeLocalTool: (tool, args) => executeLocalTool(bridgeRoot, projectsConfigPath, tool, args),
+    executeLocalTool: (tool, args, signal) => schedule(
+      tool === "pull_snapshot" || tool === "list_sdks",
+      () => executeLocalTool(bridgeRoot, projectsConfigPath, tool, args),
+      signal
+    ),
     getNodeSecret: () => loadSettings(bridgeRoot).nodeSecret,
     isDirectEnabled: () => (options.directEnabled ?? loadSettings(bridgeRoot).directEnabled) !== false,
     nodeStore,
@@ -636,7 +642,7 @@ export function createBridgeServer(options = {}) {
     tree.connectUpstream(initialUpstream);
   }
 
-  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, observation = {} } = {}) {
+  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, signal, observation = {} } = {}) {
     const respond = (status, obj, extraHeaders = {}) => {
       observation.error = obj.error?.code || (obj.result?.isError ? "tool_error" : null);
       return { status, headers: extraHeaders, bodyText: JSON.stringify(obj) };
@@ -694,7 +700,7 @@ export function createBridgeServer(options = {}) {
         descriptorsFor: () => TOOLS,
         async callTool(name, args) {
           try {
-            const data = await tree.routeToolCall(name, args);
+            const data = await tree.routeToolCall(name, args, { signal });
             const structured = data !== null && typeof data === "object" && !Array.isArray(data);
             return {
               content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
@@ -1264,7 +1270,10 @@ export function createBridgeServer(options = {}) {
       sendJson(req, res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }, cors);
       return;
     }
+    const disconnect = new AbortController();
+    res.once("close", () => disconnect.abort());
     const mcpRes = await handleMcp({
+      signal: disconnect.signal,
       headers: req.headers,
       bodyText: mcpBody,
       observation,

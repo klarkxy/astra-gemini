@@ -1,5 +1,43 @@
 import vm from "node:vm";
 
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function preview(text, limit) {
+  if (jsonBytes(text) <= limit) return text;
+  const marker = limit >= 32 ? " [truncated] " : "~";
+  const half = Math.floor((limit - jsonBytes(marker)) / 2);
+  // Only inspect the ends, and keep surrogate pairs intact.
+  function edge(chars) {
+    let bytes = 0;
+    let count = 0;
+    for (const char of chars) {
+      bytes += jsonBytes(char) - 2;
+      if (bytes > half) break;
+      count += char.length;
+    }
+    return count;
+  }
+  const head = edge(text);
+  const tail = edge(Array.from(text.slice(-limit)).reverse());
+  return text.slice(0, head) + marker + text.slice(text.length - tail);
+}
+
+function sample(value, width, depth = 0) {
+  if (typeof value === "string") return preview(value, width);
+  if (!value || typeof value !== "object") return value;
+  if (depth >= 4) return "…";
+  const keys = Object.keys(value);
+  const edges = keys.length <= 4 ? keys : [...keys.slice(0, 2), ...keys.slice(-2)];
+  if (Array.isArray(value)) {
+    const items = edges.map(key => sample(value[key], width, depth + 1));
+    if (keys.length > 4) items.splice(2, 0, "…");
+    return items;
+  }
+  return Object.fromEntries(edges.map(key => [key, sample(value[key], width, depth + 1)]));
+}
+
 function formatLogArg(arg) {
   if (typeof arg === "string") return arg;
   try {
@@ -35,17 +73,34 @@ function sendDoneAndExit(msg) {
 
 async function run({ script, maxOutputBytes = 8192, sdkShape = {} }) {
   const logs = [];
-  let logBytes = 0;
+  const limit = Number.isFinite(maxOutputBytes) ? Math.max(3, Math.floor(maxOutputBytes)) : 8192;
+  let logBytes = 2; // JSON array brackets
   let truncated = false;
 
   const pushLog = (level, args) => {
     const line = `[${level}] ${args.map(formatLogArg).join(" ")}`;
-    if (logBytes + line.length > maxOutputBytes) {
-      truncated = true;
+    const bytes = jsonBytes(line) + (logs.length ? 1 : 0);
+    if (logBytes + bytes <= limit) {
+      logs.push(line);
+      logBytes += bytes;
       return;
     }
-    logs.push(line);
-    logBytes += line.length + 1;
+    truncated = true;
+    if (limit < 5) return;
+    // Keep the earliest context and make room for the most recent diagnostic.
+    const last = preview(line, logs.length && limit >= 33 ? Math.floor((limit - 3) / 2) : limit - 2);
+    const lastBytes = jsonBytes(last);
+    while (logs.length > 1 && logBytes + 1 + lastBytes > limit) {
+      const [removed] = logs.splice(Math.floor(logs.length / 2), 1);
+      logBytes -= jsonBytes(removed) + 1;
+    }
+    if (logs.length && logBytes + 1 + lastBytes > limit) {
+      if (limit >= 33) logs[0] = preview(logs[0], limit - 3 - lastBytes);
+      else logs.pop();
+      logBytes = jsonBytes(logs);
+    }
+    logBytes += lastBytes + (logs.length ? 1 : 0);
+    logs.push(last);
   };
 
   const sdk = Object.create(null);
@@ -84,15 +139,22 @@ async function run({ script, maxOutputBytes = 8192, sdkShape = {} }) {
     const vmContext = vm.createContext(sandbox);
     const compiled = new vm.Script(wrapped, { filename: "verify-script.mjs" });
     const result = await compiled.runInContext(vmContext);
-    let serializedResult = result;
+    let json;
     try {
-      const str = JSON.stringify(result);
-      if (str && str.length > maxOutputBytes) {
-        truncated = true;
-        serializedResult = str.slice(0, maxOutputBytes) + "... [truncated]";
-      }
+      json = JSON.stringify(result) ?? "null";
     } catch {
-      serializedResult = String(result);
+      json = JSON.stringify(String(result));
+    }
+    // Send the measured snapshot so getters and toJSON cannot change it during IPC.
+    let serializedResult = JSON.parse(json);
+    if (Buffer.byteLength(json) > limit) {
+      truncated = true;
+      if (serializedResult && typeof serializedResult === "object") {
+        const compact = JSON.stringify(sample(serializedResult, Math.max(16, Math.floor(limit / 8))));
+        serializedResult = preview(compact, limit);
+      } else {
+        serializedResult = preview(typeof serializedResult === "string" ? serializedResult : json, limit);
+      }
     }
 
     sendDoneAndExit({
@@ -104,13 +166,21 @@ async function run({ script, maxOutputBytes = 8192, sdkShape = {} }) {
       result: serializedResult ?? null
     });
   } catch (err) {
+    let message = "Verification script failed.";
+    try {
+      message = String(err?.message || err) || message;
+    } catch {
+      // A thrown value can itself throw when read or converted to text.
+    }
+    const error = preview(message, limit);
+    if (error !== message) truncated = true;
     sendDoneAndExit({
       type: "done",
       ok: false,
       durationMs: Date.now() - started,
       truncated,
       logs,
-      error: err?.message || String(err)
+      error
     });
   }
 }

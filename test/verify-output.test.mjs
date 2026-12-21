@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { execVerify } from "../src/sdk-loader.mjs";
+
+async function verify(t, script, maxOutputBytes = 128) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "astra-output-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, "sdks", "global");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "demo.mjs"), "export const createSdk = () => ({ echo: value => value });");
+  const output = await execVerify(root, { root, mode: "direct", sdks: ["demo"] }, { script, maxOutputBytes });
+  for (const value of [output.logs, output.ok ? output.result : output.error]) {
+    const json = JSON.stringify(value);
+    assert.ok(Buffer.byteLength(json) <= maxOutputBytes);
+    assert.ok(json.isWellFormed());
+  }
+  return output;
+}
+
+test("exec_verify preserves small JSON values and console formatting at the byte limit", async t => {
+  const expected = { path: "目录/🌍", id: 7, data: [false, null] };
+  const out = await verify(t, `
+    console.log("ok", { id: 7 }); console.info(2);
+    return sdk.demo.echo(${JSON.stringify(expected)});
+  `, Buffer.byteLength(JSON.stringify(expected)));
+  assert.equal(out.ok, true);
+  assert.equal(out.truncated, false);
+  assert.deepEqual(out.result, expected);
+  assert.deepEqual(out.logs, ['[log] ok {"id":7}', "[info] 2"]);
+});
+
+test("exec_verify preserves small exceptions and prior logs", async t => {
+  const out = await verify(t, 'console.warn("before"); throw new Error("bad");');
+  assert.equal(out.ok, false);
+  assert.equal(out.error, "bad");
+  assert.deepEqual(out.logs, ["[warn] before"]);
+  assert.equal(out.truncated, false);
+});
+
+test("exec_verify budgets escaped results and multi-byte logs independently", async t => {
+  const out = await verify(t, `
+    console.log("start", "🌍".repeat(50));
+    console.error("中".repeat(70), "end");
+    return "first" + '\u0000'.repeat(80) + "last";
+  `);
+  assert.equal(out.ok, true);
+  assert.equal(out.truncated, true);
+  assert.match(out.result, /^first.*last$/s);
+  assert.match(out.logs[0], /^\[log\] start/);
+  assert.match(out.logs.at(-1), /^\[error\].*end$/);
+});
+
+test("exec_verify bounds errors and keeps the first and last log lines", async t => {
+  const out = await verify(t, `
+    for (let i = 0; i < 100; i++) console.info(i);
+    throw new Error("first" + "汉".repeat(80) + "last");
+  `);
+  assert.equal(out.ok, false);
+  assert.equal(out.truncated, true);
+  assert.match(out.error, /^first.*last$/);
+  assert.equal(out.logs[0], "[info] 0");
+  assert.deepEqual(out.logs.slice(-2), ["[info] 98", "[info] 99"]);
+});
+
+test("exec_verify counts the log array and leaves an independent small result intact", async t => {
+  const out = await verify(t, 'console.log("汉汉汉"); return 42;', 17);
+  assert.equal(out.result, 42);
+  assert.equal(out.truncated, true);
+  assert.equal(out.logs.length, 1);
+});
+
+test("exec_verify bounds serialization fallback at a small budget", async t => {
+  const out = await verify(t, 'return 123456789012345678901234567890n;', 17);
+  assert.equal(out.ok, true);
+  assert.equal(out.truncated, true);
+  assert.match(out.result, /^123.*890$/);
+});
+
+test("exec_verify retains short identifiers between oversized fields", async t => {
+  const out = await verify(t, 'return { a: "x".repeat(500), id: "run-7", path: "src/a", b: "y".repeat(500) }', 256);
+  assert.equal(out.truncated, true);
+  assert.match(out.result, /run-7.*src\/a/);
+});
+
+for (const expression of ["rows", "Object.fromEntries(rows.map(row => [row.path, row.id]))"]) {
+  test(`exec_verify retains first and last paths and IDs in ${expression}`, async t => {
+    const out = await verify(t, `
+      const rows = Array.from({ length: 100 }, (_, i) => ({ path: "src/" + i, id: "ID-" + i }));
+      return ${expression};
+    `);
+    assert.equal(out.ok, true);
+    assert.equal(out.truncated, true);
+    for (const token of ["src/0", "ID-0", "src/99", "ID-99"]) assert.ok(out.result.includes(token));
+  });
+}

@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 const DEFAULT_ALLOWED_SCRIPTS = ["test", "lint", "typecheck", "check", "build", "verify"];
 
 export const meta = {
+  lazy: true,
   name: "npm",
   title: "JS 脚本验证（npm / yarn / pnpm / bun 自动识别）",
   category: "前端 / Node",

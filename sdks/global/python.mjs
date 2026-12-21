@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { resolveSafePath } from "../../src/registry.mjs";
 
 export const meta = {
+  lazy: true,
   name: "python",
   title: "Python / pytest 验证",
   category: "Python",

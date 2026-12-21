@@ -1,6 +1,7 @@
 import net from "node:net";
 
 export const meta = {
+  lazy: true,
   name: "http",
   title: "本地服务探活与接口验证",
   category: "联调与验收",

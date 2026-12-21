@@ -4,6 +4,7 @@ import { rollbackBackup } from "../../src/patch.mjs";
 import { isDeniedPath } from "../../src/registry.mjs";
 
 export const meta = {
+  lazy: true,
   name: "git",
   title: "Git 版本与回滚",
   category: "版本控制",

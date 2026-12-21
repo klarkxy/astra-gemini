@@ -3,20 +3,24 @@ import path from "node:path";
 import { isDeniedPath, resolveSafePath } from "../../src/registry.mjs";
 
 export const meta = {
+  lazy: true,
   name: "fs_read",
   title: "只读日志与局部检索",
   category: "辅助排查",
   description: "在项目目录内安全只读查看日志尾部或关键词检索（自动拦截 .env/密钥等敏感文件）。",
   functions: {
     stat: {
+      readOnly: true,
       signature: "stat(relPath: string) => { ok, exists, isFile, bytes, mtime }",
       description: "查看项目内指定相对路径的文件状态。"
     },
     tail: {
+      readOnly: true,
       signature: "tail(relPath: string, lines?: number) => { ok, totalLines, content }",
       description: "读取文本或日志文件的最后 N 行（默认 50 行，最大 200 行）。"
     },
     grep: {
+      readOnly: true,
       signature: "grep(pattern: string, subdir?: string, maxMatches?: number) => { ok, count, matches }",
       description: "在项目源码中按正则表达式快速检索匹配行（默认最多返回 40 条）。"
     }
