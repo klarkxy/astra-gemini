@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import { prepareDataRoot, resolveDataRoot } from "../src/data-root.mjs";
+import { createBridgeServer } from "../src/server.mjs";
 import { loadIdentity } from "../src/identity.mjs";
 
 function fixture(t, mode = "installed") {
@@ -154,4 +155,39 @@ test("explicit migration into an already migrated root refuses B and keeps A", t
   assert.notEqual(first, second);
   delete env.ASTRA_MIGRATE_FROM;
   assert.equal(loadIdentity(boot()).address, first);
+});
+
+test("startup uses the external project config and leaves a broken unused default untouched", async t => {
+  const { programRoot, base } = fixture(t);
+  const unused = path.join(programRoot, "projects.json");
+  const external = path.join(base, "external.json");
+  const config = JSON.stringify({ selected: { root: base, mode: "readonly", sdks: [] } });
+  fs.writeFileSync(unused, "{");
+  fs.writeFileSync(external, config);
+  for (const attempt of [1, 2]) {
+    const server = createBridgeServer({ bridgeRoot: programRoot, projectsConfigPath: external, authMode: "none" });
+    try {
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/api/status`);
+      assert.equal(response.status, 200);
+      assert.match(JSON.stringify((await response.json()).projects), /selected/);
+      assert.equal(fs.readFileSync(unused, "utf8"), "{", "unused default on boot " + attempt);
+      assert.equal(fs.readFileSync(external, "utf8"), config);
+    } finally { server.close(); }
+  }
+});
+
+test("startup rejects a broken active project config and migration still validates the source", t => {
+  const { programRoot, base, env, boot, target } = fixture(t);
+  const external = path.join(base, "external.json");
+  const file = path.join(programRoot, "projects.json");
+  fs.writeFileSync(file, "{}");
+  fs.writeFileSync(external, "{");
+  assert.throws(() => createBridgeServer({ bridgeRoot: programRoot, projectsConfigPath: external, authMode: "none" }).close(), /项目配置|external.json/);
+  assert.equal(fs.readFileSync(external, "utf8"), "{");
+  fs.writeFileSync(external, "{}");
+  fs.writeFileSync(file, "{");
+  env.ASTRA_PROJECTS_CONFIG = external;
+  assert.throws(boot, /projects.json/);
+  assert.ok(!fs.existsSync(target));
 });

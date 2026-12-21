@@ -34,20 +34,28 @@ function readRecord(root) {
   return data;
 }
 
-function validate(root) {
+export function resolveProjectsConfigPath(root, override, env = process.env) {
+  return path.resolve(override || env.ASTRA_PROJECTS_CONFIG || env.KIMI_PROJECTS_CONFIG || path.join(root, "projects.json"));
+}
+
+function validate(root, projectsConfigPath) {
   for (const name of SECRET_FILES) {
-    const file = path.join(root, name);
+    const project = name === "projects.json";
+    const file = project && projectsConfigPath ? projectsConfigPath : path.join(root, name);
+    const label = project ? "项目配置 " + path.basename(file) : name;
     const entry = stat(file);
     if (!entry) continue;
-    if (name === "projects.json" && entry.isSymbolicLink()) continue;
-    if (!entry.isFile()) throw new Error(name + " 必须为普通文件");
+    const activeLink = project && projectsConfigPath && entry.isSymbolicLink();
+    if (!(activeLink ? fs.statSync(file, { throwIfNoEntry: false }) : entry)?.isFile()) {
+      throw new Error(label + " 必须为普通文件");
+    }
     const text = fs.readFileSync(file, "utf8");
-    if (!text.trim()) throw new Error(name + " 为空，请恢复");
+    if (!text.trim()) throw new Error(label + " 为空，请恢复");
     if (!name.endsWith(".json")) continue;
     let value;
-    try { value = JSON.parse(text); } catch { throw new Error(name + " 已损坏，请恢复"); }
+    try { value = JSON.parse(text); } catch { throw new Error(label + " 已损坏，请恢复"); }
     if (!value || typeof value !== "object" || (Array.isArray(value) && name !== "nodes.json")) {
-      throw new Error(name + " 格式错误，请恢复");
+      throw new Error(label + " 格式错误，请恢复");
     }
     if (name === "identity.json") validateIdentity(value);
     if (name === "settings.json" && Object.hasOwn(value, "nodeSecret") && !/^[a-f0-9]{64}$/i.test(value.nodeSecret)) {
@@ -173,9 +181,10 @@ function saveRecord(root, migration) {
   writeSecretFile(path.join(root, record), JSON.stringify({ version, createdAt: new Date().toISOString(), migration }) + "\n");
 }
 
-export function prepareDataRoot({ root, env = process.env, programRoot = program } = {}) {
+export function prepareDataRoot({ root, env = process.env, programRoot = program, projectsConfigPath } = {}) {
   const target = resolveDataRoot({ root, env, programRoot });
   if (stat(target) && !stat(target).isDirectory()) throw new Error("数据目录不能是链接或文件");
+  const activeProjects = resolveProjectsConfigPath(target, projectsConfigPath, env);
   const current = readRecord(target);
   const explicit = root || env.ASTRA_BRIDGE_ROOT || env.KIMI_BRIDGE_ROOT;
   if (current) {
@@ -183,7 +192,7 @@ export function prepareDataRoot({ root, env = process.env, programRoot = program
     if (current.migration?.identity && !stat(path.join(target, "identity.json"))) {
       throw new Error("迁移的身份文件缺失，请从备份恢复 identity.json");
     }
-    validate(target);
+    validate(target, activeProjects);
     return target;
   }
   let sources = [];
@@ -194,9 +203,10 @@ export function prepareDataRoot({ root, env = process.env, programRoot = program
   }
   if (sources.length > 1) throw new Error("存在多个来源，请用 ASTRA_MIGRATE_FROM 选择一个旧目录");
   if (sources.length) {
+    if (activeProjects !== path.join(target, "projects.json")) validate(target, activeProjects);
     migrate(sources[0], target, env);
   } else {
-    validate(target);
+    validate(target, activeProjects);
     if (!explicit && ["installed", "portable"].includes(env.ASTRA_MODE) && stat(target) && fs.readdirSync(target).length) {
       throw new Error("目标非空且缺少版本记录，请确认后用 ASTRA_BRIDGE_ROOT 指定已有数据，或恢复备份");
     }

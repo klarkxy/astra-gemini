@@ -79,9 +79,10 @@ export function writeSecretFile(filePath, content) {
   }
 }
 
-export function hardenSecretFiles(bridgeRoot) {
+export function hardenSecretFiles(bridgeRoot, projectsConfigPath = path.join(bridgeRoot, "projects.json")) {
   for (const name of SECRET_FILES) {
     const p = path.join(bridgeRoot, name);
+    if (name === "projects.json" && p !== projectsConfigPath) continue;
     if (fs.lstatSync(p, { throwIfNoEntry: false })?.isFile()) restrictToOwner(p);
   }
 }
