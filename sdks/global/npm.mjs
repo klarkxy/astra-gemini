@@ -12,6 +12,7 @@ export const meta = {
   description: "按 packageManager 字段或 lockfile 自动识别 npm/yarn/pnpm/bun，运行 package.json 中白名单允许的脚本（如 test、lint、build），自动提炼错误行与尾部摘要。",
   functions: {
     listScripts: {
+      readOnly: true,
       signature: "listScripts() => { ok, allowed, available, manager }",
       description: "查看当前项目允许运行的脚本及识别出的包管理器。"
     },

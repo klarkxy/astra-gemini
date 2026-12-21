@@ -11,6 +11,7 @@ export const meta = {
   description: "自动探测项目内的 .venv 或系统 Python，安全运行 pytest 单元测试或 ruff/flake8 静态检查。",
   functions: {
     info: {
+      readOnly: true,
       signature: "info() => { ok, pythonBin, version, usingVenv }",
       description: "检测当前项目将使用的 Python 解释器路径和版本。"
     },

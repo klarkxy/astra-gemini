@@ -12,10 +12,12 @@ export const meta = {
   description: "运行白名单内的 pnpm 脚本，支持 Monorepo --filter 子包过滤，并自动压缩冗长日志只提炼报错行。",
   functions: {
     listScripts: {
+      readOnly: true,
       signature: "listScripts() => { ok, allowed, available, isWorkspace }",
       description: "查看根目录允许运行的 package.json 脚本及是否为 pnpm workspace。"
     },
     listWorkspaces: {
+      readOnly: true,
       signature: "listWorkspaces() => { ok, packages: Array<{ name, path }> }",
       description: "列出当前 pnpm workspace 中的所有子包名称与相对路径。"
     },

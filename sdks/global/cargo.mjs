@@ -12,6 +12,7 @@ export const meta = {
   description: "在白名单内运行 cargo check/test/clippy/build，以及只校验不改写的 cargo fmt --check，自动提炼 error/warning 行。",
   functions: {
     info: {
+      readOnly: true,
       signature: "info() => { ok, version, hasManifest }",
       description: "查看 cargo 版本及项目根目录是否存在 Cargo.toml。"
     },

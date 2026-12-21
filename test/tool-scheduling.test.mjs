@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { createBridgeServer } from "../src/server.mjs";
 import { createToolQueue } from "../src/tool-queue.mjs";
 
@@ -41,6 +41,57 @@ test("built-in lazy SDK declarations match callable methods", async () => {
     const instance = createSdk({ bridgeRoot: process.cwd(), project: { id: "demo", root: process.cwd() } });
     assert.deepEqual(Object.keys(meta.functions).sort(), Object.keys(instance).filter(k => typeof instance[k] === "function").sort(), file);
   }
+});
+
+test("built-in query metadata limits reads to four and gives queued writes priority", async () => {
+  const queries = {
+    git: ["status", "diff", "show", "blame", "log", "branches"],
+    npm: ["listScripts"], pnpm: ["listScripts", "listWorkspaces"],
+    cargo: ["info"], go: ["info"], python: ["info"],
+    http: ["probePort"], worktree: ["list"]
+  };
+  const schedule = createToolQueue();
+  const started = [];
+  const reads = [], writes = [];
+  for (const [name, methods] of Object.entries(queries)) {
+    const { meta } = await import(`../sdks/global/${name}.mjs`);
+    for (const method of methods) assert.ok(meta.functions[method], `${name}.${method}`);
+    for (const [method, spec] of Object.entries(meta.functions)) {
+      const id = `${name}.${method}`;
+      if (!methods.includes(method)) assert.notEqual(spec.readOnly, true, id);
+      const gate = Promise.withResolvers();
+      const job = { id, release: gate.resolve, start: () => schedule(spec.readOnly === true, () => {
+        started.push(id);
+        return gate.promise;
+      }) };
+      (methods.includes(method) ? reads : writes).push(job);
+    }
+  }
+  const pending = reads.map(job => job.start());
+  const ids = jobs => jobs.map(job => job.id);
+  assert.deepEqual(started, ids(reads.slice(0, 4)));
+  for (let i = 0; i < reads.length - 4; i++) {
+    reads[i].release();
+    await pending[i];
+    await nextTurn();
+    assert.deepEqual(started, ids(reads.slice(0, i + 5)));
+  }
+  const writers = writes.map(job => job.start());
+  const late = reads[0].start();
+  for (let i = reads.length - 4; i < reads.length; i++) {
+    assert.deepEqual(started, ids(reads));
+    reads[i].release();
+    await pending[i];
+    await nextTurn();
+  }
+  for (const [i, job] of writes.entries()) {
+    assert.deepEqual(started, ids([...reads, ...writes.slice(0, i + 1)]));
+    job.release();
+    await writers[i];
+    await nextTurn();
+  }
+  await late;
+  assert.deepEqual(started, ids([...reads, ...writes, reads[0]]));
 });
 
 async function client(t) {

@@ -11,26 +11,32 @@ export const meta = {
   description: "查看工作区状态、diff、提交内容、逐行溯源、分支与提交记录（均遵守 deny 规则），支持一键回滚 apply_patch 生成的自动备份。",
   functions: {
     status: {
+      readOnly: true,
       signature: "status() => { ok, branch, clean, files: string[] }",
       description: "返回当前仓库简短状态与分支名。"
     },
     diff: {
+      readOnly: true,
       signature: "diff(opts?: { statOnly?: boolean, maxChars?: number }) => { ok, diff, truncated, hiddenCount }",
       description: "查看当前未提交改动（支持仅看 --stat），自动剔除 deny 命中的敏感文件并用 hiddenCount 告知数量。"
     },
     show: {
+      readOnly: true,
       signature: "show(rev: string, path?: string, opts?: { maxChars?: number }) => { ok, stat?, content?, truncated }",
       description: "不带 path 时查看指定提交的 --stat 概要（不含补丁内容）；带 path 时输出该文件在该版本的内容（遵守 deny 规则）。"
     },
     blame: {
+      readOnly: true,
       signature: "blame(path: string, opts?: { startLine?: number, endLine?: number }) => { ok, lines: string[] }",
       description: "按行查看文件的最后修改提交（默认 1-200 行，单次最多 400 行，遵守 deny 规则）。"
     },
     log: {
+      readOnly: true,
       signature: "log(limit?: number) => { ok, commits: string[] }",
       description: "查看最近提交记录（最多 30 条）。"
     },
     branches: {
+      readOnly: true,
       signature: "branches() => { ok, current, all: string[] }",
       description: "列出本地分支与当前所在分支。"
     },
@@ -42,7 +48,7 @@ export const meta = {
 };
 
 function runGit(cwd, args) {
-  return spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 5 * 1024 * 1024, shell: false });
+  return spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8", maxBuffer: 5 * 1024 * 1024, shell: false });
 }
 
 function capChars(maxChars) {
