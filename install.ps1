@@ -45,13 +45,19 @@ try {
   $sc = $wsh.CreateShortcut($lnkPath)
   $sc.TargetPath = "wscript.exe"
   $sc.Arguments = """$(Join-Path $root 'Start-AstraGemini.vbs')"""
+  $mode = if ($env:ASTRA_MODE) { $env:ASTRA_MODE } else { "source" }
+  if ($mode -notin @("installed", "portable", "source", "docker")) { throw "未知 ASTRA_MODE" }
+  $sc.Arguments += ' "' + $mode + '"'
+  if ($env:ASTRA_BRIDGE_ROOT -or $env:KIMI_BRIDGE_ROOT) {
+    $sc.Arguments += ' "' + $DataRoot + '"'
+  }
   $sc.WorkingDirectory = $root
   $sc.Description = "启动 Astra Gemini (星空双子座) 托盘与本地控制台"
   $sc.Save()
   Write-Host "已在桌面创建快捷方式：Astra Gemini" -ForegroundColor Green
 } catch {
-  Write-Host "创建桌面快捷方式跳过（可直接双击目录里的 Start-AstraGemini.vbs）" -ForegroundColor Yellow
+  throw "创建桌面快捷方式失败。请保留安装时的环境设置并重新运行安装脚本。"
 }
 
 Write-Host ""
-Write-Host "安装完成！直接双击桌面「Astra Gemini」或本目录的「Start-AstraGemini.vbs」即可启动。" -ForegroundColor Green
+Write-Host "安装完成！直接双击桌面「Astra Gemini」即可启动。" -ForegroundColor Green

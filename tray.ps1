@@ -92,6 +92,7 @@ function Start-Bridge {
   $psi.WorkingDirectory = $Root
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
+  $psi.EnvironmentVariables.Remove("ASTRA_MIGRATE_FROM")
   $psi.EnvironmentVariables["ASTRA_BRIDGE_ROOT"] = $DataRoot
   $psi.EnvironmentVariables["HOST"] = "127.0.0.1"
   $psi.EnvironmentVariables["PORT"] = "$Port"

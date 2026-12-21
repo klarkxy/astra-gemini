@@ -173,7 +173,7 @@ export function prepareDataRoot({ root, env = process.env, programRoot = program
   const current = readRecord(target);
   const explicit = root || env.ASTRA_BRIDGE_ROOT || env.KIMI_BRIDGE_ROOT;
   if (current) {
-    if (!root && env.ASTRA_MIGRATE_FROM && !current.migration) throw new Error("目标非空，请选择空目录");
+    if (!root && env.ASTRA_MIGRATE_FROM) throw new Error("迁移目标非空，请选择空目录；普通启动请清除 ASTRA_MIGRATE_FROM");
     if (current.migration?.identity && !stat(path.join(target, "identity.json"))) {
       throw new Error("迁移的身份文件缺失，请从备份恢复 identity.json");
     }

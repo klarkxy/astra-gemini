@@ -6,6 +6,7 @@ export ASTRA_MODE="${ASTRA_MODE:-docker}"
 DATA=$(node /app/src/data-root.mjs)
 case "$DATA" in /*) ;; *) exit 1 ;; esac
 export ASTRA_BRIDGE_ROOT="$DATA"
+unset ASTRA_MIGRATE_FROM
 
 gen_hex() {
   node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"

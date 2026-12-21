@@ -138,3 +138,20 @@ test("a read-only legacy install stays untouched and missing migrated identity b
     fs.chmodSync(file, 0o600);
   }
 });
+
+test("explicit migration into an already migrated root refuses B and keeps A", t => {
+  const { programRoot, base, env, boot, target } = fixture(t);
+  const other = path.join(base, "B");
+  const first = loadIdentity(programRoot).address;
+  const second = loadIdentity(other).address;
+  env.ASTRA_MIGRATE_FROM = programRoot;
+  boot();
+  const snapshot = () => fs.readdirSync(target).map(name => [name, fs.readFileSync(path.join(target, name))]);
+  const before = snapshot();
+  env.ASTRA_MIGRATE_FROM = other;
+  assert.throws(boot, /目标非空/);
+  assert.deepEqual(snapshot(), before);
+  assert.notEqual(first, second);
+  delete env.ASTRA_MIGRATE_FROM;
+  assert.equal(loadIdentity(boot()).address, first);
+});
