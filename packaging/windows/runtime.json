@@ -1,0 +1,26 @@
+{
+  "target": "win-x64",
+  "node": {
+    "version": "26.15.1",
+    "url": "https://nodejs.org/dist/v26.15.1/win-x64/node.exe",
+    "sha256": "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e",
+    "license": "https://raw.githubusercontent.com/nodejs/node/v26.15.1/LICENSE",
+    "licenseSha256": "1566d3e45ef9276ddbf693d9eb7e4fa60d25261c13f9feebb800158294d88cc8"
+  },
+  "cloudflared": {
+    "version": "2026.12.2",
+    "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe",
+    "sha256": "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
+    "license": "https://raw.githubusercontent.com/cloudflare/cloudflared/2026.12.2/LICENSE",
+    "licenseSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+  },
+  "launcher": {
+    "source": "klarkxy/astra-gemini",
+    "version": "4",
+    "sha256": {
+      "Start-Portable.cmd": "642e085aba588e3b49e0df25f3794f8fcf4a7d0d1ccb11312c5b26b59c781200",
+      "tray.ps1": "6eaf1a4f5bb5fac5d5a1b5e8b207f50ba6225f4b23377b02055982d5a958cc5a",
+      "prepare-data.ps1": "0db82aac197b34aa1d2c15711b8505d588ce28a4773d0e451b93b76203b050fb"
+    }
+  }
+}

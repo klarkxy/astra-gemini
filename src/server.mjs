@@ -24,7 +24,8 @@ const UI_HTML_PATH = path.join(__dirname, "ui.html");
 
 const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_MCP_VERSION = "2025-03-26";
-const SERVER_INFO = { name: "astra-gemini", version: "0.1.0" };
+const { name, version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const SERVER_INFO = { name, version };
 const ADMIN_WINDOW_MS = 10 * 60 * 1000;
 const ADMIN_FAIL_LIMIT = 10;
 const PUBLIC_UI_HEADERS = {
