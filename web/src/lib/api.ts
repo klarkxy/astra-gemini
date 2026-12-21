@@ -1,4 +1,5 @@
 import type {
+  BackupInfo,
   EnvItem,
   RemoteStatus,
   RollbackResult,
@@ -105,6 +106,8 @@ export const api = {
     req<ApiResult>("POST", "/api/tree/upstream", body),
   removeChild: (nodeId: string) =>
     req<ApiResult>("DELETE", `/api/tree/children/${encodeURIComponent(nodeId)}`),
+  recovery: (project: string, backupId: string) =>
+    req<{ ok: boolean; point?: BackupInfo; error?: string }>("POST", "/api/backups/recovery", { project, backupId }),
   rollback: (project: string, backupId: string, confirmation?: string) =>
     req<RollbackResult>("POST", "/api/backups/rollback", { project, backupId, confirmation }),
   tunnelStart: () => req<ApiResult>("POST", "/api/tunnel/start"),

@@ -29,6 +29,28 @@ import { createSdk as createGitSdk } from "../sdks/global/git.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
+function fillRecentBackups(base, sourceId) {
+  const root = path.join(base, ".bridge-backup", "demo");
+  const m = JSON.parse(fs.readFileSync(path.join(root, sourceId, "manifest.json"), "utf8"));
+  for (let i = 0; i < 50; i++) {
+    const backupId = "other-" + i;
+    fs.mkdirSync(path.join(root, backupId));
+    fs.writeFileSync(path.join(root, backupId, "manifest.json"), JSON.stringify({
+      ...m, backupId, createdAt: "2099-01-01T00:00:00Z", progress: undefined
+    }));
+  }
+}
+
+test("rollback: SQL deletion resembling a diff header stays inside its hunk", t => {
+  const { base, cfg, file, read } = rollbackFixture(t);
+  fs.writeFileSync(file("test.sql"), "-- https://example.com\n");
+  const patch = "--- a/test.sql\n+++ b/test.sql\n@@ -1 +1 @@\n--- https://example.com\n+SELECT 1;\n";
+  const applied = applyPatch(base, cfg, { patch });
+  assert.deepEqual(applied.files, ["test.sql"]);
+  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
+  assert.equal(read("test.sql"), "-- https://example.com\n");
+});
+
 function rollbackFixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "astra-rollback-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -164,6 +186,7 @@ test("rollback: failed recovery copy stops writes, interrupted restore records p
   fault.mock.restore();
   assert.equal(result.ok, false);
   assert.deepEqual(result.processed, ["a"]);
+  fillRecentBackups(base, id);
   assert.deepEqual(listBackups(base).find(m => m.backupId === id).remaining, ["old", "new"]);
   assert.equal(read("a"), "A\n");
   assert.equal(read("new"), "added\n");
@@ -448,7 +471,19 @@ test("Astra Gemini single-node: GUI firewall, SDK hot toggles, 9 dev SDKs, snaps
     const restored = await rollback(applied.backupId, stale.confirmation);
     assert.equal(restored.ok, true);
     assert.match(fs.readFileSync(file, "utf8"), /answer = 41/);
-    assert.equal((await rollback(restored.recoveryId)).ok, true);
+    fillRecentBackups(bridgeState, applied.backupId);
+    assert.equal(listBackups(bridgeState).some(b => b.backupId === restored.recoveryId), false);
+    const lookup = backupId => fetch(baseUrl + "/api/backups/recovery", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
+      body: JSON.stringify({ project: "demo", backupId })
+    }).then(r => r.json());
+    const { point } = await lookup(restored.recoveryId);
+    assert.equal(point.project, "demo");
+    assert.equal(point.backupId, restored.recoveryId);
+    assert.deepEqual(point.files, ["app.js"]);
+    assert.equal((await lookup("missing")).ok, false);
+    assert.equal((await lookup(applied.backupId)).ok, false);
+    assert.equal((await rollback(point.backupId)).ok, true);
     assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
   } finally {
     server.close();

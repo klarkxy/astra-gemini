@@ -56,10 +56,17 @@ export function BackupsPage() {
 
   function recoveryButton(project: string, id?: string) {
     if (!id) return null;
-    const point = backups.find(b => b.project === project && b.backupId === id && b.kind === "recovery");
     return (
-      <Button size="sm" variant="outline" disabled={busy || point?.status !== "completed"}
-        onClick={() => point && setDialog({ backup: point })}>
+      <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
+        setBusy(true);
+        try {
+          const res = await api.recovery(project, id);
+          if (res.ok && res.point) setDialog({ backup: res.point });
+          else toast.error(res.error || "无法打开恢复点");
+        } finally {
+          setBusy(false);
+        }
+      }}>
         还原恢复点 {id}
       </Button>
     );

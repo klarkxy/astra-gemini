@@ -82,7 +82,19 @@ export function normalizeExpectedHashes(input) {
 export function parsePatchPaths(patchText) {
   const paths = new Map();
   const lines = patchText.split(/\r?\n/);
+  let removed = 0, added = 0;
   for (const line of lines) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      removed = Number(hunk[1] ?? 1);
+      added = Number(hunk[2] ?? 1);
+      continue;
+    }
+    if (removed || added) {
+      if (line.startsWith("-") || line.startsWith(" ")) removed--;
+      if (line.startsWith("+") || line.startsWith(" ")) added--;
+      continue;
+    }
     if (line.startsWith("--- ") || line.startsWith("+++ ")) {
       let raw = line.slice(4).trim();
       const tabIdx = raw.indexOf("\t");
@@ -231,7 +243,19 @@ export function listBackups(bridgeRoot, projectId = null) {
       }
     }
   }
-  return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
+  return results.sort((a, b) => Number(!!b.remaining) - Number(!!a.remaining) ||
+    b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
+}
+
+export function getRecoveryPoint(bridgeRoot, cfg, backupId) {
+  if (cfg.mode === "readonly" || typeof backupId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(backupId)) {
+    throw new Error("恢复点不存在或无权访问");
+  }
+  const m = load(path.join(getBackupRoot(bridgeRoot, cfg.id), backupId), cfg.id, backupId);
+  if (m.kind !== "recovery" || m.status !== "completed" || m.identity !== identity(cfg.root) ||
+      m.entries.some(e => isDeniedPath(e.path, cfg.deny))) throw new Error("恢复点不可用");
+  return { project: cfg.id, backupId, kind: m.kind, status: m.status, createdAt: m.createdAt,
+    files: m.entries.map(e => e.path) };
 }
 
 export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {

@@ -8,7 +8,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { deleteProject, getProject, listProjects, upsertProject } from "./registry.mjs";
 import { pullSnapshot } from "./snapshot.mjs";
-import { applyPatch, listBackups, rollbackBackup } from "./patch.mjs";
+import { applyPatch, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
 import { execVerify, listGlobalSdkCatalog, listSdks } from "./sdk-loader.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
 import { checkEnvironment, createTunnelManager } from "./tunnel.mjs";
@@ -972,6 +972,16 @@ export function createBridgeServer(options = {}) {
           return;
         }
 
+        if (req.method === "POST" && url.pathname === "/api/backups/recovery") {
+          const body = JSON.parse(await readBody(req));
+          try {
+            const cfg = getProject(projectsConfigPath, body.project);
+            sendJson(req, res, 200, { ok: true, point: getRecoveryPoint(bridgeRoot, cfg, body.backupId) });
+          } catch {
+            sendJson(req, res, 404, { ok: false, error: "恢复点不存在、已损坏或无权访问" });
+          }
+          return;
+        }
         if (req.method === "POST" && url.pathname === "/api/backups/rollback") {
           const body = JSON.parse(await readBody(req));
           const projectCfg = getProject(projectsConfigPath, body.project);
