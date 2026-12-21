@@ -189,13 +189,26 @@ test("Astra Gemini single-node: GUI firewall, SDK hot toggles, 9 dev SDKs, snaps
     assert.equal(verifyRes.ok, true, verifyRes.error);
     assert.equal(verifyRes.result.ok, true);
 
-    const rbRes = await fetch(`${baseUrl}/api/backups/rollback`, {
+    const rollback = (backupId, confirmation) => fetch(`${baseUrl}/api/backups/rollback`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
-      body: JSON.stringify({ project: "demo", backupId: applied.backupId })
+      body: JSON.stringify({ project: "demo", backupId, confirmation })
     }).then((r) => r.json());
-    assert.equal(rbRes.ok, true);
-    assert.match(fs.readFileSync(path.join(demoRepo, "app.js"), "utf8"), /answer = 41/);
+    const file = path.join(demoRepo, "app.js");
+    fs.writeFileSync(file, "manual edit");
+    const conflict = await rollback(applied.backupId);
+    assert.equal(fs.readFileSync(file, "utf8"), "manual edit");
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.conflicts[0].expected, applied.postHashes["app.js"]);
+    fs.writeFileSync(file, "newer edit");
+    const stale = await rollback(applied.backupId, conflict.confirmation);
+    assert.equal(stale.ok, false);
+    assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
+    const restored = await rollback(applied.backupId, stale.confirmation);
+    assert.equal(restored.ok, true);
+    assert.match(fs.readFileSync(file, "utf8"), /answer = 41/);
+    assert.equal((await rollback(restored.recoveryId)).ok, true);
+    assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
   } finally {
     server.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
