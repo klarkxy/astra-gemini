@@ -4,6 +4,8 @@ import { acceptWebSocketUpgrade, connectWebSocket } from "./ws.mjs";
 
 export const PROTOCOL_VERSION = 1;
 
+class UnsentFrameError extends Error {}
+
 export function createTreeManager({
   getNodeId,
   getLocalProjects,
@@ -124,51 +126,40 @@ export function createTreeManager({
     }
   }
 
-  function sendDownwardFrame(childNodeId, frame, timeoutMs = 60_000) {
-    const child = children.get(childNodeId);
-    if (!child || !child.online || !child.ws || child.ws.closed) {
-      return Promise.reject(new Error(`子节点 "${childNodeId}" 当前离线或未连接。`));
-    }
+  function sendFrame(ws, frame, timeoutMs, timeoutMessage, signal) {
     const id = frame.id || crypto.randomBytes(8).toString("hex");
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingCalls.delete(id);
-        reject(new Error(`调用子节点 "${childNodeId}" 超时 (${timeoutMs}ms)。`));
-      }, timeoutMs);
-
-      pendingCalls.set(id, { resolve, reject, timer });
-      try {
-        child.ws.sendJson({ ...frame, id });
-      } catch (err) {
+      signal?.throwIfAborted();
+      const timer = setTimeout(() => cancel(new Error(timeoutMessage)), timeoutMs);
+      const abort = () => cancel(signal.reason);
+      function cleanup() {
         pendingCalls.delete(id);
         clearTimeout(timer);
-        reject(err);
+        signal?.removeEventListener("abort", abort);
+      }
+      function cancel(error) {
+        cleanup();
+        reject(error);
+        if (frame.type === "rpc/call" && !ws.closed) ws.sendJson({ type: "rpc/cancel", id });
+      }
+      pendingCalls.set(id, { ws, resolve, reject, cleanup });
+      signal?.addEventListener("abort", abort, { once: true });
+      const before = ws.textWriteAttempts;
+      try {
+        ws.sendJson({ ...frame, id });
+      } catch (err) {
+        cleanup();
+        reject(ws.textWriteAttempts === before ? new UnsentFrameError(err.message, { cause: err }) : err);
       }
     });
   }
 
-  function sendDirectRpc(targetPath, toolName, args, timeoutMs = 60_000) {
-    const tunnel = directTunnels.get(targetPath);
-    if (!tunnel || !tunnel.ws || tunnel.ws.closed) {
-      directTunnels.delete(targetPath);
-      return Promise.reject(new Error("Direct tunnel closed."));
+  function sendDownwardFrame(childNodeId, frame, timeoutMs = 60_000, signal) {
+    const child = children.get(childNodeId);
+    if (!child?.online || !child.ws || child.ws.closed) {
+      return Promise.reject(new Error(`子节点 "${childNodeId}" 当前离线或未连接。`));
     }
-    const id = crypto.randomBytes(8).toString("hex");
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingCalls.delete(id);
-        reject(new Error(`直连隧道调用 "${targetPath}" 超时 (${timeoutMs}ms)。`));
-      }, timeoutMs);
-
-      pendingCalls.set(id, { resolve, reject, timer });
-      try {
-        tunnel.ws.sendJson({ type: "rpc/call", id, tool: toolName, args });
-      } catch (err) {
-        pendingCalls.delete(id);
-        clearTimeout(timer);
-        reject(err);
-      }
-    });
+    return sendFrame(child.ws, frame, timeoutMs, `调用子节点 "${childNodeId}" 超时 (${timeoutMs}ms)。`, signal);
   }
 
   function issueDirectTicket(fromNode = "parent") {
@@ -189,6 +180,38 @@ export function createTreeManager({
     return entry.expiresAt >= Date.now();
   }
 
+  function receiveCalls(ws, invoke) {
+    const incoming = new Map();
+    ws.once("close", () => {
+      for (const controller of incoming.values()) controller.abort();
+      incoming.clear();
+    });
+    return async (msg) => {
+      if (!msg.id || ws.closed) return;
+      if (msg.type === "rpc/cancel") {
+        incoming.get(msg.id)?.abort();
+        return;
+      }
+      if (msg.type !== "rpc/call" || incoming.has(msg.id)) return;
+      const controller = new AbortController();
+      incoming.set(msg.id, controller);
+      try {
+        const result = await invoke(msg.tool, msg.args || {}, controller.signal);
+        if (!ws.closed) ws.sendJson({ type: "rpc/response", id: msg.id, result });
+      } catch (err) {
+        if (!ws.closed) ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
+      } finally {
+        incoming.delete(msg.id);
+      }
+    };
+  }
+
+  function executeRemote(tool, args, signal) {
+    // The queue detaches this deadline as soon as execution starts.
+    const deadline = AbortSignal.timeout(4000);
+    return executeLocalTool(tool, args, signal ? AbortSignal.any([signal, deadline]) : deadline);
+  }
+
   function handleDirectUpgrade(req, socket, head) {
     const ticket = req.headers["x-astra-ticket"];
     if (!consumeDirectTicket(ticket)) {
@@ -200,6 +223,7 @@ export function createTreeManager({
     if (!ws) return;
 
     incomingDirectSockets.add(ws);
+    const receive = receiveCalls(ws, executeRemote);
     onLog("直连隧道接入", "已完成一次性票据校验");
 
     ws.on("message", async (raw) => {
@@ -209,14 +233,7 @@ export function createTreeManager({
       } catch {
         return;
       }
-      if (msg.type === "rpc/call" && msg.id) {
-        try {
-          const result = await executeLocalTool(msg.tool, msg.args || {});
-          ws.sendJson({ type: "rpc/response", id: msg.id, result });
-        } catch (err) {
-          ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
-        }
-      }
+      await receive(msg);
     });
 
     ws.on("close", () => {
@@ -295,14 +312,18 @@ export function createTreeManager({
         }
         if (msg.type === "rpc/response" && msg.id && pendingCalls.has(msg.id)) {
           const entry = pendingCalls.get(msg.id);
-          pendingCalls.delete(msg.id);
-          clearTimeout(entry.timer);
-          if (msg.error) entry.reject(new Error(msg.error));
-          else entry.resolve(msg.result);
+          if (entry.ws !== ws) return;
+          entry.cleanup();
+          entry.resolve(msg);
         }
       });
 
       ws.on("close", () => {
+        for (const entry of pendingCalls.values()) {
+          if (entry.ws !== ws) continue;
+          entry.cleanup();
+          entry.reject(new Error("直连通道已关闭。"));
+        }
         const cur = directTunnels.get(targetPath);
         if (cur && cur.ws === ws) {
           directTunnels.delete(targetPath);
@@ -418,8 +439,8 @@ export function createTreeManager({
 
       if ((msg.type === "rpc/response" || msg.type === "tunnel/answer") && msg.id && pendingCalls.has(msg.id)) {
         const entry = pendingCalls.get(msg.id);
-        pendingCalls.delete(msg.id);
-        clearTimeout(entry.timer);
+        if (entry.ws !== ws) return;
+        entry.cleanup();
         if (msg.error) entry.reject(new Error(msg.error));
         else entry.resolve(msg.result);
       }
@@ -450,7 +471,7 @@ export function createTreeManager({
     ws.on("error", () => {});
   }
 
-  async function routeToolCall(toolName, args = {}, { allowDirectUpgrade = true } = {}) {
+  async function routeToolCall(toolName, args = {}, { allowDirectUpgrade = true, signal, remoteRequest = false } = {}) {
     if (toolName === "list_projects") {
       return getAggregatedProjects({ includeRoot: false });
     }
@@ -474,12 +495,24 @@ export function createTreeManager({
       if (allowDirectUpgrade && isDirectEnabled()) {
         const direct = await tryEstablishDirectTunnel(targetNodePath);
         if (direct) {
+          let response;
           try {
             directStats.directCalls += 1;
-            return await sendDirectRpc(targetNodePath, toolName, { ...args, project: leafProjectName }, callTimeoutMs);
-          } catch {
-            directTunnels.delete(targetNodePath);
+            response = await sendFrame(direct.ws, {
+              type: "rpc/call", tool: toolName, args: { ...args, project: leafProjectName }
+            }, callTimeoutMs, `直连隧道调用 "${targetNodePath}" 超时 (${callTimeoutMs}ms)。`, signal);
+          } catch (err) {
+            signal?.throwIfAborted();
+            if (!(err instanceof UnsentFrameError)) {
+              throw new Error(`直连调用结果未确认，未通过中继重试。${err.message}`, { cause: err });
+            }
+            if (directTunnels.get(targetNodePath) === direct) directTunnels.delete(targetNodePath);
+            direct.ws.close();
             directStats.directFallbacks += 1;
+          }
+          if (response) {
+            if (response.error) throw new Error(response.error);
+            return response.result;
           }
         }
       }
@@ -494,11 +527,13 @@ export function createTreeManager({
           tool: toolName,
           args: { ...args, project: subProject }
         },
-        callTimeoutMs
+        callTimeoutMs,
+        signal
       );
     }
 
-    return executeLocalTool(toolName, args);
+    if (remoteRequest) return executeRemote(toolName, args, signal);
+    return executeLocalTool(toolName, args, signal);
   }
 
   function clearUpstreamTimers() {
@@ -583,6 +618,8 @@ export function createTreeManager({
           }
         }, heartbeatIntervalMs);
 
+        const receive = receiveCalls(ws, (tool, args, signal) =>
+          routeToolCall(tool, args, { allowDirectUpgrade: false, signal, remoteRequest: true }));
         ws.on("message", async (raw) => {
           let msg;
           try {
@@ -594,13 +631,8 @@ export function createTreeManager({
             lastUpstreamAckAt = Date.now();
             return;
           }
-          if (msg.type === "rpc/call" && msg.id) {
-            try {
-              const result = await routeToolCall(msg.tool, msg.args || {}, { allowDirectUpgrade: false });
-              ws.sendJson({ type: "rpc/response", id: msg.id, result });
-            } catch (err) {
-              ws.sendJson({ type: "rpc/response", id: msg.id, error: err?.message || String(err) });
-            }
+          if (msg.type === "rpc/call" || msg.type === "rpc/cancel") {
+            await receive(msg);
             return;
           }
           if (msg.type === "tunnel/offer" && msg.id) {
@@ -722,7 +754,7 @@ export function createTreeManager({
     }
     children.clear();
     for (const p of pendingCalls.values()) {
-      clearTimeout(p.timer);
+      p.cleanup();
       p.reject(new Error("Tree manager shut down."));
     }
     pendingCalls.clear();

@@ -5,12 +5,14 @@ import { spawnSync } from "node:child_process";
 const SUBCOMMANDS = ["build", "test", "vet"];
 
 export const meta = {
+  lazy: true,
   name: "go",
   title: "Go 构建与测试",
   category: "Go",
   description: "在白名单内运行 go build/test/vet，支持包路径与 -run 测试名过滤，自动提炼 FAIL/panic 与编译报错行。",
   functions: {
     info: {
+      readOnly: true,
       signature: "info() => { ok, version, module, hasModule }",
       description: "查看 go 版本、go.mod 中的 module 名及是否存在 go.mod。"
     },

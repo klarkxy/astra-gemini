@@ -3,12 +3,14 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export const meta = {
+  lazy: true,
   name: "worktree",
   title: "Git Worktree 独立隔离区（可选）",
   category: "进阶隔离",
   description: "按需在 .bridge-worktrees/ 下开辟独立 Git 工作树做并行开发或破坏性测试（默认关闭，需要时一键开启）。",
   functions: {
     list: {
+      readOnly: true,
       signature: "list() => { ok, worktrees: string[] }",
       description: "列出当前仓库已有的全部 git worktree。"
     },

@@ -5,16 +5,19 @@ import { spawnSync } from "node:child_process";
 const DEFAULT_ALLOWED_SCRIPTS = ["test", "lint", "typecheck", "check", "build", "verify"];
 
 export const meta = {
+  lazy: true,
   name: "pnpm",
   title: "pnpm 脚本与 Monorepo 验证",
   category: "前端 / Node",
   description: "运行白名单内的 pnpm 脚本，支持 Monorepo --filter 子包过滤，并自动压缩冗长日志只提炼报错行。",
   functions: {
     listScripts: {
+      readOnly: true,
       signature: "listScripts() => { ok, allowed, available, isWorkspace }",
       description: "查看根目录允许运行的 package.json 脚本及是否为 pnpm workspace。"
     },
     listWorkspaces: {
+      readOnly: true,
       signature: "listWorkspaces() => { ok, packages: Array<{ name, path }> }",
       description: "列出当前 pnpm workspace 中的所有子包名称与相对路径。"
     },

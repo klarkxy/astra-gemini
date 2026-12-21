@@ -134,7 +134,7 @@ export function createRemoteManager({
     for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version"]) {
       if (req.headers[h] !== undefined) headers[h] = req.headers[h];
     }
-    return handleMcp({ headers, bodyText: req.bodyText });
+    return handleMcp({ headers, bodyText: req.bodyText, remoteRequest: true, signal: req.signal });
   }
 
   function attachSocket(session, socket) {
@@ -547,7 +547,7 @@ export function createRemoteManager({
     return remotes[target] || null;
   }
 
-  async function proxyRequest(target, headers, bodyText) {
+  async function proxyRequest(target, headers, bodyText, signal) {
     const address = resolveTarget(target);
     if (!address) {
       return {
@@ -557,8 +557,9 @@ export function createRemoteManager({
       };
     }
     try {
+      signal?.throwIfAborted();
       const channel = await getChannel(address);
-      const res = await channel.request({ headers, body: bodyText, timeoutMs: PROXY_TIMEOUT_MS });
+      const res = await channel.request({ headers, body: bodyText, timeoutMs: PROXY_TIMEOUT_MS, signal });
       const out = {};
       if (res.headers["content-type"]) out["content-type"] = res.headers["content-type"];
       if (res.headers["www-authenticate"]) out["www-authenticate"] = res.headers["www-authenticate"];

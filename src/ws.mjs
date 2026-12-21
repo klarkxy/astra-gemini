@@ -50,6 +50,7 @@ export class MiniWebSocket extends EventEmitter {
     this.socket = socket;
     this.isClient = isClient;
     this.closed = false;
+    this.textWriteAttempts = 0;
     this._buf = Buffer.alloc(0);
     this._fragOpcode = null;
     this._fragChunks = [];
@@ -70,17 +71,23 @@ export class MiniWebSocket extends EventEmitter {
     }
   }
 
+  #writeTextFrame(frame) {
+    // A throwing write can already have handed bytes to the transport.
+    this.textWriteAttempts++;
+    this.socket.write(frame);
+  }
+
   sendText(text) {
     if (this.closed) throw new Error("WebSocket is closed.");
     const buf = Buffer.from(String(text), "utf8");
     if (buf.length > GZIP_THRESHOLD_BYTES) {
       const gz = zlib.gzipSync(buf, { level: 6 });
       if (gz.length < buf.length) {
-        this.socket.write(encodeFrame(0x2, gz, this.isClient));
+        this.#writeTextFrame(encodeFrame(0x2, gz, this.isClient));
         return;
       }
     }
-    this.socket.write(encodeFrame(0x1, buf, this.isClient));
+    this.#writeTextFrame(encodeFrame(0x1, buf, this.isClient));
   }
 
   sendJson(obj) {
