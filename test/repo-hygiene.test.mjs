@@ -9,16 +9,20 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('root package.json stays zero-dependency', () => {
   const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'));
-  assert.equal(Object.keys(pkg.dependencies ?? {}).length, 0, 'root package.json must have zero dependencies');
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    assert.deepEqual(Object.keys(pkg[field] ?? {}), [], field);
+  }
 });
 
 test('web/package.json pins exact dependency versions', () => {
   const webPkg = JSON.parse(readFileSync(resolve(ROOT, 'web/package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(resolve(ROOT, 'web/package-lock.json'), 'utf8'));
   for (const field of ['dependencies', 'devDependencies']) {
+    assert.deepEqual(lock.packages[''][field], webPkg[field], field);
     for (const [name, version] of Object.entries(webPkg[field] ?? {})) {
-      assert.doesNotMatch(
+      assert.match(
         version,
-        /^[\^~]/,
+        /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/,
         `web/package.json ${field}.${name} (${version}) must use an exact pinned version`,
       );
     }
