@@ -86,9 +86,10 @@ $openTimer.Start()
     const launch = env => promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
       $ErrorActionPreference = 'Stop'
       # Resolve the installed link without relying on an interactive Explorer shell.
-      $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $env:TEST_DESKTOP 'Astra Gemini.lnk'))
+      $folder = (New-Object -ComObject Shell.Application).NameSpace($env:TEST_DESKTOP)
+      $link = $folder.ParseName('Astra Gemini.lnk').GetLink
       $psi = New-Object Diagnostics.ProcessStartInfo
-      $psi.FileName = $link.TargetPath
+      $psi.FileName = $link.Path
       $psi.Arguments = $link.Arguments
       $psi.WorkingDirectory = $link.WorkingDirectory
       $psi.UseShellExecute = $false

@@ -42,21 +42,34 @@ try {
   $desktop = [Environment]::GetFolderPath("Desktop")
   $lnkPath = Join-Path $desktop "Astra Gemini.lnk"
   $wsh = New-Object -ComObject WScript.Shell
-  $sc = $wsh.CreateShortcut($lnkPath)
-  $sc.TargetPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-  $sc.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $root 'tray.ps1') + '"'
+  $target = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+  if (-not (Test-Path -LiteralPath $lnkPath)) {
+    $shortcut = $wsh.CreateShortcut($lnkPath)
+    $shortcut.TargetPath = $target
+    $shortcut.Save()
+  }
+  # Use the Unicode shell interface for paths outside the current ANSI code page.
+  $folder = (New-Object -ComObject Shell.Application).NameSpace($desktop)
+  $sc = $folder.ParseName("Astra Gemini.lnk").GetLink
+  $sc.Path = $target
+  $arguments = '-NoP -NonI -EP Bypass -W Hidden -File "' + (Join-Path $root 'tray.ps1') + '"'
   $mode = if ($env:ASTRA_MODE) { $env:ASTRA_MODE } else { "source" }
   if ($mode -notin @("installed", "portable", "source", "docker")) { throw "未知 ASTRA_MODE" }
-  $sc.Arguments += ' -Layout "' + $mode + '"'
+  $arguments += ' -Layout "' + $mode + '"'
   if ($env:ASTRA_BRIDGE_ROOT -or $env:KIMI_BRIDGE_ROOT) {
-    $sc.Arguments += ' -ExplicitRoot "' + $DataRoot + '"'
+    $arguments += ' -ExplicitRoot "' + $DataRoot + '"'
   }
   $sc.WorkingDirectory = $root
   $sc.Description = "启动 Astra Gemini (星空双子座) 托盘与本地控制台"
-  $sc.Save()
+  $sc.Arguments = $arguments
+  $sc.Save($lnkPath)
+  $saved = $folder.ParseName("Astra Gemini.lnk").GetLink
+  if ($saved.WorkingDirectory -ne $root -or $saved.Arguments -ne $arguments) {
+    throw "快捷方式未保留安装路径或启动参数"
+  }
   Write-Host "已在桌面创建快捷方式：Astra Gemini" -ForegroundColor Green
 } catch {
-  throw "创建桌面快捷方式失败。请保留安装时的环境设置并重新运行安装脚本。"
+  throw "创建桌面快捷方式失败。$($_.Exception.Message)"
 }
 
 Write-Host ""
