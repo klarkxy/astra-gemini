@@ -4,6 +4,64 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { isDeniedPath, resolveSafePath } from "./registry.mjs";
 
+import { assertBackupCapacity, backupDirectories, retentionPlan, removeSelected, withBackupLock } from "./retention.mjs";
+
+const FILE_LIMIT = 64 * 1024 * 1024;
+const SPACE_RESERVE = 64 * 1024 * 1024;
+
+function fileBytes(file) {
+  const size = fs.lstatSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  if (size > FILE_LIMIT) throw new Error("单文件超过 64 MiB，请拆分后重试: " + path.basename(file));
+  return size;
+}
+
+function checkSpace(backupDir, backupBytes, root, writes) {
+  const volumes = new Map();
+  function add(folder, bytes, label) {
+    while (!fs.existsSync(folder)) {
+      const parent = path.dirname(folder);
+      if (parent === folder) throw new Error("无法确定" + label + "所在磁盘");
+      folder = parent;
+    }
+    const dev = fs.statSync(folder).dev;
+    const volume = volumes.get(dev) ?? { folder, bytes: 0, label };
+    volume.bytes += bytes;
+    volumes.set(dev, volume);
+  }
+  add(backupDir, backupBytes, "备份目录");
+  for (const [rel, bytes] of writes) add(path.dirname(resolveSafePath(root, rel)), bytes, "项目目录");
+  for (const { folder, bytes, label } of volumes.values()) {
+    let available;
+    try {
+      const { bavail, bsize } = fs.statfsSync(folder);
+      available = bavail * bsize;
+      if (!Number.isFinite(available) || bsize <= 0) throw new Error("磁盘统计无效");
+    } catch (error) {
+      throw new Error("无法检查" + label + "可用空间，请检查磁盘后重试", { cause: error });
+    }
+    if (available < bytes + SPACE_RESERVE) {
+      throw new Error(label + "磁盘空间不足，请释放空间后重试。需 " + (bytes + SPACE_RESERVE) +
+        " 字节（含 64 MiB 预留），可用 " + available + " 字节");
+    }
+  }
+}
+
+function storageError(error) {
+  if (!/ENOSPC|EDQUOT|no space left on device|disk full/i.test(error.code + " " + error.message)) return error;
+  return new Error("磁盘空间或配额不足，请释放空间后重试 (" + (error.code || "ENOSPC") + ")", { cause: error });
+}
+
+function markFailed(dir, manifest, error) {
+  manifest.status = "failed";
+  try {
+    save(dir, manifest);
+  } catch (saveError) {
+    // The last atomic manifest remains available when the disk is full.
+    return storageError(saveError);
+  }
+  return storageError(error);
+}
+
 function hashBuffer(buf, algo = "sha256") {
   return crypto.createHash(algo).update(buf).digest("hex");
 }
@@ -80,7 +138,13 @@ export function normalizeExpectedHashes(input) {
 }
 
 function getBackupRoot(bridgeRoot, projectId) {
-  return path.join(bridgeRoot, ".bridge-backup", projectId);
+  const base = path.join(bridgeRoot, ".bridge-backup");
+  const parent = path.join(base, projectId);
+  for (const folder of [base, parent]) {
+    const stat = fs.lstatSync(folder, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error("备份路径包含链接或目录类型错误");
+  }
+  return parent;
 }
 
 function identity(root) {
@@ -98,6 +162,7 @@ function fileHash(root, rel) {
       throw new Error("路径类型已改变或包含链接: " + rel);
     }
   }
+  fileBytes(abs);
   return fs.lstatSync(abs, { throwIfNoEntry: false }) ? hashBuffer(fs.readFileSync(abs)) : null;
 }
 
@@ -122,7 +187,7 @@ function save(dir, manifest) {
   }
 }
 
-function createBackup(bridgeRoot, cfg, paths, recoveryTargets, previous) {
+function createBackup(bridgeRoot, cfg, paths, writes, extraBytes, recoveryTargets, previous) {
   const createdAt = new Date().toISOString();
   const backupId = createdAt.replace(/[:.]/g, "-") + "_" + crypto.randomBytes(6).toString("hex");
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
@@ -131,15 +196,37 @@ function createBackup(bridgeRoot, cfg, paths, recoveryTargets, previous) {
   entries.push(...carried);
   const manifest = { backupId, createdAt, project: cfg.id, identity: identity(cfg.root),
     kind: recoveryTargets ? "recovery" : "patch", status: "pending", entries };
-  fs.mkdirSync(dir, { recursive: true });
-  save(dir, manifest);
+  const sources = entries.map((entry, i) => {
+    if (entry.before === null) return null;
+    const root = i < paths.length ? cfg.root : path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId, "files");
+    return resolveSafePath(root, entry.path);
+  });
+  const originals = sources.reduce((sum, file) => sum + (file ? fileBytes(file) : 0), 0);
+  // Reserve a full digest for each patch result until the preview supplies the actual hashes.
+  const digest = "0".repeat(64);
+  const estimate = { ...manifest, status: "completed", entryDigest: digest,
+    entries: entries.map((e, i) => ({ ...e, after: !recoveryTargets ? digest : i < paths.length ? recoveryTargets[i] : e.after })) };
+  if (!recoveryTargets) estimate.ready = true;
+  const metadata = Buffer.byteLength(JSON.stringify(estimate, null, 2));
+  // On the same volume rollback keeps the displaced inode alongside its recovery copy.
+  const retainedBytes = recoveryTargets && fs.statSync(cfg.root).dev === fs.statSync(bridgeRoot).dev
+    ? sources.slice(0, paths.length).reduce((sum, file) => sum + (file ? fileBytes(file) : 0), 0) : 0;
+  assertBackupCapacity(bridgeRoot, originals + metadata + retainedBytes + (recoveryTargets ? extraBytes : 0));
+  checkSpace(dir, originals + 2 * metadata + extraBytes, cfg.root, writes);
   try {
+    fs.mkdirSync(dir, { recursive: true });
+    save(dir, manifest);
     for (const [i, entry] of entries.entries()) {
       if (entry.before !== null) {
         const dest = path.join(dir, "files", entry.path);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        const source = i < paths.length ? cfg.root : path.join(getBackupRoot(bridgeRoot, cfg.id), previous.backupId, "files");
-        fs.copyFileSync(resolveSafePath(source, entry.path), dest, fs.constants.COPYFILE_EXCL);
+        fs.copyFileSync(sources[i], dest, fs.constants.COPYFILE_EXCL);
+        const fd = fs.openSync(dest, "r+");
+        try {
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
         if (fileHash(dir, "files/" + entry.path) !== entry.before) throw new Error("备份期间文件已变化");
       }
       if (recoveryTargets && i < paths.length) entry.after = recoveryTargets[i];
@@ -150,9 +237,7 @@ function createBackup(bridgeRoot, cfg, paths, recoveryTargets, previous) {
     }
     return { dir, manifest };
   } catch (error) {
-    manifest.status = "failed";
-    save(dir, manifest);
-    throw error;
+    throw markFailed(dir, manifest, error);
   }
 }
 
@@ -165,7 +250,9 @@ function validHash(value) {
 }
 
 function load(dir, project, backupId, listing = false) {
-  const m = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+  const file = path.join(dir, "manifest.json");
+  if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(file).isFile()) throw new Error("备份目录或清单类型异常");
+  const m = JSON.parse(fs.readFileSync(file, "utf8"));
   const sameDirectory = listing && typeof m.project === "string" && m.project !== project &&
     /^[a-zA-Z0-9_-]{1,64}$/.test(m.project) && m.project.toLowerCase() === project.toLowerCase() &&
     identity(path.dirname(dir)) === identity(path.join(path.dirname(dir), "..", m.project));
@@ -200,28 +287,44 @@ function load(dir, project, backupId, listing = false) {
   return m;
 }
 
-export function listBackups(bridgeRoot, projectId = null) {
-  const base = path.join(bridgeRoot, ".bridge-backup");
-  if (!fs.existsSync(base)) return [];
-  const results = [];
-  for (const project of projectId ? [projectId] : fs.readdirSync(base)) {
-    const parent = path.join(base, project);
-    if (!fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) continue;
-    for (const backupId of fs.readdirSync(parent)) {
-      const dir = path.join(parent, backupId);
-      try {
-        const m = load(dir, project, backupId, true);
-        if (projectId && projectId !== m.project) continue;
-        results.push({ project: m.project, backupId, createdAt: m.createdAt, status: m.status, kind: m.kind, recoverable: interruptedPatch(m),
-          files: m.entries.map(e => e.path), retained: m.retained, processed: m.progress?.processed,
-          remaining: m.progress?.remaining, recoveryId: m.progress?.recoveryId ?? m.recoveryId });
-      } catch {
-        results.push({ project, backupId, createdAt: "", status: "corrupt", kind: "patch", files: [] });
-      }
+function inventory(root, filter) {
+  const records = [];
+  for (const entry of backupDirectories(root, filter)) {
+    const { dir, project, backupId } = entry;
+    try {
+      const m = load(dir, project, backupId, true);
+      if (filter && filter !== m.project) continue;
+      records.push({ dir, manifest: m, view: { project: m.project, backupId, createdAt: m.createdAt,
+        status: m.status, kind: m.kind, recoverable: interruptedPatch(m), files: m.entries.map(e => e.path),
+        retained: m.retained, processed: m.progress?.processed, remaining: m.progress?.remaining,
+        recoveryId: m.progress?.recoveryId ?? m.recoveryId } });
+    } catch {
+      records.push({ dir, view: { project, backupId, createdAt: "", status: "corrupt", kind: "patch", files: [] } });
     }
   }
-  return results.sort((a, b) => Number(!!b.remaining) - Number(!!a.remaining) ||
-    b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
+  return records.sort((a, b) => Number(!!b.view.remaining) - Number(!!a.view.remaining) ||
+    b.view.createdAt.localeCompare(a.view.createdAt) || b.view.backupId.localeCompare(a.view.backupId));
+}
+
+export function listBackups(root, projectId = null) {
+  return inventory(root, projectId).slice(0, 50).map(r => r.view);
+}
+
+function intact(dir, m) {
+  try { return m.entries.every(e => e.before === null || fileHash(dir, "files/" + e.path) === e.before); }
+  catch { return false; }
+}
+
+export function backupPage(root, page = 1) {
+  const records = inventory(root);
+  const { summary } = retentionPlan(records, intact);
+  const { pageSize } = summary;
+  page = Math.max(1, Math.min(Math.trunc(Number(page)) || 1, Math.ceil(records.length / pageSize)));
+  return { ...summary, page, backups: records.slice((page - 1) * pageSize, page * pageSize).map(r => r.view) };
+}
+
+export function cleanupBackups(root, revision) {
+  return withBackupLock(root, () => removeSelected(retentionPlan(inventory(root), intact), revision));
 }
 
 function requireWritable(projectCfg) {
@@ -243,6 +346,10 @@ export function getRecoveryPoint(bridgeRoot, cfg, backupId) {
 }
 
 export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
+  return withBackupLock(bridgeRoot, () => rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation));
+}
+
+function rollbackBackupLocked(bridgeRoot, cfg, backupId, confirmation) {
   if (typeof backupId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(backupId)) throw new Error("Invalid backupId");
   requireWritable(cfg);
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
@@ -275,6 +382,9 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       throw new Error("上次恢复点不完整，已停止还原");
     }
   }
+  const writes = changes.map(e => [e.path, e.target === null ? 0 : fileBytes(path.join(dir, "files", e.path))]);
+  const progressBytes = 2 * Buffer.byteLength(JSON.stringify(m, null, 2));
+  checkSpace(dir, progressBytes, cfg.root, writes);
   const moving = m.moving;
   let wasMoved = false;
   if (previous && moving?.recoveryId === previous.backupId && /^[a-f0-9-]{36}$/.test(moving.slot) &&
@@ -296,7 +406,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     wasMoved));
   const matches = point => snapshot.every(e => point.entries.some(p => p.path === e.path && p.before === e.current));
   const recovery = previous && matches(previous) ? previous :
-    createBackup(bridgeRoot, cfg, snapshot.map(e => e.path), snapshot.map(e => e.target), previous).manifest;
+    createBackup(bridgeRoot, cfg, snapshot.map(e => e.path), writes, progressBytes, snapshot.map(e => e.target), previous).manifest;
   const recoveryId = recovery.backupId;
   const processed = recovery.entries.filter(e => !paths.includes(e.path)).map(e => e.path);
   const progress = () => ({ processed, retained: m.retained, remaining: paths.filter(p => !processed.includes(p)), recoveryId });
@@ -305,6 +415,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
       throw new Error("保存恢复点期间项目已变化");
     }
     const recoveryDir = path.join(getBackupRoot(bridgeRoot, cfg.id), recoveryId);
+    checkSpace(dir, progressBytes, cfg.root, writes);
     const local = fs.statSync(cfg.root).dev !== fs.statSync(recoveryDir).dev;
     const store = local ? resolveSafePath(cfg.root, ".bridge-backup/" + recoveryId) : recoveryDir;
     const retainedRoot = path.join(store, "retained");
@@ -407,11 +518,16 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
     save(dir, m);
     return { ok: true, backupId, restored, removed, recoveryId };
   } catch (error) {
-    return { ok: false, error: error.message, ...progress() };
+    return { ok: false, error: storageError(error).message, ...progress() };
   }
 }
 
 export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
+  if (opts.dryRun) return applyPatchLocked(bridgeRoot, projectCfg, opts);
+  return withBackupLock(bridgeRoot, () => applyPatchLocked(bridgeRoot, projectCfg, opts));
+}
+
+function applyPatchLocked(bridgeRoot, projectCfg, opts = {}) {
   const { patch, patchSha256 = null, expectedHashes = null, dryRun = false } = opts;
   requireWritable(projectCfg);
   if (typeof patch !== "string" || patch.trim() === "") {
@@ -466,6 +582,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     }
   }
 
+  const writes = touchedPaths.map(rel => [rel, fileBytes(resolveSafePath(projectCfg.root, rel))]);
   const expectedMap = normalizeExpectedHashes(expectedHashes);
   if (expectedMap) {
     for (const [rawRel, expHash] of Object.entries(expectedMap)) {
@@ -491,6 +608,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
           error: `Optimistic lock failed: "${rel}" was deleted or moved on disk.`
         };
       }
+      fileBytes(abs);
       const buf = fs.readFileSync(abs);
       const expStr = String(expHash).trim().toLowerCase();
       const actual = expStr.length === 32 ? hashBuffer(buf, "md5") : hashBuffer(buf, "sha256");
@@ -523,12 +641,14 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     return { ok: true, dryRun: true, patchSha256: actualPatchSha256, files: touchedPaths };
   }
 
-  const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths);
+  const previewBytes = writes.reduce((sum, [, size]) => sum + size, Buffer.byteLength(patch));
+  const { dir, manifest } = createBackup(bridgeRoot, projectCfg, touchedPaths, writes, previewBytes);
   const { backupId } = manifest;
 
   // Derive the expected bytes from the saved originals, independent of concurrent editor writes.
-  const preview = fs.mkdtempSync(path.join(dir, "preview-"));
+  let preview, outputSizes;
   try {
+    preview = fs.mkdtempSync(path.join(dir, "preview-"));
     for (const entry of manifest.entries) {
       if (entry.before === null) continue;
       const dest = path.join(preview, entry.path);
@@ -547,7 +667,10 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
       if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isFile()) continue;
       const dest = path.join(preview, rel);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      if (!fs.existsSync(dest)) fs.copyFileSync(source, dest);
+      if (!fs.existsSync(dest)) {
+        checkSpace(dir, fileBytes(source), projectCfg.root, []);
+        fs.copyFileSync(source, dest);
+      }
     }
     const context = gitContext(preview);
     const simulated = spawnSync("git", [...context, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
@@ -558,29 +681,28 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
       entry.after = fileHash(preview, entry.path);
       if (fileHash(projectCfg.root, entry.path) !== entry.before) throw new Error("预演期间文件已变化: " + entry.path);
     }
+    outputSizes = touchedPaths.map(rel => [rel, fileBytes(path.join(preview, rel))]);
   } catch (error) {
-    manifest.status = "failed";
-    save(dir, manifest);
-    return { ok: false, backupId, files: touchedPaths, error: error.message };
+    return { ok: false, backupId, files: touchedPaths, error: markFailed(dir, manifest, error).message };
   } finally {
-    fs.rmSync(preview, { recursive: true, force: true });
+    if (preview) fs.rmSync(preview, { recursive: true, force: true });
   }
-  manifest.ready = true;
-  save(dir, manifest);
+  try {
+    checkSpace(dir, Buffer.byteLength(JSON.stringify(manifest, null, 2)), projectCfg.root, outputSizes);
+    manifest.ready = true;
+    save(dir, manifest);
+  } catch (error) {
+    delete manifest.ready;
+    return { ok: false, backupId, files: touchedPaths, error: markFailed(dir, manifest, error).message };
+  }
   const applied = spawnSync("git", [...gitContext(projectCfg.root), "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], {
     cwd: projectCfg.root,
     input: patch,
     encoding: "utf8"
   });
   if (applied.status !== 0) {
-    manifest.status = "failed";
-    save(dir, manifest);
-    return {
-      ok: false,
-      backupId,
-      files: touchedPaths,
-      error: (applied.stderr || applied.stdout || "git apply failed").trim()
-    };
+    const error = new Error((applied.stderr || applied.stdout || "git apply failed").trim());
+    return { ok: false, backupId, files: touchedPaths, error: markFailed(dir, manifest, error).message };
   }
 
   const postHashes = Object.create(null);
@@ -592,9 +714,7 @@ export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
     manifest.status = "completed";
     save(dir, manifest);
   } catch (error) {
-    manifest.status = "failed";
-    save(dir, manifest);
-    return { ok: false, backupId, files: touchedPaths, error: error.message };
+    return { ok: false, backupId, files: touchedPaths, error: markFailed(dir, manifest, error).message };
   }
 
   return {

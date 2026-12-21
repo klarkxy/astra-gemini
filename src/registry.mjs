@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { writeSecretFile } from "./secure-file.mjs";
+import { isRecord, readConfig, writeSecretFile } from "./secure-file.mjs";
 
 export const DEFAULT_DENY_PATTERNS = [
   ".env",
@@ -98,21 +98,31 @@ export function resolveSafePath(rootDir, relPath) {
   return absTarget;
 }
 
+function validateProjects(cfg) {
+  const strings = list => Array.isArray(list) && list.every(item => typeof item === "string" && item.trim());
+  if (!isRecord(cfg)) throw new Error("projects.json 必须是项目配置对象。");
+  for (const [id, entry] of Object.entries(cfg)) {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !isRecord(entry) ||
+        typeof entry.root !== "string" || !entry.root.trim() || entry.root.includes("\0") ||
+        ![undefined, "readonly", "direct"].includes(entry.mode) ||
+        (entry.description !== undefined && typeof entry.description !== "string") ||
+        (entry.deny !== undefined && !strings(entry.deny)) ||
+        (entry.allowedScripts !== undefined && !strings(entry.allowedScripts)) ||
+        (entry.sdks !== undefined && entry.sdks !== "*" &&
+          (!strings(entry.sdks) || entry.sdks.some(item => item.trim() === "*")))) {
+      throw new Error("projects.json 项目配置无效。");
+    }
+  }
+}
+
 export function loadProjectsConfig(configPath) {
-  const resolved = path.resolve(configPath);
-  if (!fs.existsSync(resolved)) {
-    return {};
-  }
-  const raw = fs.readFileSync(resolved, "utf8");
-  const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("projects.json must be a JSON object mapping project aliases to configs.");
-  }
-  return parsed;
+  return readConfig(path.resolve(configPath), "projects.json", validateProjects) ?? {};
 }
 
 export function saveProjectsConfig(configPath, cfg) {
   const resolved = path.resolve(configPath);
+  loadProjectsConfig(resolved);
+  validateProjects(cfg);
   const target = fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()
     ? fs.realpathSync(resolved)
     : resolved;

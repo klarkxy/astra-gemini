@@ -1,0 +1,159 @@
+import { createBridgeServer } from '../src/server.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { applyPatch, rollbackBackup, backupPage, cleanupBackups } from '../src/patch.mjs';
+
+function fixture(t, count) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'astra-retention-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'project');
+  fs.mkdirSync(root);
+  assert.equal(spawnSync('git', ['init'], { cwd: root }).status, 0);
+  const cfg = { id: 'demo', root, mode: 'direct' };
+  const file = path.join(root, 'a');
+  fs.writeFileSync(file, 'A\n');
+  fs.writeFileSync(path.join(base, 'token.txt'), 'test-only');
+  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-A\n+B\n';
+  const result = applyPatch(base, cfg, { patch });
+  assert.ok(result.ok, result.error);
+  const dir = path.join(base, '.bridge-backup', cfg.id, result.backupId);
+  const manifest = d => path.join(d, 'manifest.json');
+  const dirs = [dir];
+  for (let i = 1; i < count; i++) {
+    const m = JSON.parse(fs.readFileSync(manifest(dir)));
+    m.createdAt = new Date(Date.parse(m.createdAt) - i * 1000).toISOString();
+    m.backupId = m.createdAt.replace(/[:.]/g, '-') + '_abcdef123456';
+    m.entryDigest = crypto.hash('sha256', JSON.stringify([m.project, m.backupId, m.kind, m.identity, m.entries]));
+    const target = path.join(path.dirname(dir), m.backupId);
+    fs.cpSync(dir, target, { recursive: true });
+    fs.writeFileSync(manifest(target), JSON.stringify(m));
+    dirs.push(target);
+  }
+  t.mock.method(Date, 'now', () => Date.parse('2100-01-01'));
+  return { base, cfg, dirs, file, manifest, id: result.backupId };
+}
+
+test('retention scans past page 1 and only removes confirmed managed files', t => {
+  const { base, dirs, file, cfg, id } = fixture(t, 53);
+  fs.writeFileSync(path.join(dirs[51], 'private'), 'keep');
+  const first = backupPage(base);
+  assert.equal(first.backups.length, 50);
+  assert.equal(first.total, 53);
+  assert.equal(first.eligible, 51);
+  assert.equal(backupPage(base, 2).backups.length, 3);
+  assert.ok(dirs.every(d => fs.existsSync(d)));
+  assert.equal(cleanupBackups(base, first.revision).removed, 51);
+  assert.equal(fs.readFileSync(path.join(dirs[51], 'private'), 'utf8'), 'keep');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+  assert.equal(fs.readFileSync(path.join(base, 'token.txt'), 'utf8'), 'test-only');
+  assert.ok(rollbackBackup(base, cfg, id).ok);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'A\n');
+});
+
+test('damaged manifest blocks cleanup and invalidates an earlier confirmation', t => {
+  const { base, dirs, manifest } = fixture(t, 3);
+  const preview = backupPage(base);
+  fs.writeFileSync(manifest(dirs[0]), '{');
+  assert.equal(backupPage(base).blocked, true);
+  assert.throws(() => cleanupBackups(base, preview.revision));
+  assert.ok(dirs.every(d => fs.existsSync(d)));
+});
+
+test('cleanup cannot enter a rollback, even from another process', t => {
+  const { base, cfg, id, dirs, file } = fixture(t, 3);
+  const { revision } = backupPage(base);
+  const copy = fs.copyFileSync;
+  let checked = false;
+  t.mock.method(fs, 'copyFileSync', (...args) => {
+    if (!checked) {
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+        'import { cleanupBackups } from "./src/patch.mjs"; cleanupBackups(process.argv[1], process.argv[2])', base, revision], { encoding: 'utf8' });
+      assert.equal(child.status, 1);
+      assert.match(child.stderr, /备份事务正在进行/);
+      checked = true;
+    }
+    return copy(...args);
+  });
+  const restored = rollbackBackup(base, cfg, id);
+  assert.ok(restored.ok, restored.error);
+  assert.ok(checked);
+  assert.throws(() => cleanupBackups(base, revision), /刷新/);
+  assert.ok(dirs.every(d => fs.existsSync(d)));
+  assert.equal(fs.readFileSync(file, 'utf8'), 'A\n');
+  assert.ok(rollbackBackup(base, cfg, restored.recoveryId).ok);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+});
+
+test('pending transactions and referenced recovery records survive retention', t => {
+  const { base, dirs, manifest } = fixture(t, 6);
+  function change(i, fields) {
+    const file = manifest(dirs[i]);
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), ...fields }));
+  }
+  change(1, { status: 'pending' });
+  change(2, { progress: { recoveryId: path.basename(dirs[3]), processed: [], remaining: ['a'] } });
+  change(4, { status: 'failed' });
+  const page = backupPage(base);
+  assert.equal(cleanupBackups(base, page.revision).removed, 1);
+  assert.deepEqual(dirs.map(d => fs.existsSync(d)), [true, true, true, true, true, false]);
+});
+
+test('admin preview and cleanup fail closed on live configuration corruption and restart', async t => {
+  const { base, dirs } = fixture(t, 2);
+  const options = { bridgeRoot: base, authMode: 'none', directEnabled: false, advertiseLan: false };
+  const server = createBridgeServer(options);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.address().port + '/api/backups';
+  const preview = await (await fetch(url)).json();
+  assert.equal(preview.total, 2);
+  const clean = () => fetch(url + '/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: preview.revision }) });
+  for (const name of ['settings.json', 'projects.json']) {
+    const file = path.join(base, name);
+    const saved = fs.existsSync(file) ? fs.readFileSync(file) : '{}';
+    fs.writeFileSync(file, '{');
+    const response = await clean();
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error, /恢复.*重启/);
+    assert.throws(() => createBridgeServer(options), /恢复.*重启/);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{');
+    assert.ok(dirs.every(d => fs.existsSync(d)));
+    fs.writeFileSync(file, saved);
+  }
+  assert.equal((await (await clean()).json()).removed, 1);
+});
+
+test('capacity counts all history before writes, then releases the oldest eligible point', t => {
+  const { base, dirs, cfg, id, file } = fixture(t, 3);
+  t.mock.restoreAll();
+  const stat = fs.lstatSync;
+  const large = path.join(dirs[2], 'files', 'a');
+  t.mock.method(fs, 'lstatSync', (name, ...args) => {
+    const info = stat(name, ...args);
+    if (name === large) info.size = 1024 ** 3;
+    return info;
+  });
+  const preview = backupPage(base);
+  assert.ok(preview.bytes > 1024 ** 3);
+  assert.equal(preview.eligible, 1);
+  assert.throws(() => rollbackBackup(base, cfg, id), /1 GiB/);
+  assert.ok(dirs.every(d => fs.existsSync(d)));
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B\n');
+  assert.equal(cleanupBackups(base, preview.revision).removed, 1);
+  assert.equal(fs.existsSync(dirs[2]), false);
+  assert.ok(rollbackBackup(base, cfg, id).ok);
+});
+
+test('a missing latest payload never displaces the previous usable backup', t => {
+  const { base, dirs } = fixture(t, 3);
+  fs.unlinkSync(path.join(dirs[0], 'files', 'a'));
+  const preview = backupPage(base);
+  assert.ok(preview.blocked);
+  assert.throws(() => cleanupBackups(base, preview.revision));
+  assert.equal(fs.readFileSync(path.join(dirs[1], 'files', 'a'), 'utf8'), 'A\n');
+});

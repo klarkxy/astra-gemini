@@ -62,7 +62,7 @@ export function OverviewPage({ go }: { go: (p: PageId) => void }) {
     { icon: Puzzle, text: `SDK 已启用 ${enabled}/${sdks.length}`, page: "sdks" },
     { icon: Network, text: `子节点 在线 ${online}/${children.length}`, page: "tree" },
     { icon: ArrowUpToLine, text: `上游 ${upText}`, warn: !!up.enabled && !up.connected, page: "tree" },
-    { icon: History, text: `备份 ${(status.backups || []).length} 份`, page: "backups" }
+    { icon: History, text: `备份首页 ${(status.backups || []).length} 份`, page: "backups" }
   ];
 
   return (

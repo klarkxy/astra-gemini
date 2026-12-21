@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { useStatus } from "@/lib/status";
-import type { BackupInfo, RollbackResult } from "@/lib/types";
+import type { BackupInfo, BackupPage, RollbackResult } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -28,12 +28,31 @@ function Progress({ processed, remaining, retained }: Pick<BackupInfo, "processe
   );
 }
 
+function size(bytes: number) {
+  return bytes < 1048576 ? bytes.toLocaleString() + " B" : (bytes / 1048576).toFixed(1) + " MiB";
+}
+
 export function BackupsPage() {
   const { status, refresh } = useStatus();
   const [dialog, setDialog] = useState<Restore | null>(null);
   const [saved, setSaved] = useState<{ project: string; id: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const backups = status?.backups || [];
+  const [page, setPage] = useState(1);
+  const [listing, setListing] = useState<BackupPage | null>(null);
+  const [cleanup, setCleanup] = useState<BackupPage | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!status || busy) return;
+    const controller = new AbortController();
+    void api.backups(page, controller.signal).then(res => {
+      if (controller.signal.aborted) return;
+      setListing(res.ok ? res : null);
+      setError(res.ok ? "" : res.error || "备份列表加载失败");
+      if (res.ok && res.page !== page) setPage(res.page);
+    });
+    return () => controller.abort();
+  }, [status, page, busy]);
+  const backups = listing?.backups || [];
   const result = dialog?.result;
   const conflicts = result?.conflicts;
   const confirmation = conflicts?.length ? result?.confirmation : undefined;
@@ -42,6 +61,21 @@ export function BackupsPage() {
 
   const writable = new Set(status.projects.filter(p => p.mode === "direct").map(p => p.project));
   if (dialog && !writable.has(dialog.backup.project)) setDialog(null);
+
+  async function clean(snapshot: BackupPage) {
+    setCleanup(null);
+    setBusy(true);
+    try {
+      const res = await api.cleanupBackups(snapshot.revision);
+      if (res.ok) toast.success(`已清理 ${res.removed} 份备份`);
+      else toast.error(res.error || "清理失败，请核对最新列表后重试");
+      setListing(null);
+      setPage(1);
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function restore(b: BackupInfo) {
     setDialog(null);
@@ -87,7 +121,30 @@ export function BackupsPage() {
         </div>
       )}
       <Block>
-        {!backups.length ? (
+        <div className="space-y-2 text-sm">
+          <p>全局保留目标为 200 份、1 GiB、30 天。仅在确认后从最旧的备份开始清理。达到 200 份或超过 960 MiB 时，建议为下次写入预留空间。</p>
+          <p className="text-muted-foreground">按备份清单所在目录内普通文件的逻辑字节数统计。单文件上限 64 MiB，写入后需留出 64 MiB 可用空间。</p>
+          <p className="text-muted-foreground">每个项目身份的最近有效恢复点、未完成、恢复中和异常记录均受保护，清理后仍可能超限。</p>
+          {listing && (
+            <div className="flex flex-wrap items-center gap-3">
+              <strong>共 {listing.total} 份 · {size(listing.bytes)}</strong>
+              {listing.blocked ? (
+                <span role="alert" className="text-destructive">清单损坏，已暂停清理。请保留原件，从完整副本恢复清单后刷新。</span>
+              ) : (
+                <span>可清理 {listing.eligible} 份 · {size(listing.eligibleBytes)}</span>
+              )}
+              <Button variant="outline" size="sm" className="text-destructive"
+                disabled={busy || listing.blocked || !listing.eligible} onClick={() => setCleanup(listing)}>
+                清理超限备份
+              </Button>
+            </div>
+          )}
+        </div>
+      </Block>
+      <Block>
+        {error ? (
+          <div role="alert">{error} <Button variant="outline" onClick={() => void refresh()}>刷新</Button></div>
+        ) : !listing ? <SkeletonRows /> : !backups.length ? (
           <Empty className="border-border border border-dashed">
             <EmptyHeader>
               <EmptyTitle>还没有自动备份记录</EmptyTitle>
@@ -125,6 +182,9 @@ export function BackupsPage() {
                     <TableCell className="max-w-sm whitespace-normal break-all">
                       <code className="font-mono text-xs">{b.files?.join("、")}</code>
                       <Progress {...b} />
+                      {b.status === "corrupt" && <p className="text-destructive text-xs">清单损坏，请保留原件并使用其他有效恢复点。</p>}
+                      {b.recoverable && <p className="text-xs">写入中断。请核对目标文件，再选择还原以恢复修改前的内容。</p>}
+                      {b.status === "failed" && !b.recoverable && <p className="text-xs">请检查磁盘空间和文件权限，再选择可用恢复点。</p>}
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-col items-start gap-2">
@@ -142,7 +202,31 @@ export function BackupsPage() {
             </TableBody>
           </Table>
         )}
+        {listing && listing.total > listing.pageSize && (
+          <div className="flex items-center justify-end gap-3 text-sm">
+            <Button size="sm" variant="outline" disabled={busy || page !== listing.page || page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+            第 {listing.page} / {Math.ceil(listing.total / listing.pageSize)} 页
+            <Button size="sm" variant="outline" disabled={busy || page !== listing.page || page * listing.pageSize >= listing.total} onClick={() => setPage(page + 1)}>下一页</Button>
+          </div>
+        )}
       </Block>
+
+      <AlertDialog open={!!cleanup} onOpenChange={open => !open && setCleanup(null)}>
+        {cleanup && (
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>确认清理超限备份？</AlertDialogTitle>
+              <AlertDialogDescription>
+                将从所有项目的全部页面永久删除 {cleanup.eligible} 份备份（{size(cleanup.eligibleBytes)}），从最旧的开始。项目文件保持原样。此操作无法撤销。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>取消</AlertDialogCancel>
+              <Button variant="destructive" disabled={busy} onClick={() => void clean(cleanup)}>确认删除</Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        )}
+      </AlertDialog>
 
       <AlertDialog open={!!dialog} onOpenChange={open => !open && setDialog(null)}>
         {dialog && (

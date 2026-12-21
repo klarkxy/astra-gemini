@@ -6,9 +6,9 @@ import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { deleteProject, getProject, listProjects, upsertProject } from "./registry.mjs";
+import { deleteProject, getProject, listProjects, loadProjectsConfig, upsertProject } from "./registry.mjs";
 import { pullSnapshot } from "./snapshot.mjs";
-import { applyPatch, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
+import { applyPatch, backupPage, cleanupBackups, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
 import { execVerify, listGlobalSdkCatalog, listSdks } from "./sdk-loader.mjs";
 import { prepareDataRoot, resolveDataRoot, resolveProjectsConfigPath } from "./data-root.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
@@ -316,6 +316,7 @@ async function executeLocalTool(bridgeRoot, projectsConfigPath, name, args = {})
     case "pull_snapshot":
       return pullSnapshot(projectCfg, args);
     case "apply_patch":
+      loadSettings(bridgeRoot);
       return applyPatch(bridgeRoot, projectCfg, args);
     case "list_sdks":
       return listSdks(bridgeRoot, projectCfg);
@@ -330,6 +331,11 @@ export function createBridgeServer(options = {}) {
   const root = options.bridgeRoot;
   const projectsConfigPath = resolveProjectsConfigPath(resolveDataRoot({ root }), options.projectsConfigPath);
   const bridgeRoot = prepareDataRoot({ root, projectsConfigPath });
+  function checkConfiguration() {
+    loadProjectsConfig(projectsConfigPath);
+    loadSettings(bridgeRoot);
+  }
+  checkConfiguration();
   const port = Number(options.port || process.env.PORT || 3939);
   const authMode = options.authMode ?? process.env.AUTH_MODE ?? "bearer";
   let authToken = options.authToken ?? process.env.ASTRA_TOKEN ?? process.env.KIMI_BRIDGE_TOKEN ?? "";
@@ -732,6 +738,12 @@ export function createBridgeServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    try {
+      checkConfiguration();
+    } catch (err) {
+      sendJson(req, res, 503, { ok: false, error: err.code === "CONFIG_INVALID" ? err.message : "配置不可用，请检查磁盘后重启" });
+      return;
+    }
     let url;
     try {
       url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -971,6 +983,18 @@ export function createBridgeServer(options = {}) {
           return;
         }
 
+        if (req.method === "GET" && url.pathname === "/api/backups") {
+          sendJson(req, res, 200, { ok: true, ...backupPage(bridgeRoot, url.searchParams.get("page")) });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/backups/cleanup") {
+          const body = JSON.parse(await readBody(req));
+          checkConfiguration();
+          sendJson(req, res, 200, { ok: true, ...cleanupBackups(bridgeRoot, body.revision) });
+          return;
+        }
+
         if (req.method === "POST" && url.pathname === "/api/backups/recovery") {
           const body = JSON.parse(await readBody(req));
           try {
@@ -984,6 +1008,7 @@ export function createBridgeServer(options = {}) {
         if (req.method === "POST" && url.pathname === "/api/backups/rollback") {
           const body = JSON.parse(await readBody(req));
           const projectCfg = getProject(projectsConfigPath, body.project);
+          checkConfiguration();
           const result = rollbackBackup(bridgeRoot, projectCfg, body.backupId, body.confirmation);
           recordLog(result.ok ? "一键还原" : "还原未完成", `${body.project} <- ${body.backupId}`);
           sendJson(req, res, 200, result);

@@ -52,6 +52,19 @@ export interface BackupInfo extends RollbackProgress {
   files?: string[];
 }
 
+export interface BackupPage {
+  ok: true;
+  backups: BackupInfo[];
+  total: number;
+  page: number;
+  pageSize: number;
+  bytes: number;
+  eligible: number;
+  eligibleBytes: number;
+  revision: string;
+  blocked: boolean;
+}
+
 export interface TunnelStatus {
   running?: boolean;
   mcpUrl?: string;
