@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **零依赖微内核**：服务端与运行时无任何第三方 npm 依赖；内置单文件本地控制台（`src/ui.html`）。
-- **多接入认证与 Gemini 直连**：支持 `/mcp` Bearer Token（面向 CLI/IDE）、标准 OAuth 2.1 接入（动态客户端注册 `/oauth/register`、PKCE S256 授权码 + 刷新令牌轮换、`/.well-known/*` 元数据，未授权时返回 `resource_metadata` 挑战）以及免 OAuth 密钥接入（支持 `/mcp/<mcpPathToken>` 路径密钥及 `/mcp?secret-key=<mcpPathToken>` 查询密钥，兼容 MCP `2025-11-25` 协议协商、`HEAD` 预检与 Origin 白名单校验）；启动 Cloudflare 临时隧道后自动生成公网 Gemini 地址、执行公网回连自检，并在 QUIC 受阻时自动回退 HTTP/2。
+- **多接入认证与 Gemini 直连**：支持 `/mcp` Bearer Token（面向 CLI/IDE）、标准 OAuth 2.1 接入（动态客户端注册 `/oauth/register`、PKCE S256 授权码 + 刷新令牌轮换、`/.well-known/*` 元数据，未授权时返回 `resource_metadata` 挑战）以及免 OAuth 密钥接入（支持 `/mcp/<mcpPathToken>` 路径密钥及 `/mcp?secret-key=<mcpPathToken>` 查询密钥，兼容 MCP `2025-11-25` 协议协商、`HEAD` 预检与 Origin 白名单校验）；启动 Cloudflare 临时隧道后执行公网回连自检，通过私密路径探测后提供 Gemini 地址，并在 QUIC 受阻时自动回退 HTTP/2。
 - **权限沙箱与安全备份**：`exec_verify` 在隔离权限模型下执行；补丁应用前自动校验哈希与乐观锁，控制台提供一键备份回滚与密钥轮换。
 - **多机树状组网**：支持多节点通过 `wss://…/ws/tree` 级联，优先直连、失败自动回退中继。
 
@@ -37,6 +37,15 @@ Linux VPS 可结合 `docker-compose.host.yml` 启动后通过 SSH 隧道访问�
 ```bash
 npm run deploy:vps -- --host <ssh> --dry-run
 ```
+
+## 接入 Gemini Web
+
+1. 在控制台启动公网隧道，或在「星图组网」设置固定公网 HTTPS 地址。使用反向代理时，将 `/mcp/*` 的 `GET`、`HEAD`、`POST`、`OPTIONS` 转发给 Astra，保留路径和 `Accept` 请求头。允许 `HEAD /health`，并将两条路由的 `X-Astra-Probe` 请求头转发给同一个 Astra 实例。保留公网 Host 或改写为 `127.0.0.1:<监听端口>`。请在访问日志中隐藏密钥路径。
+2. 在「接入客户端」启用免 OAuth 密钥路径。公网探测通过后，复制 `https://<host>/mcp/<token>`。完整地址就是凭据，请勿公开。若无法复制，请按页面提示检查公网地址、隧道和密钥开关。仅 `/health` 正常不足以确认私密路径可用。
+3. 在 Gemini 的 **Settings → Connected Apps → Add custom app** 粘贴地址，留空 **Advanced** 并保存。域名变化或路径密钥轮换后，请重新复制并更新应用地址。
+4. 刷新 Gemini，重新打开应用，确认能看到 5 个工具。在新对话中要求调用 `list_projects`，核对返回的项目别名。
+
+控制台分别显示公网可达、初始化成功、工具已发现和工具调用成功。各阶段只反映当前私密地址上的观测，无法证明客户端身份。自检、探测和失败的调用均不计为工具调用成功。
 
 ## 开发与测试
 

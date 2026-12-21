@@ -1,3 +1,5 @@
+import { createGeminiStatus } from "./gemini-status.mjs";
+import { handleClassicStatelessRpc } from "./classic-rpc.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -435,6 +437,11 @@ export function createBridgeServer(options = {}) {
     return tUrl ? String(tUrl).replace(/\/+$/, "") : "";
   }
 
+  const gemini = createGeminiStatus(options.geminiFetch);
+  function geminiWindow() {
+    return gemini.windowFor(effectivePublicUrl(), mcpPathToken, loadSettings(bridgeRoot).mcpPathEnabled !== false);
+  }
+
   function mcpOriginAllowed(req) {
     const origin = req?.headers?.origin;
     if (origin === undefined) return true;
@@ -458,13 +465,27 @@ export function createBridgeServer(options = {}) {
     return allowed.has(String(origin));
   }
 
-  function mcpCorsHeaders(req) {
+  function mcpHostAllowed(req) {
+    const host = req.headers.host?.toLowerCase();
+    if (!host) return false;
+    for (const local of ["localhost", "127.0.0.1", "[::1]"]) {
+      if (host === local || host === local + ":" + req.socket.localPort) return true;
+    }
+    return [configuredPublicUrl(), tunnel.status().publicUrl].some(base => {
+      if (!base || !URL.canParse(base)) return false;
+      const url = new URL(base);
+      return host === url.host || (!url.port && host === url.host + (url.protocol === "https:" ? ":443" : ":80"));
+    });
+  }
+
+  function mcpCorsHeaders(req, privatePath) {
     const headers = {
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Methods": privatePath ? "GET, HEAD, POST, OPTIONS" : "HEAD, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-Secret-Key",
       "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
       "Access-Control-Max-Age": "86400",
-      Vary: "Origin"
+      Vary: privatePath && (req.method === "GET" || req.method === "HEAD") ? "Origin, Accept" : "Origin",
+      "Cache-Control": "no-store"
     };
     if (req?.headers?.origin !== undefined && mcpOriginAllowed(req)) {
       headers["Access-Control-Allow-Origin"] = String(req.headers.origin);
@@ -615,12 +636,11 @@ export function createBridgeServer(options = {}) {
     tree.connectUpstream(initialUpstream);
   }
 
-  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false } = {}) {
-    const respond = (status, obj, extraHeaders = {}) => ({
-      status,
-      headers: extraHeaders,
-      bodyText: JSON.stringify(obj)
-    });
+  async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, observation = {} } = {}) {
+    const respond = (status, obj, extraHeaders = {}) => {
+      observation.error = obj.error?.code || (obj.result?.isError ? "tool_error" : null);
+      return { status, headers: extraHeaders, bodyText: JSON.stringify(obj) };
+    };
     if (!preAuthorized && !isClientAuthorized({ headers })) {
       return respond(401, { error: "Unauthorized" }, {
         "WWW-Authenticate": oauthChallenge(headers)
@@ -642,6 +662,7 @@ export function createBridgeServer(options = {}) {
     }
     const id = hasId ? msg.id : null;
     const { method, params } = msg;
+    observation.method = ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"].includes(method) ? method : "other";
     const sessionId = extractSafeMcpSessionId(headers);
     const sessionEchoHeaders = method !== "initialize" && sessionId ? { "Mcp-Session-Id": sessionId } : {};
     const mcpProtocolVersion = headers["mcp-protocol-version"];
@@ -664,76 +685,40 @@ export function createBridgeServer(options = {}) {
     if (typeof method !== "string" || !method) {
       return respond(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } }, sessionEchoHeaders);
     }
-    if (!hasId) {
-      return { status: 202, headers: sessionEchoHeaders, bodyText: "" };
-    }
     try {
-      if (method === "initialize") {
-        recordLog("MCP 握手", "客户端已连接");
-        const reqVer = typeof params?.protocolVersion === "string" ? params.protocolVersion : "";
-        const protocolVersion = SUPPORTED_MCP_VERSIONS.includes(reqVer) ? reqVer : DEFAULT_MCP_VERSION;
-        return respond(200, {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            protocolVersion,
-            capabilities: { tools: {} },
-            serverInfo: SERVER_INFO,
-            instructions: SERVER_INSTRUCTIONS
+      const requested = params?.protocolVersion;
+      const reply = await handleClassicStatelessRpc(msg, {
+        protocolVersion: SUPPORTED_MCP_VERSIONS.includes(requested) ? requested : DEFAULT_MCP_VERSION,
+        serverInfo: SERVER_INFO,
+        getInstructions: () => SERVER_INSTRUCTIONS,
+        descriptorsFor: () => TOOLS,
+        async callTool(name, args) {
+          try {
+            const data = await tree.routeToolCall(name, args);
+            const structured = data !== null && typeof data === "object" && !Array.isArray(data);
+            return {
+              content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+              ...(structured ? { structuredContent: data } : {}),
+              isError: data?.ok === false
+            };
+          } catch (err) {
+            return {
+              content: [{ type: "text", text: JSON.stringify({ ok: false, error: err.message }) }],
+              isError: true
+            };
           }
-        });
-      }
-      if (method === "ping") {
-        return respond(200, { jsonrpc: "2.0", id, result: {} }, sessionEchoHeaders);
-      }
-      if (method === "tools/list") {
-        return respond(200, { jsonrpc: "2.0", id, result: { tools: TOOLS } }, sessionEchoHeaders);
-      }
-      if (method === "tools/call") {
-        const toolName = params?.name;
-        const toolArgs = params?.arguments || {};
-        recordLog("MCP 调用", `${toolName}${toolArgs.project ? ` (${toolArgs.project})` : ""}`);
-        try {
-          const data = await tree.routeToolCall(toolName, toolArgs);
-          const isPlainObj = data !== null && typeof data === "object" && !Array.isArray(data);
-          return respond(
-            200,
-            {
-              jsonrpc: "2.0",
-              id,
-              result: {
-                content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-                ...(isPlainObj ? { structuredContent: data } : {}),
-                isError: data?.ok === false
-              }
-            },
-            sessionEchoHeaders
-          );
-        } catch (toolErr) {
-          recordLog("调用失败", `${toolName}: ${toolErr.message}`);
-          return respond(
-            200,
-            {
-              jsonrpc: "2.0",
-              id,
-              result: {
-                content: [{ type: "text", text: JSON.stringify({ ok: false, error: toolErr.message }) }],
-                isError: true
-              }
-            },
-            sessionEchoHeaders
-          );
         }
+      });
+      if (!reply) return { status: 202, headers: sessionEchoHeaders, bodyText: "" };
+      // Gemini-Bridge service.py _observe_result (MIT, pinned in NOTICE).
+      if (!reply.error && reply.result && !reply.result.isError) {
+        if (method === "initialize") {
+          observation.version = reply.result.protocolVersion;
+          observation.stage = "initialized";
+        } else if (method === "tools/list") observation.stage = "discovered";
+        else if (method === "tools/call") observation.stage = "called";
       }
-      return respond(
-        200,
-        {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` }
-        },
-        sessionEchoHeaders
-      );
+      return respond(200, reply, sessionEchoHeaders);
     } catch (err) {
       return respond(
         500,
@@ -767,6 +752,7 @@ export function createBridgeServer(options = {}) {
     }
 
     if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
+      gemini.acknowledge(req.headers["x-astra-probe"]);
       sendJson(req, res, 200, {
         ok: true,
         ...SERVER_INFO,
@@ -896,7 +882,6 @@ export function createBridgeServer(options = {}) {
             }
           };
           const configuredPub = configuredPublicUrl();
-          const activePub = effectivePublicUrl();
           sendJson(req, res, 200, {
             ok: true,
             server: SERVER_INFO,
@@ -910,10 +895,7 @@ export function createBridgeServer(options = {}) {
             publicMcpUrl: configuredPub ? `${configuredPub}/mcp` : null,
             mcpPathToken,
             mcpPathEnabled: safeSettings.mcpPathEnabled !== false,
-            publicGeminiMcpUrl:
-              activePub && mcpPathToken.length >= 32 && safeSettings.mcpPathEnabled !== false
-                ? `${activePub}/mcp/${encodeURIComponent(mcpPathToken)}`
-                : null,
+            ...gemini.status(geminiWindow(), tunnel.status()),
             publicConsole: Boolean(publicConsoleUrl()),
             rotatable: {
               client: secretRotatable("client"),
@@ -948,6 +930,7 @@ export function createBridgeServer(options = {}) {
           const value = crypto.randomBytes(32).toString("hex");
           writeSecretFile(path.join(bridgeRoot, spec.file), value);
           spec.set(value);
+          if (kind === "mcpPath") gemini.reset();
           recordLog("密钥轮换", kind);
           sendJson(req, res, 200, { ok: true, kind, value });
           return;
@@ -1016,6 +999,7 @@ export function createBridgeServer(options = {}) {
             publicUrl: typeof body.publicUrl === "string" ? body.publicUrl.trim() : prevTunnel.publicUrl || ""
           };
           saveSettings(bridgeRoot, { tunnel: tunnelCfg });
+          geminiWindow();
           recordLog("隧道配置", `模式=${mode}${tunnelCfg.publicUrl ? ` (${tunnelCfg.publicUrl})` : ""}`);
           sendJson(req, res, 200, {
             ok: true,
@@ -1040,6 +1024,7 @@ export function createBridgeServer(options = {}) {
           }
           if (Object.keys(patch).length) {
             saveSettings(bridgeRoot, patch);
+            geminiWindow();
             recordLog("设置更新", Object.keys(patch).join(", "));
           }
           sendJson(req, res, 200, { ok: true });
@@ -1081,6 +1066,7 @@ export function createBridgeServer(options = {}) {
 
         if (req.method === "POST" && url.pathname === "/api/tunnel/stop") {
           const resStop = tunnel.stop();
+          gemini.reset();
           recordLog("隧道停止", "已关闭 cloudflared");
           sendJson(req, res, 200, { ok: true, ...resStop });
           return;
@@ -1168,18 +1154,34 @@ export function createBridgeServer(options = {}) {
       }
     }
 
+    const observation = {};
+    if (isBearerMcp || trimmedPath.startsWith("/mcp/")) {
+      const accept = req.headers.accept || "";
+      const category = /text\/event-stream/i.test(accept) ? "stream" : /json/i.test(accept) ? "json" : /html/i.test(accept) ? "html" : "other";
+      const stages = isPathSecretMcp ? geminiWindow().stages : null;
+      res.once("finish", () => {
+        const { stage, method, version, error } = observation;
+        if (stages && stage && res.statusCode === 200 && !error) stages[stage] = true;
+        const protocol = version || req.headers["mcp-protocol-version"];
+        const safeVersion = SUPPORTED_MCP_VERSIONS.includes(protocol) ? protocol : "-";
+        const verb = ["GET", "HEAD", "OPTIONS", "POST"].includes(req.method) ? req.method : "other";
+        recordLog(stages ? "MCP 私密路径" : "MCP", [verb, method || "probe", category, res.statusCode, safeVersion, error || "-"].join(" "));
+      });
+    }
     if (!isBearerMcp && !isPathSecretMcp) {
       sendJson(req, res, 404, { error: "Not found. Use POST /mcp, WS /ws/tree, WS /ws/direct, GET /health, or open /ui on localhost." });
       return;
     }
 
-    if (!mcpOriginAllowed(req)) {
-      sendJson(req, res, 403, { error: "Forbidden origin." });
+    if (!mcpOriginAllowed(req) || (isPathSecretMcp && !mcpHostAllowed(req))) {
+      sendJson(req, res, 403, { error: "Forbidden origin or host." });
       return;
     }
 
+    const cors = mcpCorsHeaders(req, isPathSecretMcp);
+    const Allow = cors["Access-Control-Allow-Methods"];
     if (req.method === "OPTIONS") {
-      res.writeHead(204, { Allow: "POST, OPTIONS", ...mcpCorsHeaders(req) });
+      res.writeHead(204, { Allow, ...cors });
       res.end();
       return;
     }
@@ -1198,11 +1200,17 @@ export function createBridgeServer(options = {}) {
     if (hasExplicitWrongQuerySecret || (!preAuthorized && !isClientAuthorized(req))) {
       sendJson(req, res, 401, { error: "Unauthorized" }, {
         "WWW-Authenticate": oauthChallenge(req),
-        ...mcpCorsHeaders(req)
+        ...cors
       });
       return;
     }
 
+    // Gemini-Bridge service.py dispatch (MIT, see NOTICE). Keep SSE on the unsupported transport.
+    if (isPathSecretMcp && req.method === "GET" && !/text\/event-stream/i.test(req.headers.accept || "")) {
+      gemini.acknowledge(req.headers["x-astra-probe"]);
+      sendRaw(req, res, 200, "ready", { ...cors, "Content-Type": "text/plain; charset=utf-8" });
+      return;
+    }
     if (req.method === "HEAD") {
       res.writeHead(
         200,
@@ -1213,7 +1221,7 @@ export function createBridgeServer(options = {}) {
             "X-Accel-Buffering": "no",
             "Content-Length": 0
           },
-          mcpCorsHeaders(req)
+          cors
         )
       );
       res.end();
@@ -1222,8 +1230,8 @@ export function createBridgeServer(options = {}) {
 
     if (req.method !== "POST") {
       sendJson(req, res, 405, { error: "Method not allowed. Use POST." }, {
-        Allow: "POST, OPTIONS",
-        ...mcpCorsHeaders(req)
+        Allow,
+        ...cors
       });
       return;
     }
@@ -1234,7 +1242,7 @@ export function createBridgeServer(options = {}) {
         res,
         415,
         { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: Content-Type must be application/json." } },
-        mcpCorsHeaders(req)
+        cors
       );
       return;
     }
@@ -1243,19 +1251,20 @@ export function createBridgeServer(options = {}) {
     try {
       mcpBody = await readBody(req);
     } catch (err) {
-      sendJson(req, res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }, mcpCorsHeaders(req));
+      sendJson(req, res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }, cors);
       return;
     }
     const mcpRes = await handleMcp({
       headers: req.headers,
       bodyText: mcpBody,
+      observation,
       preAuthorized
     });
     const mcpTransportHeaders = mergeHeadersWithVary(
       {
         "Cache-Control": "no-store",
         "X-Accel-Buffering": "no",
-        ...mcpCorsHeaders(req)
+        ...cors
       },
       mcpRes.headers
     );
@@ -1285,6 +1294,7 @@ export function createBridgeServer(options = {}) {
     rendezvous: options.rendezvous ?? null
   });
   server.on("close", () => remote.shutdown());
+  server.on("close", gemini.reset);
 
   server.on("upgrade", (req, socket, head) => {
     let url;
