@@ -250,7 +250,7 @@ function RemoteSection() {
 }
 
 export function TreePage() {
-  const { status, refresh } = useStatus();
+  const { status, refresh, updateGemini } = useStatus();
   const [tNodeId, setTNodeId] = useState("");
   const [tUpUrl, setTUpUrl] = useState("");
   const [tUpToken, setTUpToken] = useState("");
@@ -323,12 +323,12 @@ export function TreePage() {
   }
 
   async function saveToggles() {
-    const res = await api.saveSettings({
+    const res = await updateGemini(() => api.saveSettings({
       directEnabled: swDirect,
       advertiseLan: swLan,
       publicUrl: sPublicUrl.trim(),
       publicConsole: swPubCon
-    });
+    }));
     toast(res.ok ? "设置已保存" : res.error || "保存失败");
   }
 

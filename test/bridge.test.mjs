@@ -1042,6 +1042,7 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
     authMode: "bearer",
     authToken: "client-tok",
     mcpPathToken: initialSecret,
+    geminiFetch: async () => new Response(null, { status: 503 }),
     publicUrl: "https://astra.example.com"
   });
   await listenOn(server);
@@ -1059,7 +1060,8 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
     assert.equal(st0.mcpPathToken, initialSecret);
     assert.equal(st0.mcpPathEnabled, true);
     assert.equal(st0.rotatable.mcpPath, true);
-    assert.equal(st0.publicGeminiMcpUrl, "https://astra.example.com/mcp/" + initialSecret);
+    assert.equal(st0.publicGeminiMcpUrl, null);
+    assert.equal(st0.geminiStages.reachable, false);
 
     const ok = await postCap(initialSecret);
     assert.equal(ok.status, 200);
@@ -1072,7 +1074,8 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
 
     const opt = await fetch(`${base}/mcp/${initialSecret}`, { method: "OPTIONS" });
     assert.equal(opt.status, 204);
-    assert.equal(opt.headers.get("allow"), "POST, OPTIONS");
+    assert.equal(opt.headers.get("allow"), "GET, HEAD, POST, OPTIONS");
+    assert.equal(opt.headers.get("access-control-allow-methods"), opt.headers.get("allow"));
     assert.equal(opt.headers.get("access-control-allow-origin"), null);
     assert.match(opt.headers.get("vary") || "", /Origin/);
 
@@ -1111,9 +1114,8 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
     await bearerEvil.text();
 
     const get = await fetch(`${base}/mcp/${initialSecret}`);
-    assert.equal(get.status, 405);
-    assert.equal(get.headers.get("allow"), "POST, OPTIONS");
-    await get.text();
+    assert.equal(get.status, 200);
+    assert.equal(await get.text(), "ready");
 
     const wrongGet = await fetch(`${base}/mcp/${"c".repeat(64)}`);
     assert.equal(wrongGet.status, 404);
@@ -1218,12 +1220,18 @@ test("MCP Origin allowlist entries and Gemini URL token encoding edge cases", as
         authMode: "bearer",
         authToken: "special-tok",
         mcpPathToken: specialToken,
+        geminiFetch: (url, init) => fetch(base + new URL(url).pathname, init),
         publicUrl: "https://special.example.com"
       });
       await listenOn(server);
       const base = `http://127.0.0.1:${server.address().port}`;
       try {
-        const status = await fetch(`${base}/api/status`, { headers: { "X-Astra-Admin": "special-tok" } }).then((r) => r.json());
+        let status;
+        for (let i = 0; i < 50; i++) {
+          status = await fetch(base + "/api/status", { headers: { "X-Astra-Admin": "special-tok" } }).then((r) => r.json());
+          if (status.publicGeminiMcpUrl) break;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
         const encodedToken = encodeURIComponent(specialToken);
         assert.equal(status.publicGeminiMcpUrl, `https://special.example.com/mcp/${encodedToken}`);
         const res = await postInit(`${base}/mcp/${encodedToken}`);

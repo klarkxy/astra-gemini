@@ -1,2 +1,14 @@
 Astra Gemini
 Copyright 2026 Klarkxy
+
+The classic RPC dispatcher in src/classic-rpc.mjs adapts LocalMCP.
+Copyright 2026 Tong Li (QuietPhoenix / @ssesweb)
+https://github.com/ssesweb/local-mcp/tree/90f06d81cd778bf98c36fe07f3f564c571880e59
+See third_party/local-mcp/LICENSE (Apache-2.0), third_party/local-mcp/NOTICE
+and third_party/local-mcp/docs/THIRD_PARTY_NOTICES.md. The latter describes
+upstream distributions and is reproduced verbatim.
+
+The private URL probes and related tests adapt Gemini-Bridge.
+Copyright (c) 2026 Sword-New-New
+https://github.com/Sword-New-New/Gemini-Bridge/tree/6b89efcbd367b5a2b5f9f57ccdf103b4e14088d3dbcae15d5adff3f4ce48b9cd
+See third_party/Gemini-Bridge/LICENSE (MIT).

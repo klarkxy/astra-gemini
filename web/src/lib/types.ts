@@ -143,9 +143,10 @@ export interface StatusResponse {
   hasJoinToken: boolean;
   publicUrl: string;
   publicMcpUrl: string | null;
-  mcpPathToken?: string;
-  mcpPathEnabled?: boolean;
-  publicGeminiMcpUrl?: string | null;
+  mcpPathEnabled: boolean;
+  publicGeminiMcpUrl: string | null;
+  geminiUnavailableReason: string | null;
+  geminiStages: { reachable: boolean; initialized: boolean; discovered: boolean; called: boolean };
   publicConsole: boolean;
   rotatable?: { client?: boolean; join?: boolean; admin?: boolean; mcpPath?: boolean };
   uptimeSec: number;
