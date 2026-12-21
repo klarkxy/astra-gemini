@@ -22,6 +22,8 @@ import { writeSecretFile } from "../src/secure-file.mjs";
 import { createSdk as createCargoSdk } from "../sdks/global/cargo.mjs";
 import { createSdk as createGoSdk } from "../sdks/global/go.mjs";
 import { createSdk as createNpmSdk } from "../sdks/global/npm.mjs";
+import { getProject } from "../src/registry.mjs";
+import { createSdk as createPnpmSdk } from "../sdks/global/pnpm.mjs";
 import { createSdk as createGitSdk } from "../sdks/global/git.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1530,6 +1532,8 @@ async function projectFixture(t, entries) {
   await restart();
   return {
     file, root, initial, restart,
+    get tree() { return server.tree; },
+    status: () => fetch(url + "/api/status").then(res => res.json()),
     read: () => JSON.parse(fs.readFileSync(file, "utf8")),
     save: body => fetch(url + "/api/projects", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
@@ -1545,6 +1549,78 @@ test("project save preserves restrictions on description edit", async t => {
   assert.equal(res.status, 200);
   await f.restart();
   assert.deepEqual(f.read().demo, { ...f.initial.demo, description: "edited" });
+  const args = { project: "demo" };
+  const files = (await f.call("pull_snapshot", args)).structuredContent.files.map(file => file.path);
+  assert.ok(files.includes("app.js"));
+  assert.ok(!files.includes("sample.py"));
+  assert.deepEqual((await f.call("list_sdks", args)).structuredContent.sdks.map(s => s.name), ["git"]);
+  const project = getProject(f.file, "demo");
+  for (const createSdk of [createNpmSdk, createPnpmSdk]) {
+    assert.deepEqual(createSdk({ project }).listScripts().allowed, ["lint"]);
+  }
+});
+
+test("project save patches successive aliases without materializing legacy defaults", async t => {
+  const f = await projectFixture(t, { old: { extension: 42 }, all: { sdks: "*" }, untouched: { sdks: [] } });
+  for (const project of ["old", "all"]) {
+    assert.equal((await f.save({ project, description: project })).status, 200);
+  }
+  assert.deepEqual(f.read(), {
+    old: { ...f.initial.old, description: "old" },
+    all: { ...f.initial.all, description: "all" },
+    untouched: f.initial.untouched
+  });
+});
+
+test("project save distinguishes empty grants from restoring script defaults", async t => {
+  const f = await projectFixture(t, {});
+  const project = "new";
+  assert.equal((await f.save({ project, root: f.root, sdks: "*", deny: ["sample.py"], allowedScripts: ["test"] })).status, 200);
+  assert.equal(f.read().new.sdks, "*");
+  assert.equal((await f.save({ project, sdks: [], deny: [], allowedScripts: [] })).status, 200);
+  await f.restart();
+  assert.deepEqual((await f.call("list_sdks", { project })).structuredContent.sdks, []);
+  const files = (await f.call("pull_snapshot", { project })).structuredContent.files;
+  assert.ok(files.some(file => file.path === "sample.py"));
+  assert.ok(!files.some(file => file.path === ".env"));
+  for (const createSdk of [createNpmSdk, createPnpmSdk]) {
+    const sdk = createSdk({ project: getProject(f.file, project) });
+    assert.deepEqual(sdk.listScripts().available, {});
+    assert.equal(sdk.run("test").ok, false);
+  }
+  assert.equal((await f.save({ project, allowedScripts: null })).status, 200);
+  assert.ok(createNpmSdk({ project: getProject(f.file, project) }).listScripts().available.test);
+  assert.deepEqual(f.read().new.sdks, []);
+});
+
+test("project save rejects invalid input and failed replacements without publishing", async t => {
+  const f = await projectFixture(t, { demo: { sdks: [], description: "before" } });
+  const before = fs.readFileSync(f.file);
+  const publish = t.mock.method(f.tree, "pushRegistrationToUpstream", () => {});
+  for (const patch of [
+    { project: ["demo"] }, { project: "missing" }, { root: " " }, { root: false }, { mode: null },
+    { description: 0 }, { deny: [1] }, { deny: null }, { sdks: {} }, { sdks: null }, { sdks: [false] },
+    { allowedScripts: "*" }, { allowedScripts: [""] }
+  ]) {
+    assert.equal((await f.save({ project: "demo", ...patch })).status, 400, JSON.stringify(patch));
+  }
+  const dir = path.dirname(f.file);
+  const names = fs.readdirSync(dir);
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to !== f.file) return rename(from, to);
+    throw Object.assign(new Error("replace failed"), { code: "EACCES" });
+  });
+  const res = await f.save({ project: "demo", description: "after" });
+  fault.mock.restore();
+  assert.equal(res.ok, false);
+  assert.deepEqual(fs.readFileSync(f.file), before);
+  assert.deepEqual(fs.readdirSync(dir), names);
+  assert.equal((await f.status()).projects.find(p => p.project === "demo").description, "before");
+  assert.equal(publish.mock.callCount(), 0);
+  assert.equal((await f.save({ project: "demo", description: "retry" })).status, 200);
+  assert.equal(publish.mock.callCount(), 1);
+  assert.equal(f.read().demo.description, "retry");
 });
 
 function listenOn(server) {

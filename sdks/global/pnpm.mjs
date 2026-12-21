@@ -34,7 +34,7 @@ function readPackageScripts(rootDir) {
 
 export function createSdk({ project }) {
   const allowlist =
-    Array.isArray(project.allowedScripts) && project.allowedScripts.length > 0
+    Array.isArray(project.allowedScripts)
       ? project.allowedScripts
       : DEFAULT_ALLOWED_SCRIPTS;
   const pnpmBin = "pnpm";

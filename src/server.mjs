@@ -973,7 +973,7 @@ export function createBridgeServer(options = {}) {
 
         if (req.method === "POST" && url.pathname === "/api/projects") {
           const body = JSON.parse(await readBody(req));
-          const saved = upsertProject(projectsConfigPath, body.project, body);
+          const saved = upsertProject(projectsConfigPath, body?.project, body);
           recordLog("保存项目", `${body.project} (${saved.mode})`);
           tree.pushRegistrationToUpstream();
           sendJson(req, res, 200, { ok: true, project: body.project, entry: saved });
