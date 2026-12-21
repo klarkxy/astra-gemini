@@ -248,8 +248,15 @@ export function listBackups(bridgeRoot, projectId = null) {
     b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
 }
 
+function requireWritable(projectCfg) {
+  if (projectCfg.mode !== "direct") {
+    throw new Error(`Project "${projectCfg.id}" is configured as readonly. Writes are blocked.`);
+  }
+}
+
 export function getRecoveryPoint(bridgeRoot, cfg, backupId) {
-  if (cfg.mode === "readonly" || typeof backupId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(backupId)) {
+  requireWritable(cfg);
+  if (typeof backupId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(backupId)) {
     throw new Error("恢复点不存在或无权访问");
   }
   const m = load(path.join(getBackupRoot(bridgeRoot, cfg.id), backupId), cfg.id, backupId);
@@ -261,7 +268,7 @@ export function getRecoveryPoint(bridgeRoot, cfg, backupId) {
 
 export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
   if (typeof backupId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(backupId)) throw new Error("Invalid backupId");
-  if (cfg.mode === "readonly") throw new Error("只读项目无法还原");
+  requireWritable(cfg);
   const dir = path.join(getBackupRoot(bridgeRoot, cfg.id), backupId);
   const m = load(dir, cfg.id, backupId);
   if (m.status !== "completed" && !interruptedPatch(m)) throw new Error("仅可还原已完成且归属明确的备份");
@@ -339,9 +346,7 @@ export function rollbackBackup(bridgeRoot, cfg, backupId, confirmation) {
 
 export function applyPatch(bridgeRoot, projectCfg, opts = {}) {
   const { patch, patchSha256 = null, expectedHashes = null, dryRun = false } = opts;
-  if (projectCfg.mode === "readonly") {
-    throw new Error(`Project "${projectCfg.id}" is configured as readonly. Patching is blocked.`);
-  }
+  requireWritable(projectCfg);
   if (typeof patch !== "string" || patch.trim() === "") {
     throw new Error("Missing required parameter: patch (unified diff string).");
   }

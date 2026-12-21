@@ -17,6 +17,7 @@ export interface ProjectInfo {
   project: string;
   root?: string;
   mode?: string;
+  needsPermissionReview?: boolean;
   description?: string;
   sdks: string[] | "*" | string;
   exists?: boolean;

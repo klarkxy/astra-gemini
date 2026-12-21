@@ -347,7 +347,7 @@ export function TreePage() {
 
       <Block
         title="连接上游父节点"
-        sub="主动外连父节点，免公网 IP。父节点将能调用本机项目，本机无法反向调用父节点或兄弟节点。"
+        sub="连接后，本机项目将共享给父节点及其上游，调用受本机项目权限限制。本机无法反向调用父节点或兄弟节点。"
         side={<StatusTag variant={badge.variant}>{badge.text}</StatusTag>}
       >
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,220px),1fr))] gap-3">

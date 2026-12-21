@@ -105,6 +105,7 @@ export function createTreeManager({
       project: p.project,
       mode: p.mode,
       sdks: p.sdks,
+      ...(p.needsPermissionReview ? { needsPermissionReview: true } : {}),
       exists: p.exists,
       online: p.online,
       node: p.node,

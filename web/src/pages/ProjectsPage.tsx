@@ -2,7 +2,7 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
 import { api, type ProjectUpdate } from "@/lib/api";
-import { useSeeded, useStatus } from "@/lib/status";
+import { useStatus } from "@/lib/status";
 import type { ProjectInfo } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -13,22 +13,38 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Block, ConfirmDialog, PageHead, SkeletonRows, StatusTag } from "@/components/bits";
 
+function readonlySdks(grants: string[] | string = ["fs_read"]) {
+  return grants === "*" || (Array.isArray(grants) && grants.includes("fs_read")) ? ["fs_read"] : [];
+}
+
+function projectSdks(p: ProjectInfo) {
+  return p.mode === "direct" ? p.sdks : readonlySdks(p.sdks);
+}
+
+function formatSdks(grants: ProjectInfo["sdks"]) {
+  return Array.isArray(grants) ? grants.join(", ") || "无授权" : grants;
+}
+
 export function ProjectsPage() {
   const { status, refresh } = useStatus();
   const [alias, setAlias] = useState("");
   const [root, setRoot] = useState("");
-  const [mode, setMode] = useState("direct");
+  const [mode, setMode] = useState("readonly");
   const [desc, setDesc] = useState("");
   const [editing, setEditing] = useState<ProjectInfo | null>(null);
-  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [checked, setChecked] = useState(() => new Set(readonlySdks()));
   const [wildcard, setWildcard] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
 
-  useSeeded(status?.sdks, () => {
-    setChecked(new Set((status?.sdks || []).filter((s) => s.enabled).map((s) => s.name)));
-  });
+  function selectMode(next: string) {
+    if (next === "readonly") {
+      setChecked(new Set(readonlySdks(wildcard ? "*" : [...checked])));
+      setWildcard(false);
+    }
+    setMode(next);
+  }
 
   if (!status) {
     return (
@@ -47,19 +63,20 @@ export function ProjectsPage() {
     setWildcard(false);
     setAlias("");
     setRoot("");
-    setMode("direct");
+    setMode("readonly");
     setDesc("");
-    setChecked(new Set(sdks.filter((s) => s.enabled).map((s) => s.name)));
+    setChecked(new Set(readonlySdks()));
   }
 
   function fillProject(p: ProjectInfo) {
     setEditing(p);
     setAlias(p.project);
     setRoot(p.root || "");
-    setMode(p.mode || "direct");
+    setMode(p.mode || "readonly");
     setDesc(p.description || "");
-    setWildcard(p.sdks === "*");
-    setChecked(new Set(p.sdks === "*" ? sdks.map((s) => s.name) : p.sdks ?? []));
+    const grants = projectSdks(p);
+    setWildcard(grants === "*");
+    setChecked(new Set(grants === "*" ? sdks.map((s) => s.name) : grants));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -70,24 +87,32 @@ export function ProjectsPage() {
     update.root = root.trim();
     if (editing) warnings.push(`将允许访问新目录 ${update.root}`);
   }
-  if (!editing || mode !== (editing.mode ?? "direct")) {
+  const reviewing = editing?.needsPermissionReview;
+  if (!editing || reviewing || mode !== (editing.mode ?? "readonly")) {
     update.mode = mode;
-    if (editing && mode === "direct") warnings.push("将允许写入文件");
+    if (editing && editing.mode !== "direct" && mode === "direct") warnings.push("将允许写入文件和执行脚本");
   }
   if (!editing || desc.trim() !== (editing.description ?? "").trim()) update.description = desc.trim();
-  const original = new Set(Array.isArray(editing?.sdks) ? editing.sdks : []);
+  const previous = editing && projectSdks(editing);
+  const original = new Set(Array.isArray(previous) ? previous : []);
   if (wildcard) {
-    if (editing?.sdks !== "*") {
+    if (reviewing || previous !== "*") {
       update.sdks = "*";
-      warnings.push("将授权所有当前和未来的 SDK");
+      if (previous !== "*") warnings.push("将授权所有当前和未来的 SDK");
     }
   } else {
     const added = [...checked].filter((name) => !original.has(name));
-    if (!editing || editing.sdks === "*" || added.length || checked.size !== original.size) {
+    if (!editing || reviewing || mode !== editing.mode || previous === "*" || added.length || checked.size !== original.size) {
       update.sdks = [...checked];
-      if (editing && editing.sdks !== "*" && added.length) warnings.push(`将新增授权 ${added.join(", ")}`);
+      if (editing && previous !== "*" && added.length) warnings.push(`将新增授权 ${added.join(", ")}`);
     }
   }
+
+  if (editing && (update.mode !== undefined || update.sdks !== undefined)) {
+    update.expectedPermissions = { mode: editing.mode ?? "readonly", sdks: editing.sdks };
+  }
+  const sdkNames = new Set(sdks.map(s => s.name));
+  if (Array.isArray(previous)) for (const name of previous) sdkNames.add(name);
 
   async function save(confirmed = false) {
     if (projects.some((p) => p.project === project) !== Boolean(editing)) {
@@ -140,14 +165,14 @@ export function ProjectsPage() {
               </Field>
               <Field>
                 <FieldLabel>权限模式</FieldLabel>
-                <Select value={mode} onValueChange={setMode}>
+                <Select value={mode} onValueChange={selectMode}>
                   <SelectTrigger className="w-full">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
-                      <SelectItem value="direct">可写 + 自动备份（推荐）</SelectItem>
-                      <SelectItem value="readonly">仅只读（只能看代码，禁止改文件）</SelectItem>
+                      <SelectItem value="direct">可写 + 自动备份</SelectItem>
+                      <SelectItem value="readonly">只读（禁止写入和执行脚本）</SelectItem>
                     </SelectGroup>
                   </SelectContent>
                 </Select>
@@ -163,44 +188,49 @@ export function ProjectsPage() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => {
-                    setWildcard(false);
-                    setMode("readonly");
-                    setChecked(new Set(sdks.some((s) => s.name === "fs_read") ? ["fs_read"] : []));
-                  }}
+                  onClick={() => selectMode("readonly")}
                 >
                   严格只读预设
                 </Button>
               </div>
+              <p className="text-muted-foreground text-xs">
+                只读模式仅允许查看 fs_read 描述和读取文件，禁止补丁写入和所有脚本。取消全部勾选后不授权任何 SDK。
+                可写模式允许修改文件和执行脚本。验证命令可能运行项目代码，授权 http 可向外部服务发送数据。
+                连接上游后，上游节点也能按这些权限调用项目。
+              </p>
               <div className="flex flex-wrap gap-x-4 gap-y-1.5">
                 <label className="flex cursor-pointer items-center gap-1.5 text-[13px]">
                   <Checkbox
+                    disabled={mode === "readonly"}
                     checked={wildcard}
                     onCheckedChange={(c) => setWildcard(c === true)}
                   />
                   全部 SDK（含未来新增）
                 </label>
-                {sdks.map((s) => (
-                  <label key={s.name} className="flex cursor-pointer items-center gap-1.5 text-[13px]">
+                {[...sdkNames].map((name) => (
+                  <label key={name} className="flex cursor-pointer items-center gap-1.5 text-[13px]">
                     <Checkbox
-                      disabled={wildcard}
-                      checked={wildcard || checked.has(s.name)}
+                      disabled={wildcard || (mode === "readonly" && name !== "fs_read")}
+                      checked={wildcard || checked.has(name)}
                       onCheckedChange={(c) => {
                         setChecked((prev) => {
                           const next = new Set(prev);
-                          if (c) next.add(s.name);
-                          else next.delete(s.name);
+                          if (c) next.add(name);
+                          else next.delete(name);
                           return next;
                         });
                       }}
                     />
-                    {s.name}
+                    {name}
                   </label>
                 ))}
               </div>
             </FieldSet>
+            {reviewing && <p role="alert" className="text-sm">历史配置缺少权限声明，请复核权限模式和 SDK 后确认保存。</p>}
             <div className="flex gap-2">
-              <Button disabled={Object.keys(update).length === 1} onClick={() => void save()}>保存项目（立即生效）</Button>
+              <Button disabled={Object.keys(update).length === 2} onClick={() => void save()}>
+                {reviewing ? "确认并保存权限" : "保存项目（立即生效）"}
+              </Button>
               {editing && <Button variant="outline" onClick={resetForm}>取消编辑</Button>}
             </div>
           </FieldGroup>
@@ -247,12 +277,13 @@ export function ProjectsPage() {
                       {p.exists ? <StatusTag variant="ok">存在</StatusTag> : <StatusTag variant="err">路径不存在</StatusTag>}
                     </TableCell>
                     <TableCell>
-                      <StatusTag variant={p.mode === "readonly" ? "warn" : "ok"}>
-                        {p.mode === "readonly" ? "只读" : "可写+备份"}
+                      <StatusTag variant={p.mode !== "direct" ? "warn" : "ok"}>
+                        {p.mode !== "direct" ? "只读" : "可写+备份"}
                       </StatusTag>
+                      {p.needsPermissionReview && <StatusTag variant="warn">权限待复核</StatusTag>}
                     </TableCell>
                     <TableCell>
-                      <code className="font-mono text-xs">{Array.isArray(p.sdks) ? p.sdks.join(", ") || "无授权" : p.sdks}</code>
+                      <code className="font-mono text-xs">{formatSdks(projectSdks(p))}</code>
                     </TableCell>
                     <TableCell className="whitespace-nowrap">
                       <Button variant="outline" size="sm" disabled={saving} onClick={() => fillProject(p)}>编辑</Button>{" "}

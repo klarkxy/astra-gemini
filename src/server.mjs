@@ -39,7 +39,7 @@ const SERVER_INSTRUCTIONS = [
   "1. Call list_projects first to discover local aliases and online '<nodeId>/<project>' subtree projects.",
   "2. Call pull_snapshot to inspect files (use paths globs or includeContent=false first on unfamiliar repos; pass knownHashes=[{path,hash}] on repeat pulls to skip unchanged files).",
   "3. Call apply_patch with a standard unified diff ('--- a/path', '+++ b/path') and optional expectedHashes=[{path,hash,exists}] optimistic locking. Automatic rollback backups are created before patching.",
-  "4. Call list_sdks to inspect enabled verification SDKs, then exec_verify to run git/test/build/fs_read checks in a sandboxed process. Every sdk.<name>.<fn>(...) call returns a Promise and MUST be awaited."
+  "4. Call list_sdks to inspect enabled verification SDKs, then use exec_verify only for direct projects with enabled SDKs to run git/test/build/fs_read checks in a sandboxed process. Every sdk.<name>.<fn>(...) call returns a Promise and MUST be awaited."
 ].join("\n");
 
 const TOOLS = [
@@ -119,7 +119,7 @@ const TOOLS = [
   },
   {
     name: "exec_verify",
-    description: "Execute a short async JS verification script in a permission-sandboxed process on the target node with ONLY its enabled `sdk` namespace. Every `sdk.*` call crosses IPC and MUST be awaited.",
+    description: "Requires direct mode and an enabled SDK. Execute a short async JS verification script in a permission-sandboxed process on the target node with ONLY its enabled `sdk` namespace. Every `sdk.*` call crosses IPC and MUST be awaited.",
     annotations: { title: "Execute Verification Script", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",

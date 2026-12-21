@@ -39,8 +39,12 @@ export function BackupsPage() {
   const head = <PageHead title="备份回滚" sub="仅还原 apply_patch 涉及的目标文件，无法撤销脚本执行产生的副作用。" />;
   if (!status) return <>{head}<SkeletonRows /></>;
 
+  const writable = new Set(status.projects.filter(p => p.mode === "direct").map(p => p.project));
+  if (dialog && !writable.has(dialog.backup.project)) setDialog(null);
+
   async function restore(b: BackupInfo) {
     setDialog(null);
+    if (!writable.has(b.project)) return;
     setSaved(null);
     setBusy(true);
     try {
@@ -55,7 +59,7 @@ export function BackupsPage() {
   }
 
   function recoveryButton(project: string, id?: string) {
-    if (!id) return null;
+    if (!id || !writable.has(project)) return null;
     return (
       <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
         setBusy(true);
@@ -124,9 +128,10 @@ export function BackupsPage() {
                     <TableCell>
                       <div className="flex flex-col items-start gap-2">
                         <Button variant="outline" size="sm" className="text-destructive"
-                          disabled={busy || (b.status !== "completed" && !b.recoverable)} onClick={() => setDialog({ backup: b })}>
+                          disabled={busy || !writable.has(b.project) || (b.status !== "completed" && !b.recoverable)} onClick={() => setDialog({ backup: b })}>
                           {b.remaining?.length && b.status === "completed" ? "重试还原" : "还原"}
                         </Button>
+                        {!writable.has(b.project) && <p className="text-muted-foreground text-xs">仅可写项目能还原。请在本地项目中检查授权。</p>}
                         {recoveryButton(b.project, b.recoveryId)}
                       </div>
                     </TableCell>

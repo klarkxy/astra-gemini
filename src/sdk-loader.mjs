@@ -1,6 +1,7 @@
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { projectPermissions } from "./registry.mjs";
 import { loadSettings } from "./settings.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -111,6 +112,9 @@ export async function listSdks(bridgeRoot, projectCfg) {
 }
 
 export async function execVerify(bridgeRoot, projectCfg, opts = {}) {
+  const { mode, sdks } = projectPermissions(projectCfg);
+  if (mode !== "direct") throw new Error("exec_verify is blocked for readonly projects.");
+  if (!sdks.length) throw new Error("exec_verify requires an enabled SDK.");
   const { script, timeoutMs = 30_000, maxOutputBytes = 8192 } = opts;
   if (typeof script !== "string" || script.trim() === "") {
     throw new Error("Missing required parameter: script (JavaScript code string).");

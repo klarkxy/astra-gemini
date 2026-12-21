@@ -87,8 +87,14 @@ if (!names.includes(project)) {
   process.exit(1);
 }
 
-if (readOnly) {
-  console.log('Read-only verification passed');
+const selected = projects.find(p => p.project === project);
+if (readOnly || selected.mode === "readonly") {
+  if (readOnly && (selected.mode !== "readonly" || selected.sdks?.length !== 1 || selected.sdks[0] !== "fs_read")) {
+    throw new Error("Expected the default demo to allow only fs_read in readonly mode");
+  }
+  const snapshot = await callTool("pull_snapshot", { project, includeContent: false });
+  if (!Array.isArray(snapshot?.files)) throw new Error("Read-only snapshot failed");
+  console.log('Read-only verification passed (build skipped)');
   process.exit(0);
 }
 
