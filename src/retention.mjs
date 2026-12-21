@@ -42,8 +42,12 @@ function deletionPlan(dir, project, id, files, folders) {
 
 function readDeletion(dir, project, id) {
   const sidecar = dir + '.json';
-  const empty = !fs.readdirSync(dir).length;
-  const fallback = empty ? { owned: [], folders: [], bytes: 0 } : null;
+  const files = new Set(), folders = new Set();
+  const actualBytes = measure(dir, files, folders);
+  // Unverified residue consumes bytes, but grants no deletion rights or backup slot.
+  const fallback = files.size || folders.size
+    ? { actualBytes, reclaimableBytes: 0, unverified: true }
+    : { actualBytes, reclaimableBytes: 0, owned: [], folders: [] };
   if (!fs.lstatSync(sidecar, { throwIfNoEntry: false })?.isFile()) return fallback;
   let plan, parsed;
   try {
@@ -55,13 +59,11 @@ function readDeletion(dir, project, id) {
   const [owner, backupId, entries] = parsed;
   if (owner !== project || backupId !== id || !Array.isArray(entries) || !entries.every(e => typeof e === 'string')) return fallback;
   const allowed = new Set(entries);
-  const files = new Set(), folders = new Set();
-  measure(dir, files, folders);
   const matches = file => allowed.has(fingerprint(dir, file));
   const owned = [...files].filter(file => matches(file) && fs.lstatSync(file).isFile());
   const parents = [...folders].filter(matches).sort((a, b) => b.length - a.length);
-  const bytes = owned.reduce((sum, file) => sum + fs.lstatSync(file).size, 0);
-  return { owned, folders: parents, bytes, sidecar, plan };
+  const reclaimableBytes = owned.reduce((sum, file) => sum + fs.lstatSync(file).size, 0);
+  return { owned, folders: parents, actualBytes, reclaimableBytes, sidecar, plan };
 }
 
 export function* backupDirectories(root, filter) {
@@ -79,7 +81,7 @@ export function* backupDirectories(root, filter) {
         const id = suffix.replace(/^[a-f0-9]{64}-/, '');
         if (backupName.test(id)) {
           const retry = readDeletion(dir, project, id);
-          if (retry) yield { project, backupId: id, dir, deleting: true, retry };
+          yield { project, backupId: id, dir, deleting: true, retry };
           continue;
         }
       }
@@ -110,8 +112,8 @@ export function assertBackupCapacity(root, additionalBytes) {
   let bytes = additionalBytes;
   let count = 1;
   for (const { dir, retry } of backupDirectories(root)) {
-    bytes += retry ? retry.bytes : measure(dir);
-    count++;
+    bytes += retry ? retry.actualBytes : measure(dir);
+    if (!retry?.unverified) count++;
   }
   if (bytes > maxBytes || count > maxCount) {
     throw new Error("备份将超过 200 份或 1 GiB，请在备份页确认清理，必要时清理受保护记录以外的近期历史，或离线归档旧备份");
@@ -123,19 +125,20 @@ export function retentionPlan(records, verify, reserve = false) {
   const protectedIds = new Set();
   const referenced = new Set(records.flatMap(({ manifest: m }) =>
     [m?.recoveryId, m?.progress?.recoveryId, m?.moving?.recoveryId]).filter(Boolean));
+  const slots = records.filter(r => !r.retry?.unverified).length;
   let blockedReason = null;
   let bytes = 0;
   for (const record of records) {
     const { dir, manifest: m } = record;
     if (record.retry) {
       Object.assign(record, record.retry);
-      bytes += record.bytes;
+      bytes += record.actualBytes;
       continue;
     }
     const files = new Set();
     const folders = new Set();
-    record.bytes = measure(dir, files, folders);
-    bytes += record.bytes;
+    record.actualBytes = measure(dir, files, folders);
+    bytes += record.actualBytes;
     if (record.preparing && !files.size && !folders.size) {
       record.owned = [];
       record.folders = [];
@@ -199,14 +202,14 @@ export function retentionPlan(records, verify, reserve = false) {
   if (!blocked) for (const record of records.toReversed().sort((a, b) => priority(a) - priority(b))) {
     const { manifest: m } = record;
     if (!record.owned || protectedIds.has(record.view.backupId) || (record.deleting && referenced.has(record.view.backupId))) continue;
-    if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && records.length - selected.length < maxCount &&
+    if (!reserve && !record.deleting && !record.failedPreparation && Date.parse(m.createdAt) >= cutoff && slots - selected.length < maxCount &&
         bytes - eligibleBytes < maxBytes - 64 * 1024 ** 2) continue;
     record.plan = record.retry?.plan ?? deletionPlan(record.dir, record.view.project, record.view.backupId, record.owned, record.folders);
     selected.push(record);
-    eligibleBytes += record.bytes;
+    eligibleBytes += record.reclaimableBytes ?? record.actualBytes;
   }
   const revision = crypto.hash("sha256", JSON.stringify([reserve,
-    records.map(r => [r.view.project, r.view.backupId, r.deleting, r.preparing, r.manifest, r.bytes]),
+    records.map(r => [r.view.project, r.view.backupId, r.deleting, r.preparing, r.manifest, r.actualBytes, r.reclaimableBytes]),
     selected.map(r => [r.view.project, r.view.backupId, r.plan])]));
   return { selected, summary: { total: records.length, bytes, eligible: selected.length, eligibleBytes, revision, blocked, blockedReason, pageSize } };
 }

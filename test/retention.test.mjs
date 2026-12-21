@@ -652,7 +652,11 @@ test('deletion plan excludes later additions and replacements even with a damage
   assert.equal(fs.readFileSync(unknown, 'utf8'), 'keep');
   assert.equal(fs.readFileSync(f.manifest(a), 'utf8'), '{');
   assert.equal(fs.readFileSync(replaced, 'utf8'), 'replacement');
-  assert.equal(backupPage(f.base).total, 1);
+  const remaining = backupPage(f.base);
+  assert.equal(remaining.total, 3);
+  assert.equal(remaining.eligibleBytes, 0);
+  assert.equal(remaining.bytes, fs.statSync(f.manifest(f.dirs[0])).size + 2 +
+    fs.statSync(unknown).size + fs.statSync(f.manifest(a)).size + fs.statSync(replaced).size);
 });
 
 test('missing, malformed or tampered deletion plans never authorize deletion', t => {
@@ -668,3 +672,40 @@ test('missing, malformed or tampered deletion plans never authorize deletion', t
   assert.equal(cleanupBackups(f.base, page.revision, true).removed, 0);
   for (const dir of dirs) assert.equal(fs.readFileSync(path.join(dir, 'files', 'a'), 'utf8'), 'A\n');
 });
+
+for (const receipt of ['valid', 'missing', 'damaged', 'replaced']) {
+  test(`quota counts retained payloads after interrupted deletion (${receipt})`, t => {
+    const f = fixture(t, 2);
+    t.mock.restoreAll();
+    const before = backupPage(f.base).bytes;
+    const [dir] = interruptDeletion(t, f, f.dirs.slice(1));
+    const known = path.join(dir, 'files', 'a');
+    const knownBytes = fs.statSync(known).size + fs.statSync(f.manifest(dir)).size;
+    if (receipt === 'missing') fs.unlinkSync(dir + '.json');
+    if (receipt === 'damaged') fs.writeFileSync(dir + '.json', '{');
+    const replaced = receipt === 'replaced';
+    const extra = replaced ? known : path.join(dir, 'files', 'unknown.bin');
+    const originalSize = replaced ? fs.statSync(known).size : 0;
+    fs.writeFileSync(extra, 'keep');
+    const stat = fs.lstatSync;
+    t.mock.method(fs, 'lstatSync', (name, ...args) => {
+      const info = stat(name, ...args);
+      if (name === extra && info && !args[0]?.bigint) info.size = 1024 ** 3;
+      return info;
+    });
+    const page = backupPage(f.base);
+    assert.equal(page.bytes, before - originalSize + 1024 ** 3);
+    assert.equal(page.total, 2);
+    assert.equal(page.blocked, false);
+    assert.equal(page.eligibleBytes, receipt === 'valid' || replaced ? knownBytes - originalSize : 0);
+    assert.throws(() => assertBackupCapacity(f.base, 1), /1 GiB/);
+    assert.equal(cleanupBackups(f.base, page.revision).removed, receipt === 'valid' || replaced ? 1 : 0);
+    assert.equal(fs.existsSync(known), receipt !== 'valid');
+    assert.equal(fs.readFileSync(extra, 'utf8'), 'keep');
+    const after = backupPage(f.base, 1, true);
+    assert.equal(after.bytes, page.bytes - page.eligibleBytes);
+    assert.equal(after.eligible, 0);
+    assert.throws(() => assertBackupCapacity(f.base, 1), /1 GiB/);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), 'B\n');
+  });
+}
