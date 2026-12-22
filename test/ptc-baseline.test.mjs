@@ -1,6 +1,10 @@
 // PTC-01 (#41): fix the five-tool baseline and the one-line / combined-verification
 // compatibility contract. Offline only: no tunnel, no real Gemini account.
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import {
   createPtcFixture,
@@ -249,13 +253,12 @@ test("PTC-01 counting SDK proves one request never reruns its script", async t =
   assert.deepEqual(syntax.calls, []);
 });
 
-test("PTC-01 typical message sizes stay bounded and pull_snapshot stays deterministic", async t => {
+test("PTC-01 typical message sizes stay bounded", async t => {
   const fixture = await createPtcFixture(t);
   // "resultBytes" is the JSON-RPC result envelope; "responseBytes" is the whole HTTP body.
   const listedTools = await fixture.toolsWithBytes();
   const projects = await fixture.callWithBytes("list_projects", {});
   const snapshot = await fixture.callWithBytes("pull_snapshot", { project: fixture.project });
-  const snapshotRepeat = await fixture.callWithBytes("pull_snapshot", { project: fixture.project });
   const oneLine = await fixture.callWithBytes("exec_verify", {
     project: fixture.project,
     script: 'return await sdk.fs_read.stat("README.md")'
@@ -273,7 +276,6 @@ test("PTC-01 typical message sizes stay bounded and pull_snapshot stays determin
   assert.ok(listedTools.resultBytes > 1024 && listedTools.resultBytes < 8192, "tools/list result bytes: " + listedTools.resultBytes);
   assert.ok(projects.resultBytes > 64 && projects.resultBytes < 1024, "list_projects result bytes: " + projects.resultBytes);
   assert.ok(snapshot.resultBytes > 256 && snapshot.resultBytes < 16384, "pull_snapshot result bytes: " + snapshot.resultBytes);
-  assert.equal(snapshotRepeat.responseBytes, snapshot.responseBytes, "pull_snapshot is byte-stable between calls");
   assert.ok(oneLine.resultBytes > 128 && oneLine.resultBytes < 1024, "one-line exec_verify bytes: " + oneLine.resultBytes);
   assert.ok(combined.resultBytes > oneLine.resultBytes && combined.resultBytes < 2048, "combined exec_verify bytes: " + combined.resultBytes);
   // The combined call adds a small summary; file content stays out of the reply.
@@ -285,4 +287,77 @@ test("PTC-01 typical message sizes stay bounded and pull_snapshot stays determin
     execVerifyOneLine: oneLine.responseBytes,
     execVerifyCombined: combined.responseBytes
   }));
+});
+
+test("PTC-01 pull_snapshot repeats exactly and rejects equal-length content drift", async t => {
+  const fixture = await createPtcFixture(t);
+  const first = await fixture.callWithBytes("pull_snapshot", { project: fixture.project });
+  const repeat = await fixture.callWithBytes("pull_snapshot", { project: fixture.project });
+  // Same input: the actual response content is stable, not merely the same length.
+  assert.equal(JSON.stringify(repeat.result), JSON.stringify(first.result));
+  assert.equal(repeat.responseBytes, first.responseBytes);
+
+  const file = path.join(fixture.root, "src/alpha.js");
+  const original = fs.readFileSync(file, "utf8");
+  const drifted = original.replace(MARK + "-ALPHA", MARK + "-ALPHB");
+  assert.notEqual(drifted, original);
+  assert.equal(Buffer.byteLength(drifted), Buffer.byteLength(original), "drift keeps the byte length");
+  fs.writeFileSync(file, drifted, "utf8");
+
+  const afterDrift = await fixture.callWithBytes("pull_snapshot", { project: fixture.project });
+  // Equal length cannot tell the two responses apart, so stability is checked by content.
+  assert.equal(afterDrift.responseBytes, first.responseBytes);
+  assert.notEqual(JSON.stringify(afterDrift.result), JSON.stringify(first.result));
+  assert.throws(() => assert.equal(JSON.stringify(afterDrift.result), JSON.stringify(first.result)));
+  const sha = measured => measured.result.structuredContent.files.find(entry => entry.path === "src/alpha.js").sha256;
+  assert.notEqual(sha(afterDrift), sha(first));
+  assert.notEqual(afterDrift.result.structuredContent.bundleSha256, first.result.structuredContent.bundleSha256);
+});
+
+test("PTC-01 fixture keeps its own Git identity and ignores signing requests", async t => {
+  const machineConfig = path.join(os.tmpdir(), "ptc-machine-gitconfig-" + process.pid);
+  fs.writeFileSync(machineConfig, [
+    "[user]",
+    "  name = Dev Machine",
+    "  email = dev@example.com",
+    "[commit]",
+    "  gpgsign = true",
+    "[tag]",
+    "  gpgsign = true",
+    "[gpg]",
+    "  program = " + path.join(os.tmpdir(), "ptc-missing-gpg-" + process.pid),
+    "[init]",
+    "  defaultBranch = dev-default",
+    ""
+  ].join("\n"), "utf8");
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = machineConfig;
+  let fixture;
+  try {
+    // The machine asks for signing with no usable signer; the fixture still starts.
+    fixture = await createPtcFixture(t);
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previous;
+    fs.rmSync(machineConfig, { force: true });
+  }
+  const git = (...args) => spawnSync("git", args, { cwd: fixture.root, encoding: "utf8" });
+  const head = git("log", "-1", "--format=%an <%ae>|%s|%G?");
+  assert.equal(head.status, 0, head.stderr);
+  assert.equal(head.stdout.trim(), "PTC Baseline <ptc-baseline@example.com>|PTC-01 baseline fixture|N");
+  assert.equal(git("rev-parse", "--abbrev-ref", "HEAD").stdout.trim(), "main");
+  assert.equal((await fixture.call("pull_snapshot", { project: fixture.project })).isError, false);
+});
+
+test("PTC-01 a fixture that fails to initialise removes its temp directory", async () => {
+  let failure;
+  await assert.rejects(
+    () => createPtcFixture(null, { gitPath: path.join(os.tmpdir(), "ptc-missing-git-" + process.pid + ".exe") }),
+    (error) => {
+      failure = error;
+      return /git init failed/.test(error.message);
+    }
+  );
+  assert.equal(typeof failure.tmpDir, "string");
+  assert.equal(fs.existsSync(failure.tmpDir), false, "temp directory is removed after an early failure");
 });

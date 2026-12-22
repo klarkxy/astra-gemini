@@ -4,7 +4,7 @@
 
 - 调研基线：`main` [1e84448](https://github.com/klarkxy/astra-gemini/tree/1e84448c8430ed9cae3e3f52e1a19e81cf7c18f4)
 - 实测环境：Node v26.10.0 / win32；本机 `POST /mcp`，`authMode: none`，监听 `127.0.0.1`
-- 装置：`test/fixtures/ptc-baseline.mjs` 创建临时 Git 项目与临时数据根。项目含 4 个带 `PTC-MARK` 的文本文件（`README.md`、`docs/guide.md`、`src/alpha.js`、`src/beta.js`）、1 个无标记对照文件、1 个被项目 deny 排除的 `sample.py`、以及默认 deny 命中的 `.env`。SDK 侧使用真实 `fs_read` 与 `ptc_fixture`（记录调用次数、可控失败、定长输出）。
+- 装置：`test/fixtures/ptc-baseline.mjs` 创建临时 Git 项目与临时数据根。项目含 4 个带 `PTC-MARK` 的文本文件（`README.md`、`docs/guide.md`、`src/alpha.js`、`src/beta.js`）、1 个无标记对照文件、1 个被项目 deny 排除的 `sample.py`、以及默认 deny 命中的 `.env`。SDK 侧使用真实 `fs_read` 与 `ptc_fixture`（记录调用次数、可控失败、定长输出）。装置的 Git 提交使用仓库外的空全局配置、关闭系统配置，并在最后强制关闭签名，因此开发机开启签名或缺少可用签名器都不影响装置；启动失败时装置会删除自己的临时目录。
 - 代码位置：`src/server.mjs` 持有五个工具声明与 `executeLocalTool`；`src/classic-rpc.mjs` 负责 `initialize`/`ping`/`tools/list`/`tools/call` 无状态分发；`src/sdk-loader.mjs` 负责权限判定与 worker 启动；`src/sandbox-runner.mjs` 在 `node --permission` 子进程内执行脚本。`src/worker-runner.mjs` 之间以 IPC 传递 SDK 调用。
 
 ## 五工具声明
@@ -42,7 +42,7 @@
 两条可复跑命令：
 
 ```bash
-node --test test/ptc-baseline.test.mjs        # 契约与回归样本，9 项
+node --test test/ptc-baseline.test.mjs        # 契约与回归样本，12 项
 node scripts/ptc-baseline.mjs                 # 打印声明、返回键与实测字节数
 ```
 
@@ -57,6 +57,8 @@ node scripts/ptc-baseline.mjs                 # 打印声明、返回键与实�
 | `list_sdks`（两个 SDK） | 4259 | 4293 |
 | `exec_verify` 一行调用 | 462 | 496 |
 | `exec_verify` 组合验证 | 512 | 546 |
+
+`exec_verify` 两行含 `durationMs`，数值随耗时位数浮动 1~2 字节；其余行在同输入下稳定。`pull_snapshot` 的同输入稳定性按响应内容逐字节比较，等长但内容不同的响应会被内容比较拦下（见 `test/ptc-baseline.test.mjs` 的 drift 用例）。
 
 一行调用即 #41 指定的写法，回传 `{ ok, exists, isFile, bytes, mtime }`：
 
@@ -160,7 +162,7 @@ return { ok: hits.ok, marked: files, totalBytes: stats.reduce((sum, stat) => sum
 ## 复跑
 
 ```bash
-npm test                                      # 全量，含本文件新增的 9 项
+npm test                                      # 全量，含本文件新增的 12 项
 node --test test/ptc-baseline.test.mjs        # 只跑 PTC-01
 node scripts/ptc-baseline.mjs                 # 重新生成上表数字
 ```

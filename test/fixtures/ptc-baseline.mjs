@@ -62,17 +62,37 @@ export function jsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
-function git(cwd, args) {
-  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
-  if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.status}`);
+// Fixture commits stay independent of the developer's Git config: an empty
+// global config outside the repo, no system config, and signing forced off last.
+// A machine that enables signing without a usable signer therefore still commits.
+// Nothing here reads or writes the user's own Git config.
+const ISOLATED_GIT_CONFIG = [
+  "user.name=PTC Baseline",
+  "user.email=ptc-baseline@example.com",
+  "commit.gpgsign=false",
+  "tag.gpgsign=false",
+  "init.defaultBranch=main"
+];
+
+function git(cwd, args, { executable = "git", config = [], env = {} } = {}) {
+  const flags = config.flatMap((entry) => ["-c", entry]);
+  const res = spawnSync(executable, [...flags, ...args], { cwd, encoding: "utf8", env: { ...process.env, ...env } });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${res.error?.message || res.stderr || res.status}`);
+  }
 }
 
-export function writePtcProject(root) {
+export function writePtcProject(root, { gitConfig = [], gitPath = "git" } = {}) {
   fs.mkdirSync(path.join(root, "src"), { recursive: true });
   fs.mkdirSync(path.join(root, "docs"), { recursive: true });
-  git(root, ["init"]);
-  git(root, ["config", "user.email", "ptc-baseline@example.com"]);
-  git(root, ["config", "user.name", "PTC Baseline"]);
+  const isolatedConfig = path.join(path.dirname(root), ".ptc-gitconfig");
+  fs.writeFileSync(isolatedConfig, "", "utf8");
+  const gitOptions = {
+    executable: gitPath,
+    config: [...gitConfig, ...ISOLATED_GIT_CONFIG],
+    env: { GIT_CONFIG_GLOBAL: isolatedConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" }
+  };
+  git(root, ["init"], gitOptions);
   const files = {
     "README.md": "# PTC baseline fixture\n\n" + MARK + "-README\n",
     "docs/guide.md": "# Guide\n\n" + MARK + "-GUIDE\n",
@@ -88,8 +108,8 @@ export function writePtcProject(root) {
   for (const [rel, content] of Object.entries(files)) {
     fs.writeFileSync(path.join(root, rel), content, "utf8");
   }
-  git(root, ["add", "."]);
-  git(root, ["commit", "-m", "PTC-01 baseline fixture"]);
+  git(root, ["add", "."], gitOptions);
+  git(root, ["commit", "-m", "PTC-01 baseline fixture"], gitOptions);
 }
 
 /**
@@ -97,32 +117,50 @@ export function writePtcProject(root) {
  * Pass the node:test context as `t` so cleanup runs automatically; pass null and
  * call `close()` yourself (the baseline report script does that).
  */
-export async function createPtcFixture(t, { mode = "direct", sdks = FIXTURE_SDK_FILES, deny = [EXCLUDED_FILE], project = "demo" } = {}) {
+export async function createPtcFixture(t, {
+  mode = "direct",
+  sdks = FIXTURE_SDK_FILES,
+  deny = [EXCLUDED_FILE],
+  project = "demo",
+  gitConfig = [],
+  gitPath = "git"
+} = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-ptc-"));
   const root = path.join(tmp, "repo");
-  writePtcProject(root);
-
   const bridgeRoot = path.join(tmp, "bridge");
-  fs.cpSync(path.join(REPO_ROOT, "sdks"), path.join(bridgeRoot, "sdks"), { recursive: true });
-  fs.copyFileSync(path.join(HERE, "ptc-fixture-sdk.mjs"), path.join(bridgeRoot, "sdks", "global", "ptc_fixture.mjs"));
-  // Copying sdks/ breaks their "../../src/*.mjs" imports; the real bridge root links src/.
-  fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(bridgeRoot, "src"), "junction");
-
   const projectsConfigPath = path.join(bridgeRoot, "projects.json");
-  fs.writeFileSync(projectsConfigPath, JSON.stringify({ [project]: { root, mode, sdks, deny } }, null, 2) + "\n", "utf8");
-
-  const server = createBridgeServer({ bridgeRoot, projectsConfigPath, authMode: "none" });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const url = "http://127.0.0.1:" + server.address().port;
-
+  let server = null;
+  let url = "";
+  let closed = false;
   const close = async () => {
-    await new Promise((resolve) => server.close(resolve));
+    if (closed) return;
+    closed = true;
+    if (server) await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
   };
+  // Register cleanup first: an early failure must leave no temp directory behind.
   if (t?.after) t.after(close);
+  try {
+    writePtcProject(root, { gitConfig, gitPath });
+
+    fs.cpSync(path.join(REPO_ROOT, "sdks"), path.join(bridgeRoot, "sdks"), { recursive: true });
+    fs.copyFileSync(path.join(HERE, "ptc-fixture-sdk.mjs"), path.join(bridgeRoot, "sdks", "global", "ptc_fixture.mjs"));
+    // Copying sdks/ breaks their "../../src/*.mjs" imports; the real bridge root links src/.
+    fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(bridgeRoot, "src"), "junction");
+    fs.writeFileSync(projectsConfigPath, JSON.stringify({ [project]: { root, mode, sdks, deny } }, null, 2) + "\n", "utf8");
+
+    server = createBridgeServer({ bridgeRoot, projectsConfigPath, authMode: "none" });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    url = "http://127.0.0.1:" + server.address().port;
+  } catch (error) {
+    await close();
+    // Report where the attempt lived; the directory itself is already gone.
+    error.tmpDir = tmp;
+    throw error;
+  }
 
   async function rpc(method, params = {}) {
     const res = await fetch(url + "/mcp", {
