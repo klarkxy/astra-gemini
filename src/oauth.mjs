@@ -18,7 +18,6 @@ const MAX_CLIENTS = 200;
 const MAX_FAMILIES_PER_CLIENT = 8;
 const MAX_ACTIVE_TOKENS = 512;
 const MAX_USED_REFRESH_TOKENS = 1024;
-const MAX_CONSUMED_CODES = 512;
 const MAX_REVOKED_FAMILIES = 512;
 const MAX_IP_BUCKETS = 1024;
 const MAX_REDIRECT_URIS = 20;
@@ -306,7 +305,6 @@ export function createOAuthServer({
   refreshTokenTtlMs = REFRESH_TOKEN_TTL_MS
 } = {}) {
   const codes = new Map();
-  const consumedCodes = new Map();
   const mcpSessions = new Map();
   const authFailuresByIp = new Map();
   const registerValidByIp = new Map();
@@ -323,62 +321,10 @@ export function createOAuthServer({
     return crypto.createHash("sha256").update(`astra-oauth-hmac-${kind}:${fp}`, "utf8").digest();
   }
 
-  function signStatelessCode({ clientId, redirectUri, codeChallenge, codeChallengeMethod, scope, resource, expiresAt }) {
+  function signStatelessAccessToken({ clientId, scope, family, expiresAt }) {
     const payload = Buffer.from(
       JSON.stringify({
-        k: "ac",
-        c: String(clientId || ""),
-        r: String(redirectUri || ""),
-        h: String(codeChallenge || ""),
-        m: String(codeChallengeMethod || "S256"),
-        s: String(scope || SCOPE),
-        res: String(resource || ""),
-        e: Number(expiresAt),
-        fp: currentFingerprint().slice(0, 16),
-        n: crypto.randomBytes(8).toString("base64url")
-      }),
-      "utf8"
-    ).toString("base64url");
-    const sig = crypto.createHmac("sha256", signingKey("code")).update(payload).digest("base64url");
-    return `astra_ac_${payload}.${sig}`;
-  }
-
-  function verifyStatelessCode(code) {
-    const prefix = "astra_ac_";
-    if (typeof code !== "string" || !code.startsWith(prefix)) return null;
-    const body = code.slice(prefix.length);
-    const dotIdx = body.indexOf(".");
-    if (dotIdx <= 0 || body.indexOf(".", dotIdx + 1) !== -1) return null;
-    const payloadB64 = body.slice(0, dotIdx);
-    const sig = body.slice(dotIdx + 1);
-    const expected = crypto.createHmac("sha256", signingKey("code")).update(payloadB64).digest("base64url");
-    if (!timingSafeEqualStr(sig, expected)) return null;
-    try {
-      const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-      if (decoded?.k !== "ac") return null;
-      if (decoded?.fp !== currentFingerprint().slice(0, 16)) return null;
-      const expiresAt = Number(decoded?.e || 0);
-      if (!expiresAt || expiresAt <= Date.now()) return null;
-      return {
-        clientId: String(decoded.c || ""),
-        redirectUri: String(decoded.r || ""),
-        codeChallenge: String(decoded.h || ""),
-        codeChallengeMethod: String(decoded.m || "S256"),
-        scope: String(decoded.s || SCOPE),
-        resource: String(decoded.res || ""),
-        expiresAt,
-        fp: currentFingerprint()
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  function signStatelessToken(kind, { clientId, scope, family, expiresAt }) {
-    const tag = kind === "refresh" ? "rt" : "at";
-    const payload = Buffer.from(
-      JSON.stringify({
-        k: tag,
+        k: "at",
         c: String(clientId || ""),
         s: String(scope || SCOPE),
         f: String(family || ""),
@@ -388,24 +334,23 @@ export function createOAuthServer({
       }),
       "utf8"
     ).toString("base64url");
-    const sig = crypto.createHmac("sha256", signingKey(kind)).update(payload).digest("base64url");
-    return `astra_${tag}_${payload}.${sig}`;
+    const sig = crypto.createHmac("sha256", signingKey("access")).update(payload).digest("base64url");
+    return `astra_at_${payload}.${sig}`;
   }
 
-  function verifyStatelessToken(token, expectedKind = "access") {
-    const tag = expectedKind === "refresh" ? "rt" : "at";
-    const prefix = `astra_${tag}_`;
+  function verifyStatelessAccessToken(token) {
+    const prefix = "astra_at_";
     if (typeof token !== "string" || !token.startsWith(prefix)) return null;
     const body = token.slice(prefix.length);
     const dotIdx = body.indexOf(".");
     if (dotIdx <= 0 || body.indexOf(".", dotIdx + 1) !== -1) return null;
     const payloadB64 = body.slice(0, dotIdx);
     const sig = body.slice(dotIdx + 1);
-    const expected = crypto.createHmac("sha256", signingKey(expectedKind)).update(payloadB64).digest("base64url");
+    const expected = crypto.createHmac("sha256", signingKey("access")).update(payloadB64).digest("base64url");
     if (!timingSafeEqualStr(sig, expected)) return null;
     try {
       const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
-      if (decoded?.k !== tag) return null;
+      if (decoded?.k !== "at") return null;
       if (decoded?.fp !== currentFingerprint().slice(0, 16)) return null;
       const expiresAt = Number(decoded?.e || 0);
       if (!expiresAt || expiresAt <= Date.now()) return null;
@@ -419,28 +364,6 @@ export function createOAuthServer({
     } catch {
       return null;
     }
-  }
-
-  function isCodeConsumed(codeHash) {
-    const now = Date.now();
-    for (const [k, exp] of consumedCodes) {
-      if (exp <= now) consumedCodes.delete(k);
-    }
-    const exp = consumedCodes.get(codeHash);
-    return Boolean(exp && exp > now);
-  }
-
-  function markCodeConsumed(codeHash, expiresAt) {
-    const now = Date.now();
-    for (const [k, exp] of consumedCodes) {
-      if (exp <= now) consumedCodes.delete(k);
-    }
-    while (consumedCodes.size >= MAX_CONSUMED_CODES) {
-      const oldest = consumedCodes.keys().next().value;
-      if (oldest === undefined) break;
-      consumedCodes.delete(oldest);
-    }
-    consumedCodes.set(codeHash, Math.max(now + 1000, Number(expiresAt) || now + codeTtlMs));
   }
 
   function pruneMcpSessions(now = Date.now()) {
@@ -495,6 +418,12 @@ export function createOAuthServer({
       fp: currentFingerprint()
     });
     return sid;
+  }
+
+  function deleteMcpSession(sessionId) {
+    const sid = String(sessionId || "").trim();
+    if (!sid) return false;
+    return mcpSessions.delete(sid);
   }
 
   function clearMcpSessions() {
@@ -717,7 +646,7 @@ export function createOAuthServer({
       }
       return true;
     }
-    const stateless = verifyStatelessToken(token, "access");
+    const stateless = verifyStatelessAccessToken(token);
     if (!stateless) return false;
     if (stateless.family && isFamilyRevoked(stateless.family)) return false;
     return true;
@@ -750,8 +679,8 @@ export function createOAuthServer({
       }
       const accessExp = now + accessTokenTtlMs;
       const refreshExp = now + refreshTokenTtlMs;
-      const access = signStatelessToken("access", { clientId, scope, family, expiresAt: accessExp });
-      const refresh = signStatelessToken("refresh", { clientId, scope, family, expiresAt: refreshExp });
+      const access = signStatelessAccessToken({ clientId, scope, family, expiresAt: accessExp });
+      const refresh = `astra_rt_${crypto.randomBytes(32).toString("base64url")}`;
       state.accessTokens[sha256hex(access)] = { client_id: clientId, exp: accessExp, scope, fp, family };
       state.refreshTokens[sha256hex(refresh)] = { client_id: clientId, exp: refreshExp, scope, fp, family };
       save();
@@ -1153,15 +1082,7 @@ export function createOAuthServer({
     authFailuresByIp.delete(ip);
     pruneCodes(now);
     const expiresAt = now + codeTtlMs;
-    const code = signStatelessCode({
-      clientId: validated.client.client_id,
-      redirectUri: fields.redirectUri,
-      codeChallenge: fields.codeChallenge,
-      codeChallengeMethod: fields.codeChallengeMethod,
-      scope: SCOPE,
-      resource: fields.resource,
-      expiresAt
-    });
+    const code = `astra_ac_${crypto.randomBytes(32).toString("base64url")}`;
     codes.set(code, {
       clientId: validated.client.client_id,
       redirectUri: fields.redirectUri,
@@ -1217,22 +1138,13 @@ export function createOAuthServer({
       const code = String(params.get("code") || "");
       const redirectUri = String(params.get("redirect_uri") || "");
       const codeVerifier = String(params.get("code_verifier") || "");
-      const codeHash = code ? sha256hex(code) : "";
-      let record = code ? codes.get(code) : undefined;
-      if (record) {
-        codes.delete(code);
-        markCodeConsumed(codeHash, record.expiresAt);
-      } else if (code && !isCodeConsumed(codeHash)) {
-        const stateless = verifyStatelessCode(code);
-        if (stateless) {
-          markCodeConsumed(codeHash, stateless.expiresAt);
-          record = stateless;
-        }
-      }
+      const record = code ? codes.get(code) : undefined;
       if (!record) {
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "Authorization code is invalid or expired." });
         return;
       }
+      // Single-use in-memory authorization code: burn immediately on first redemption attempt.
+      codes.delete(code);
       if (record.expiresAt <= Date.now() || record.fp !== currentFingerprint()) {
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "Authorization code is invalid or expired." });
         return;
@@ -1259,7 +1171,6 @@ export function createOAuthServer({
         tokens = issueTokens(record.clientId, record.scope || SCOPE);
       } catch {
         codes.set(code, record);
-        consumedCodes.delete(codeHash);
         onLog("OAuth 状态保存失败", "令牌签发");
         sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
         return;
@@ -1295,19 +1206,8 @@ export function createOAuthServer({
         }
         delete state.usedRefreshTokens[hash];
       }
-      let entry = hash ? state.refreshTokens[hash] : undefined;
-      if (!entry) {
-        const stateless = verifyStatelessToken(refreshToken, "refresh");
-        if (stateless && (!stateless.family || !isFamilyRevoked(stateless.family))) {
-          entry = {
-            client_id: stateless.clientId,
-            scope: stateless.scope,
-            family: stateless.family || hash.slice(0, 24),
-            exp: stateless.expiresAt,
-            fp
-          };
-        }
-      }
+      // Strictly validate refresh tokens against persisted state (no stateless fallback).
+      const entry = hash ? state.refreshTokens[hash] : undefined;
       if (!entry || entry.exp <= Date.now() || entry.fp !== fp || isFamilyRevoked(entry.family)) {
         if (hash && state.refreshTokens[hash]) {
           const before = snapshotState();
@@ -1443,6 +1343,7 @@ export function createOAuthServer({
     oauthMetadata,
     registerMcpSession,
     lookupMcpSession,
+    deleteMcpSession,
     clearMcpSessions
   };
 }

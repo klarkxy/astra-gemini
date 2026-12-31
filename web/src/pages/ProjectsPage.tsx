@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
 import { api, type ProjectUpdate } from "@/lib/api";
+import { formatDenyList, parseDenyList } from "@/lib/deny";
 import { useStatus } from "@/lib/status";
 import type { ProjectInfo } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -11,13 +12,6 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Block, ConfirmDialog, PageHead, SkeletonRows, StatusTag } from "@/components/bits";
-
-function parseDenyList(raw: string): string[] {
-  return raw
-    .split(/[\n,]+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
 
 function sameList(a: string[] = [], b: string[] = []): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
@@ -60,7 +54,7 @@ export function ProjectsPage() {
     setAlias(p.project);
     setRoot(p.root || "");
     setMode(p.mode === "direct" ? "direct" : "readonly");
-    setDenyInput((p.deny || []).join(", "));
+    setDenyInput(formatDenyList(p.deny || []));
     setDesc(p.description || "");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -174,12 +168,14 @@ export function ProjectsPage() {
               </Field>
             </div>
             <Field>
-              <FieldLabel htmlFor="pDeny">额外保护路径 deny（可选，逗号或换行分隔）</FieldLabel>
-              <Input
+              <FieldLabel htmlFor="pDeny">额外保护路径 deny（可选，每行一条）</FieldLabel>
+              <textarea
                 id="pDeny"
+                rows={3}
                 value={denyInput}
                 onChange={(e) => setDenyInput(e.target.value)}
-                placeholder="例如 secrets/**, *.sqlite（.env / *.pem / *.key 等敏感凭据默认已保护）"
+                placeholder={"每行一条保护路径（如 docs/{a,b}/**），支持含逗号的 glob 模式\n（.env / *.pem / *.key 等敏感凭据默认已保护）"}
+                className="border-input placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 dark:bg-input/30 flex min-h-20 w-full min-w-0 rounded-md border bg-transparent px-3 py-2 text-base shadow-xs transition-[color,box-shadow] outline-none selection:bg-primary selection:text-primary-foreground focus-visible:ring-[3px] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm"
               />
             </Field>
             <p className="text-muted-foreground m-0 text-xs">
@@ -245,9 +241,15 @@ export function ProjectsPage() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <code className="font-mono text-xs">
-                        {p.deny && p.deny.length ? p.deny.join(", ") : "默认规则"}
-                      </code>
+                      {p.deny && p.deny.length ? (
+                        <div className="flex flex-col gap-0.5">
+                          {p.deny.map((rule, idx) => (
+                            <code key={`${idx}:${rule}`} className="font-mono text-xs">{rule}</code>
+                          ))}
+                        </div>
+                      ) : (
+                        <code className="font-mono text-xs">默认规则</code>
+                      )}
                     </TableCell>
                     <TableCell className="whitespace-nowrap">
                       <Button variant="outline" size="sm" disabled={saving} onClick={() => fillProject(p)}>编辑</Button>{" "}

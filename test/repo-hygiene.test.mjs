@@ -46,7 +46,7 @@ test("src/ui.html is the only HTML asset under src/", () => {
   assert.deepEqual(htmlFiles, ["ui.html"]);
 });
 
-test(".gitignore covers every runtime secret file in SECRET_FILES", () => {
+test(".gitignore covers every runtime secret file in SECRET_FILES and .doro-configs/", () => {
   const lines = new Set(
     readFileSync(resolve(ROOT, ".gitignore"), "utf8")
       .split(/\r?\n/)
@@ -56,6 +56,7 @@ test(".gitignore covers every runtime secret file in SECRET_FILES", () => {
   for (const secretFile of SECRET_FILES) {
     assert.equal(lines.has(secretFile), true, `.gitignore must ignore ${secretFile}`);
   }
+  assert.equal(lines.has(".doro-configs/"), true, ".gitignore must ignore .doro-configs/");
 });
 
 test("README and AGENTS relative links resolve to existing files", () => {

@@ -14,7 +14,15 @@ export function corsHeaders() {
   };
 }
 
-export function sendJson(res, statusCode, payload, extraHeaders = {}, req = null) {
+function resolveCors(state, req) {
+  if (typeof state?.getCorsHeaders === "function") {
+    return state.getCorsHeaders(req);
+  }
+  return corsHeaders();
+}
+
+export function sendJson(res, statusCode, payload, extraHeaders = {}, req = null, { cors } = {}) {
+  const baseCors = cors ?? corsHeaders();
   const jsonBuf = Buffer.from(JSON.stringify(payload), "utf8");
   const isHead = req?.method === "HEAD";
   const acceptEnc = String(req?.headers?.["accept-encoding"] || "").toLowerCase();
@@ -23,10 +31,10 @@ export function sendJson(res, statusCode, payload, extraHeaders = {}, req = null
       if (res.writableEnded || res.destroyed) return;
       if (!err && compressed && compressed.length < jsonBuf.length) {
         res.writeHead(statusCode, {
-          ...corsHeaders(),
+          ...baseCors,
           "content-type": "application/json; charset=utf-8",
           "content-encoding": "gzip",
-          vary: "Accept-Encoding",
+          vary: baseCors.Vary ? `${baseCors.Vary}, Accept-Encoding` : "Accept-Encoding",
           "content-length": String(compressed.length),
           ...extraHeaders
         });
@@ -34,7 +42,7 @@ export function sendJson(res, statusCode, payload, extraHeaders = {}, req = null
         return;
       }
       res.writeHead(statusCode, {
-        ...corsHeaders(),
+        ...baseCors,
         "content-type": "application/json; charset=utf-8",
         "content-length": String(jsonBuf.length),
         ...extraHeaders
@@ -55,7 +63,7 @@ export function sendJson(res, statusCode, payload, extraHeaders = {}, req = null
     return;
   }
   res.writeHead(statusCode, {
-    ...corsHeaders(),
+    ...baseCors,
     "content-type": "application/json; charset=utf-8",
     "content-length": String(jsonBuf.length),
     ...extraHeaders
@@ -108,9 +116,10 @@ export async function handleModernRpc(req, res, body, registry, authContext, sta
   ) {
     return false;
   }
+  const cors = resolveCors(state, req);
   const sessionHeaders = body?.method === "initialize" ? {} : buildMcpSessionEchoHeaders(req, res);
   const fail = (status, code, message, data) => {
-    sendJson(res, status, { jsonrpc: "2.0", id: body?.id ?? null, error: { code, message, data } }, sessionHeaders);
+    sendJson(res, status, { jsonrpc: "2.0", id: body?.id ?? null, error: { code, message, data } }, sessionHeaders, req, { cors });
     return true;
   };
   if (body?.jsonrpc !== "2.0" || !["number", "string"].includes(typeof body.id) || typeof body.method !== "string") {
@@ -167,7 +176,7 @@ export async function handleModernRpc(req, res, body, registry, authContext, sta
     }
   };
   result.resultType = "complete";
-  sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result }, sessionHeaders, req);
+  sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result }, sessionHeaders, req, { cors });
   return true;
 }
 
@@ -176,9 +185,11 @@ export async function handleClassicStatelessRpc(req, res, body, registry, authCo
     return false;
   }
 
+  const cors = resolveCors(state, req);
+
   // Client JSON-RPC responses (no method, has result or error) return 202 Accepted.
   if (!Object.hasOwn(body, "method") && (Object.hasOwn(body, "result") || Object.hasOwn(body, "error"))) {
-    res.writeHead(202, { ...corsHeaders(), ...buildMcpSessionEchoHeaders(req, res) }).end();
+    res.writeHead(202, { ...cors, ...buildMcpSessionEchoHeaders(req, res) }).end();
     return true;
   }
 
@@ -189,7 +200,7 @@ export async function handleClassicStatelessRpc(req, res, body, registry, authCo
   // Notifications have no id and return 202 Accepted per MCP Streamable HTTP spec.
   if (body.id === undefined) {
     if (body.method.startsWith("notifications/")) {
-      res.writeHead(202, { ...corsHeaders(), ...buildMcpSessionEchoHeaders(req, res) }).end();
+      res.writeHead(202, { ...cors, ...buildMcpSessionEchoHeaders(req, res) }).end();
       return true;
     }
     return false;
@@ -222,12 +233,13 @@ export async function handleClassicStatelessRpc(req, res, body, registry, authCo
           }
         },
         sessionId ? { "Mcp-Session-Id": sessionId } : {},
-        req
+        req,
+        { cors }
       );
       return true;
     }
     case "ping": {
-      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result: {} }, buildMcpSessionEchoHeaders(req, res), req);
+      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result: {} }, buildMcpSessionEchoHeaders(req, res), req, { cors });
       return true;
     }
     case "tools/list": {
@@ -240,13 +252,14 @@ export async function handleClassicStatelessRpc(req, res, body, registry, authCo
           result: { tools: registry.descriptorsFor(authContext) }
         },
         buildMcpSessionEchoHeaders(req, res),
-        req
+        req,
+        { cors }
       );
       return true;
     }
     case "tools/call": {
       const result = await registry.callTool(body, authContext);
-      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result }, buildMcpSessionEchoHeaders(req, res), req);
+      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result }, buildMcpSessionEchoHeaders(req, res), req, { cors });
       return true;
     }
     default:

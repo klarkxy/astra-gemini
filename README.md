@@ -48,8 +48,9 @@ docker compose up -d
 
 显式 `ASTRA_BRIDGE_ROOT` 优先，其次兼容 `KIMI_BRIDGE_ROOT`。`ASTRA_MODE` 控制默认布局：`source` 使用仓库根，`installed` 使用 `%LOCALAPPDATA%\AstraGemini`，`portable` 使用程序旁的 `data`，`docker` 使用 `/data`。
 
-- 读取旧版 `projects.json`（含遗留 `sdks`/`allowedScripts`）与旧版 `settings.json`（含遗留 `globalSdkEnabled`）时自动向后兼容、不报错；下次保存项目或设置时自动清理遗留字段。
-- 托管的 `doro` 配置文件生成在数据目录外的隔离受限目录 `<bridgeRoot>/.doro-configs/`，项目关闭或服务退出时自动清理。
+- 读取旧版 `projects.json`（含遗留 `sdks`/`allowedScripts`）与旧版 `settings.json`（含遗留 `globalSdkEnabled`）时自动向后兼容、不报错；下次保存项目或设置时自动清理遗留字段。旧数据目录中的 `sdks/` 与 `.bridge-backup/` 不再迁移。
+- 托管的 `doro` 配置文件生成在项目工作区之外、数据目录内的隔离受限目录 `<bridgeRoot>/.doro-configs/`，项目关闭或服务退出时自动清理。
+- 默认保护路径（`DEFAULT_DENY_PATTERNS`）聚焦敏感凭据文件（`.env*`、`*.pem`、`*.key`、`*secret*`、SSH 私钥等）；如需屏蔽 `.git/**` 或 `node_modules/**`，可在项目 `deny` 列表中按需添加。
 
 ## 接入客户端（Gemini / Claude / MCP CLI）
 

@@ -1,5 +1,5 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { probeDoro, resolveDoroBinary } from "./doro-runner.mjs";
+import { probeDoro, probeDoroAsync, resolveDoroBinary } from "./doro-runner.mjs";
 
 const CONFIG_CHANGED = "隧道配置已更新，请重试启动。";
 const QUIC_FAILURE_RE = /failed to dial (?:a )?quic|quic:\s*timeout|no recent network activity|udp.*blocked/i;
@@ -10,11 +10,61 @@ const QUICK_RATE_LIMIT_RE =
 const tunnelExecutable = () => process.env.ASTRA_CLOUDFLARED || "cloudflared";
 
 function probe(cmd, args = ["--version"]) {
-  const needsShell = process.platform === "win32" && ["npm", "pnpm"].includes(cmd);
-  const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000, windowsHide: true, shell: needsShell });
+  const needsCmd = process.platform === "win32" && ["npm", "pnpm"].includes(cmd);
+  const res = needsCmd
+    ? spawnSync("cmd.exe", ["/d", "/s", "/c", [cmd, ...args].join(" ")], { encoding: "utf8", timeout: 5000, windowsHide: true, shell: false })
+    : spawnSync(cmd, args, { encoding: "utf8", timeout: 5000, windowsHide: true, shell: false });
   if (res.error || res.status !== 0) return { available: false, version: "" };
   const text = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "";
   return { available: true, version: text };
+}
+
+function probeAsync(cmd, args = ["--version"]) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let timer = null;
+    let child = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(result);
+    };
+    const needsCmd = process.platform === "win32" && ["npm", "pnpm"].includes(cmd);
+    try {
+      child = needsCmd
+        ? spawn("cmd.exe", ["/d", "/s", "/c", [cmd, ...args].join(" ")], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false })
+        : spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false });
+    } catch {
+      finish({ available: false, version: "" });
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish({ available: false, version: "" });
+    }, 5000);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk) => { stdout = (stdout + chunk.toString("utf8")).slice(0, 8192); });
+    child.stderr?.on("data", (chunk) => { stderr = (stderr + chunk.toString("utf8")).slice(0, 8192); });
+    child.once("error", () => finish({ available: false, version: "" }));
+    child.once("close", (status) => {
+      if (status !== 0) {
+        finish({ available: false, version: "" });
+        return;
+      }
+      const text = (stdout || stderr || "").trim().split(/\r?\n/)[0] || "";
+      finish({ available: true, version: text });
+    });
+  });
 }
 
 export function checkEnvironment({ doroBin = "" } = {}) {
@@ -26,6 +76,27 @@ export function checkEnvironment({ doroBin = "" } = {}) {
     npm: probe("npm"),
     python: probe("python3").available ? probe("python3") : probe("python"),
     cloudflared: probe(tunnelExecutable())
+  };
+}
+
+export async function checkEnvironmentAsync({ doroBin = "" } = {}) {
+  const [doro, git, pnpm, npm, py3, cloudflared] = await Promise.all([
+    probeDoroAsync(resolveDoroBinary(doroBin)),
+    probeAsync("git"),
+    probeAsync("pnpm"),
+    probeAsync("npm"),
+    probeAsync("python3"),
+    probeAsync(tunnelExecutable())
+  ]);
+  const python = py3.available ? py3 : await probeAsync("python");
+  return {
+    node: { available: true, version: process.version },
+    doro,
+    git,
+    pnpm,
+    npm,
+    python,
+    cloudflared
   };
 }
 

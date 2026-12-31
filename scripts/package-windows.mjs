@@ -45,16 +45,88 @@ function checked(name, bytes, expected) {
   return bytes;
 }
 
+function isInsideDir(baseDir, candidate) {
+  const rel = path.relative(baseDir, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function collectProductionNodeModules(source, realSource, lockText, files) {
+  let lock;
+  try {
+    lock = JSON.parse(lockText);
+  } catch (err) {
+    throw new Error(`Invalid package-lock.json: ${err.message}`);
+  }
+  const packages = lock?.packages;
+  if (!packages || typeof packages !== "object" || Array.isArray(packages)) {
+    throw new Error("package-lock.json is missing packages map.");
+  }
+
+  const prodEntries = Object.entries(packages)
+    .filter(([key, meta]) => key.startsWith("node_modules/") && !meta?.dev)
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  for (const [pkgKey, meta] of prodEntries) {
+    const normalizedKey = pkgKey.replace(/\\/g, "/");
+    if (normalizedKey.split("/").includes("..")) {
+      throw new Error(`Unsafe package-lock path: ${pkgKey}`);
+    }
+    const pkgDir = path.join(source, ...normalizedKey.split("/"));
+    const pkgStat = fs.lstatSync(pkgDir, { throwIfNoEntry: false });
+    if (!pkgStat) {
+      if (meta?.optional) continue;
+      throw new Error(`Missing required production package: ${normalizedKey}`);
+    }
+    if (pkgStat.isSymbolicLink() || !pkgStat.isDirectory()) {
+      throw new Error(`Expected regular directory for production package: ${normalizedKey}`);
+    }
+    const realPkgDir = fs.realpathSync(pkgDir);
+    if (!isInsideDir(realSource, realPkgDir)) {
+      throw new Error(`Production package escapes source root: ${normalizedKey}`);
+    }
+
+    function walk(dirPath, relPrefix) {
+      const entries = fs.readdirSync(dirPath).sort();
+      for (const entryName of entries) {
+        // Nested node_modules are handled explicitly via their own lockfile keys.
+        if (entryName === "node_modules") continue;
+        const fullPath = path.join(dirPath, entryName);
+        const st = fs.lstatSync(fullPath, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) continue;
+        const nextRel = relPrefix ? `${relPrefix}/${entryName}` : entryName;
+        if (st.isDirectory()) {
+          walk(fullPath, nextRel);
+        } else if (st.isFile()) {
+          const realFile = fs.realpathSync(fullPath);
+          if (!isInsideDir(realPkgDir, realFile)) {
+            throw new Error(`File escapes production package ${normalizedKey}: ${nextRel}`);
+          }
+          files.set(`${normalizedKey}/${nextRel}`, fs.readFileSync(fullPath));
+        }
+      }
+    }
+
+    walk(pkgDir, "");
+  }
+}
+
 export function programFiles(source = root) {
   const files = new Map();
+  const realSource = fs.realpathSync(source);
   const read = (name) => {
     const file = path.join(source, name);
-    if (!fs.lstatSync(file).isFile() || fs.realpathSync(file) !== path.join(fs.realpathSync(source), name)) {
+    if (!fs.lstatSync(file).isFile() || fs.realpathSync(file) !== path.join(realSource, name)) {
       throw new Error("Expected regular file: " + name);
     }
-    return fs.readFileSync(file, "utf8").replace(/\r+\n|\r/g, "\n");
+    return fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
   };
-  for (const name of program) files.set(name, Buffer.from(read(name)));
+  let lockText = "";
+  for (const name of program) {
+    const content = read(name);
+    if (name === "package-lock.json") lockText = content;
+    files.set(name, Buffer.from(content));
+  }
+  collectProductionNodeModules(source, realSource, lockText, files);
   for (const [name, digest] of Object.entries(runtime.launcher.sha256)) {
     files.set(name, checked(name, Buffer.from(read(name).replaceAll("\n", "\r\n")), digest));
   }

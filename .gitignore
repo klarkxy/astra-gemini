@@ -7,6 +7,7 @@ start.ps1
 .env.*
 .bridge-backup/
 .bridge-worktrees/
+.doro-configs/
 node_modules/
 *.log
 .DS_Store

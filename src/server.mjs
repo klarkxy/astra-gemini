@@ -21,7 +21,7 @@ import { deleteProject, getProject, listProjects, loadProjectsConfig, upsertProj
 import { createToolQueue } from "./tool-queue.mjs";
 import { prepareDataRoot, resolveDataRoot, resolveProjectsConfigPath } from "./data-root.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
-import { checkEnvironment, createTunnelManager } from "./tunnel.mjs";
+import { checkEnvironmentAsync, createTunnelManager } from "./tunnel.mjs";
 import { createTreeManager, PROTOCOL_VERSION } from "./tree.mjs";
 import { loadIdentity } from "./identity.mjs";
 import { createRemoteManager } from "./remote.mjs";
@@ -76,7 +76,7 @@ const TOOLS = [
           additionalProperties: true
         },
         session: { type: "string", description: "Optional named session to persist variables across calls; pass \"new\" for a unique session, or omit for ephemeral." },
-        timeout_ms: { type: "number", description: "Optional per-call execution timeout in milliseconds (0 = no timeout)." }
+        timeout_ms: { type: "number", description: "Optional per-call execution timeout in milliseconds (1000-600000; omit or pass 0 to use server default)." }
       }
     }
   }
@@ -546,10 +546,10 @@ export function createBridgeServer(options = {}) {
   const tree = createTreeManager({
     getNodeId: () => fixedNodeId || loadSettings(bridgeRoot).nodeId,
     getLocalProjects: (opts) => listProjects(projectsConfigPath, opts),
-    executeLocalTool: (tool, args, signal) => schedule(
+    executeLocalTool: (tool, args, runSignal, queueSignal = runSignal) => schedule(
       tool === "list_projects",
-      () => executeLocalTool(tool, args, signal),
-      signal
+      () => executeLocalTool(tool, args, runSignal),
+      queueSignal
     ),
     getNodeSecret: () => loadSettings(bridgeRoot).nodeSecret,
     isDirectEnabled: () => (options.directEnabled ?? loadSettings(bridgeRoot).directEnabled) !== false,
@@ -559,6 +559,7 @@ export function createBridgeServer(options = {}) {
     directTimeoutMs: options.directTimeoutMs ?? 1500,
     directRetryCooldownMs: options.directRetryCooldownMs ?? 60_000,
     relayBaseTimeoutMs: options.relayBaseTimeoutMs ?? 60_000,
+    ...(options.remoteQueueDeadlineMs !== undefined ? { remoteQueueDeadlineMs: options.remoteQueueDeadlineMs } : {}),
     getDirectCandidates: () => {
       if (Array.isArray(options.directCandidates)) return options.directCandidates;
       const list = [];
@@ -897,7 +898,7 @@ export function createBridgeServer(options = {}) {
             uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
             settings: safeSettings,
             projects: listProjects(projectsConfigPath, { includeRoot: true }),
-            doro: doroRunner.getStatus(),
+            doro: await doroRunner.getStatusAsync(),
             tunnel: { ...tunnel.status(), hasToken: Boolean(settings.tunnel?.token) },
             tree: tree.getTreeStatus(),
             logs: recentLogs
@@ -906,12 +907,12 @@ export function createBridgeServer(options = {}) {
         }
 
         if (req.method === "GET" && url.pathname === "/api/doro/status") {
-          sendJson(req, res, 200, { ok: true, ...doroRunner.getStatus() });
+          sendJson(req, res, 200, { ok: true, ...(await doroRunner.getStatusAsync()) });
           return;
         }
 
         if (req.method === "POST" && url.pathname === "/api/doro/probe") {
-          const status = doroRunner.getStatus({ forceProbe: true });
+          const status = await doroRunner.getStatusAsync({ forceProbe: true });
           recordLog("Doro 探测", status.probe.available ? `${status.probe.version} (${status.probe.dialect})` : (status.probe.error || "unavailable"));
           sendJson(req, res, 200, { ok: true, ...status });
           return;
@@ -953,7 +954,7 @@ export function createBridgeServer(options = {}) {
 
         if (req.method === "GET" && url.pathname === "/api/env") {
           const currentDoroBin = options.doroBin || loadSettings(bridgeRoot).doro?.binPath || "";
-          sendJson(req, res, 200, { ok: true, env: checkEnvironment({ doroBin: currentDoroBin }) });
+          sendJson(req, res, 200, { ok: true, env: await checkEnvironmentAsync({ doroBin: currentDoroBin }) });
           return;
         }
 
@@ -1184,7 +1185,55 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
-    const cors = corsHeaders();
+    function isAllowedNoAuthOrigin(request) {
+      if (String(request.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site") {
+        return false;
+      }
+      const origin = request.headers.origin;
+      if (origin === undefined) return true;
+      const normalized = String(origin).trim().toLowerCase();
+      const localPort = request.socket?.localPort || serverRef?.address?.()?.port || port;
+      const allowed = new Set([
+        `http://127.0.0.1:${localPort}`,
+        `http://localhost:${localPort}`,
+        `http://[::1]:${localPort}`
+      ]);
+      if (Number(localPort) === 80) {
+        allowed.add("http://127.0.0.1");
+        allowed.add("http://localhost");
+        allowed.add("http://[::1]");
+      }
+      return allowed.has(normalized);
+    }
+
+    if (authMode === "none" && !isAllowedNoAuthOrigin(req)) {
+      sendJson(
+        req,
+        res,
+        403,
+        { error: "Cross-origin requests are blocked when AUTH_MODE=none." },
+        { Vary: "Origin", "Cache-Control": "no-store" }
+      );
+      return;
+    }
+
+    function mcpCorsForRequest(request) {
+      if (authMode !== "none") return corsHeaders();
+      const headers = {
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, x-secret-key, X-Astra-Probe",
+        "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+        Vary: "Origin"
+      };
+      if (request.headers.origin !== undefined && isAllowedNoAuthOrigin(request)) {
+        headers["Access-Control-Allow-Origin"] = String(request.headers.origin).trim();
+      }
+      return headers;
+    }
+
+    const cors = mcpCorsForRequest(req);
+    const mcpState = { ...MCP_STATE, getCorsHeaders: mcpCorsForRequest };
+
     if (req.method === "OPTIONS") {
       res.writeHead(204, { ...cors, Allow: "GET, HEAD, POST, DELETE, OPTIONS" });
       res.end();
@@ -1210,7 +1259,8 @@ export function createBridgeServer(options = {}) {
         401,
         { error: "Authorization required (valid secret-key or OAuth Bearer token)." },
         { "WWW-Authenticate": oauthChallenge(req) },
-        req
+        req,
+        { cors }
       );
       return;
     }
@@ -1282,7 +1332,8 @@ export function createBridgeServer(options = {}) {
           id: null
         },
         { Allow: "POST, DELETE, OPTIONS" },
-        req
+        req,
+        { cors }
       );
       return;
     }
@@ -1290,6 +1341,7 @@ export function createBridgeServer(options = {}) {
     if (req.method === "DELETE") {
       const mcpSessionId = extractMcpSessionId(req);
       if (mcpSessionId) {
+        oauth.deleteMcpSession(mcpSessionId);
         for (const client of mcpSseClients) {
           if (client.sessionId === mcpSessionId) {
             mcpSseClients.delete(client);
@@ -1302,17 +1354,17 @@ export function createBridgeServer(options = {}) {
         }
         if (mcpSseClients.size === 0) stopMcpSseKeepAlive();
       }
-      sendMcpJson(res, 200, { ok: true }, {}, req);
+      sendMcpJson(res, 200, { ok: true }, {}, req, { cors });
       return;
     }
 
     if (req.method !== "POST") {
-      sendMcpJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, HEAD, POST, DELETE, OPTIONS" }, req);
+      sendMcpJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, HEAD, POST, DELETE, OPTIONS" }, req, { cors });
       return;
     }
 
     if (!isJsonContentType(req.headers["content-type"])) {
-      sendMcpJson(res, 415, { error: "Expected JSON" }, {}, req);
+      sendMcpJson(res, 415, { error: "Expected JSON" }, {}, req, { cors });
       return;
     }
 
@@ -1325,7 +1377,8 @@ export function createBridgeServer(options = {}) {
         error instanceof RangeError ? 413 : 400,
         { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid request body" } },
         {},
-        req
+        req,
+        { cors }
       );
       return;
     }
@@ -1345,13 +1398,14 @@ export function createBridgeServer(options = {}) {
     res.once("close", () => disconnect.abort());
     const registry = createMcpRegistry({ signal: disconnect.signal, observation });
 
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
+    for (const [k, v] of Object.entries(cors)) {
+      res.setHeader(k, v);
+    }
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Accel-Buffering", "no");
 
-    if (await handleModernRpc(req, res, body, registry, authContext, MCP_STATE)) return;
-    if (await handleClassicStatelessRpc(req, res, body, registry, authContext, MCP_STATE, oauth)) return;
+    if (await handleModernRpc(req, res, body, registry, authContext, mcpState)) return;
+    if (await handleClassicStatelessRpc(req, res, body, registry, authContext, mcpState, oauth)) return;
 
     const isInitializeRequest = Array.isArray(body)
       ? body.some((item) => item?.method === "initialize")
@@ -1364,7 +1418,7 @@ export function createBridgeServer(options = {}) {
     }
 
     const [mcpServer, StreamableHTTPServerTransport] = await Promise.all([
-      createStatelessMcpServer(registry, authContext, MCP_STATE, { includeInstructions: isInitializeRequest }),
+      createStatelessMcpServer(registry, authContext, mcpState, { includeInstructions: isInitializeRequest }),
       loadStreamableHttpTransport()
     ]);
     const transport = new StreamableHTTPServerTransport({
@@ -1382,7 +1436,7 @@ export function createBridgeServer(options = {}) {
       await transport.handleRequest(req, res, body);
     } catch {
       if (!res.headersSent) {
-        sendMcpJson(res, 500, { error: "Internal server error" }, {}, req);
+        sendMcpJson(res, 500, { error: "Internal server error" }, {}, req, { cors });
       }
     }
   });

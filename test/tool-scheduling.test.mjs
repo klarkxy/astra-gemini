@@ -132,7 +132,7 @@ async function client(t) {
 
   const writeCode = `
     fs.appendFileSync(path.join(cwd, "effects"), inputs.id);
-    if (inputs.id === "slow") await delay(1200);
+    if (inputs.id === "slow") await delay(1400);
     if (inputs.id === "hold") {
       while (!fs.existsSync(path.join(cwd, "release"))) await delay(10);
     }
@@ -219,10 +219,10 @@ test("closing a queued HTTP call prevents its run_code side effect", async (t) =
 
 test("run_code timeout returns timedOut error without corrupting subsequent calls", async (t) => {
   const { repo, runWrite } = await client(t);
-  const reply = await runWrite("slow", 250);
+  const reply = await runWrite("slow", 1000);
   assert.equal(reply.isError, true);
   assert.equal(reply.structuredContent.timedOut, true);
-  assert.match(reply.structuredContent.error, /250ms/);
+  assert.match(reply.structuredContent.error, /1000ms/);
   assert.equal(fs.readFileSync(path.join(repo, "effects"), "utf8"), "slow");
   const after = await runWrite("after");
   assert.equal(after.isError, false);

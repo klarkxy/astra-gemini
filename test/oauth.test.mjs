@@ -565,8 +565,14 @@ test("OAuth MCP session registry tracks, renews, invalidates on fingerprint chan
 
   const sid2 = auth.registerMcpSession({ name: "claude", version: "2.0" });
   assert.ok(auth.lookupMcpSession(sid2));
-  auth.clearMcpSessions();
+  assert.equal(auth.deleteMcpSession(sid2), true);
   assert.equal(auth.lookupMcpSession(sid2), null);
+  assert.equal(auth.deleteMcpSession(sid2), false);
+
+  const sid3 = auth.registerMcpSession({ name: "cursor", version: "3.0" });
+  assert.ok(auth.lookupMcpSession(sid3));
+  auth.clearMcpSessions();
+  assert.equal(auth.lookupMcpSession(sid3), null);
 });
 
 test("OAuth security: XSS, CSRF/approve gating, explicit publicUrl issuer pinning, Allow header, per-IP lockout/DCR/token rate limits, and persistence failure logging", async () => {
@@ -833,7 +839,7 @@ test("OAuth security: XSS, CSRF/approve gating, explicit publicUrl issuer pinnin
   }
 });
 
-test("AUTH_MODE=none stays open and OAuth authorize still fails closed without a configured credential", async () => {
+test("AUTH_MODE=none blocks cross-origin browser requests with 403, echoes loopback Origin, and keeps OAuth authorize closed", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-none-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   const server = createBridgeServer({
@@ -842,12 +848,61 @@ test("AUTH_MODE=none stays open and OAuth authorize still fails closed without a
     authMode: "none"
   });
   await listenOn(server);
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const pingPayload = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
 
   try {
+    // Non-browser POST without Origin succeeds and never advertises wildcard CORS *
     const mcp = await mcpPost(base, null);
     assert.equal(mcp.status, 200);
     assert.equal(mcp.body.result.tools.length, 2);
+    assert.equal(mcp.headers.get("access-control-allow-origin"), null);
+
+    // Cross-origin OPTIONS & POST and Sec-Fetch-Site: cross-site are rejected with 403 without CORS *
+    const evilOpt = await fetch(`${base}/mcp`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" }
+    });
+    assert.equal(evilOpt.status, 403);
+    assert.equal(evilOpt.headers.get("access-control-allow-origin"), null);
+    await evilOpt.text();
+
+    const evilPost = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+      body: pingPayload
+    });
+    assert.equal(evilPost.status, 403);
+    assert.equal(evilPost.headers.get("access-control-allow-origin"), null);
+    assert.match((await evilPost.json()).error, /AUTH_MODE=none/);
+
+    const crossSitePost = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" },
+      body: pingPayload
+    });
+    assert.equal(crossSitePost.status, 403);
+    assert.equal(crossSitePost.headers.get("access-control-allow-origin"), null);
+    await crossSitePost.text();
+
+    // Same-origin loopback Origin succeeds and echoes exact Origin (never *)
+    const loopbackOrigin = `http://127.0.0.1:${port}`;
+    const localOpt = await fetch(`${base}/mcp`, {
+      method: "OPTIONS",
+      headers: { Origin: loopbackOrigin }
+    });
+    assert.equal(localOpt.status, 204);
+    assert.equal(localOpt.headers.get("access-control-allow-origin"), loopbackOrigin);
+
+    const localPost = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: loopbackOrigin },
+      body: pingPayload
+    });
+    assert.equal(localPost.status, 200);
+    assert.equal(localPost.headers.get("access-control-allow-origin"), loopbackOrigin);
+    await localPost.json();
 
     const reg = await registerClient(base, { redirect_uris: ["https://client.example.com/cb"] });
     assert.equal(reg.status, 201);
@@ -867,6 +922,104 @@ test("AUTH_MODE=none stays open and OAuth authorize still fails closed without a
     assert.equal(denied.location, null);
   } finally {
     server.close();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("OAuth restart invariants: auth codes cannot replay across restart, access tokens survive, and pruned old refresh tokens never resurrect", async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-restart-inv-"));
+  const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
+  const clientToken = "restart-inv-tok";
+  const redirectUri = "https://client.example.com/cb";
+  const statePath = path.join(bridgeState, "oauth-state.json");
+
+  let server = createBridgeServer({
+    bridgeRoot: bridgeState,
+    nodeId: "oauth-inv",
+    authMode: "bearer",
+    authToken: clientToken
+  });
+  await listenOn(server);
+  let base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const reg = await registerClient(base, { client_name: "RestartTest", redirect_uris: [redirectUri] });
+    assert.equal(reg.status, 201);
+    const clientId = reg.body.client_id;
+
+    // 1. Mint one authorization code to hold across restart, and one redeemed session to verify tokens across restart.
+    const unredeemed = await issueAuthCode(base, { clientId, redirectUri, clientToken, state: "pre-restart" });
+    const redeemed = await issueAuthCode(base, { clientId, redirectUri, clientToken, state: "active-session" });
+    const tok1 = await postToken(base, {
+      grant_type: "authorization_code",
+      code: redeemed.code,
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_verifier: redeemed.verifier
+    });
+    assert.equal(tok1.status, 200);
+    const oldRefresh = tok1.body.refresh_token;
+
+    // Rotate once so oldRefresh is superseded.
+    const tok2 = await postToken(base, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: oldRefresh
+    });
+    assert.equal(tok2.status, 200);
+    const activeAccess = tok2.body.access_token;
+    const activeRefresh = tok2.body.refresh_token;
+
+    // Simulate usedRefreshTokens eviction pruning oldRefresh's hash from disk state.
+    const diskState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const oldRefreshHash = crypto.createHash("sha256").update(oldRefresh, "utf8").digest("hex");
+    assert.ok(Object.hasOwn(diskState.usedRefreshTokens || {}, oldRefreshHash));
+    delete diskState.usedRefreshTokens[oldRefreshHash];
+    fs.writeFileSync(statePath, JSON.stringify(diskState, null, 2), "utf8");
+
+    // Restart server with identical bridgeRoot & authToken.
+    await new Promise((resolve) => server.close(resolve));
+    server = createBridgeServer({
+      bridgeRoot: bridgeState,
+      nodeId: "oauth-inv",
+      authMode: "bearer",
+      authToken: clientToken
+    });
+    await listenOn(server);
+    base = `http://127.0.0.1:${server.address().port}`;
+
+    // Authorization code minted before restart MUST be rejected with invalid_grant.
+    const codeAcrossRestart = await postToken(base, {
+      grant_type: "authorization_code",
+      code: unredeemed.code,
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_verifier: unredeemed.verifier
+    });
+    assert.equal(codeAcrossRestart.status, 400);
+    assert.equal(codeAcrossRestart.body.error, "invalid_grant");
+
+    // Active access_token survives restart.
+    assert.equal((await mcpPost(base, activeAccess)).status, 200);
+
+    // Pruned old refresh token MUST NOT resurrect even after removal from usedRefreshTokens.
+    const prunedRefreshAttempt = await postToken(base, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: oldRefresh
+    });
+    assert.equal(prunedRefreshAttempt.status, 400);
+    assert.equal(prunedRefreshAttempt.body.error, "invalid_grant");
+
+    // Current valid refresh_token still works cleanly.
+    const activeRefreshAttempt = await postToken(base, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: activeRefresh
+    });
+    assert.equal(activeRefreshAttempt.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });

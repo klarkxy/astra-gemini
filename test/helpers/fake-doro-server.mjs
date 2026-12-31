@@ -54,6 +54,7 @@ function appendLog(logFile, record) {
 const { dialect, version, logFile, failVersion, rest } = parseFakeFlags(process.argv.slice(2));
 
 if (rest[0] === "--version" || rest[0] === "version") {
+  appendLog(logFile, { event: "probe-version", pid: process.pid, argv: rest });
   if (failVersion) {
     process.stderr.write("fake doro version error\n");
     process.exit(1);

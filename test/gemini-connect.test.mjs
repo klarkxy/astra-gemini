@@ -274,6 +274,17 @@ test("LocalMCP-aligned transport: CORS *, arbitrary MCP-Protocol-Version, Mcp-Se
     assert.deepEqual(await delRes.json(), { ok: true });
     await sse.closed;
 
+    // Deleted session is revoked: subsequent GET /mcp with the same Mcp-Session-Id must return 405
+    const reopened = await rawHttp(port, "/mcp", {
+      headers: {
+        Authorization: "Bearer bearer-tok",
+        Accept: "text/event-stream",
+        "Mcp-Session-Id": sseSid
+      }
+    });
+    assert.equal(reopened.status, 405);
+    assert.equal(reopened.headers.allow, "POST, DELETE, OPTIONS");
+
     // 5. Wrong query secret fails closed with 401
     const badQuery = await fetch(`${base}/mcp?secret-key=${"b".repeat(64)}`, {
       method: "POST",

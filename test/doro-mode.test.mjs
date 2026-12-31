@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createBridgeServer } from "../src/server.mjs";
-import { probeDoro, resolveDoroBinary } from "../src/doro-runner.mjs";
+import { createDoroRunner, MAX_RUN_CODE_TIMEOUT_MS, probeDoro, probeDoroAsync, resolveDoroBinary } from "../src/doro-runner.mjs";
+import { checkEnvironmentAsync } from "../src/tunnel.mjs";
 import { DEFAULT_DENY_PATTERNS } from "../src/registry.mjs";
 import { createFakeDoroBin, readFakeDoroLog } from "./helpers/fake-doro.mjs";
 
@@ -505,4 +506,93 @@ test("real local doro integration: session persistence, inputs, workspace read, 
   await new Promise((resolve) => server.close(resolve));
   assert.equal(fs.existsSync(configDir), false);
   assert.deepEqual(server.doro.getStatus().workers, []);
+});
+
+test("doro runner R1 hardening: timeout_ms clamping, async probe deduplication, and unique config instance nonces", async (t) => {
+  assert.equal(MAX_RUN_CODE_TIMEOUT_MS, 600_000);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-doro-r1-"));
+  const repo = path.join(tmp, "workspace");
+  const bridgeRoot = path.join(tmp, "bridge");
+  const logFile = path.join(tmp, "fake-doro.jsonl");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(bridgeRoot, { recursive: true });
+
+  const fakeBin = createFakeDoroBin(path.join(tmp, "bin"), {
+    name: "fake-doro-r1",
+    dialect: "cap",
+    version: "doro 0.9.0-async",
+    logFile
+  });
+  const missingBin = path.join(tmp, "bin", process.platform === "win32" ? "missing-doro.exe" : "missing-doro");
+
+  let runner = null;
+  t.after(async () => {
+    if (runner) await runner.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  // 1. probeDoroAsync deduplicates concurrent in-flight probes for the same binary path
+  const concurrentProbes = await Promise.all([
+    probeDoroAsync(fakeBin),
+    probeDoroAsync(fakeBin),
+    probeDoroAsync(fakeBin),
+    probeDoroAsync(fakeBin),
+    probeDoroAsync(fakeBin)
+  ]);
+  for (const res of concurrentProbes) {
+    assert.equal(res.available, true, res.error);
+    assert.equal(res.dialect, "cap");
+    assert.equal(res.version, "doro 0.9.0-async");
+  }
+  const versionProbeCount = readFakeDoroLog(logFile).filter((e) => e.event === "probe-version").length;
+  assert.equal(versionProbeCount, 1, `expected 1 deduplicated probe spawn, got ${versionProbeCount}`);
+
+  const missingAsync = await probeDoroAsync(missingBin, { force: true });
+  assert.equal(missingAsync.available, false);
+
+  const envAsync = await checkEnvironmentAsync({ doroBin: fakeBin });
+  assert.equal(envAsync.doro.available, true);
+  assert.equal(envAsync.doro.dialect, "cap");
+
+  // 2. timeout_ms clamping (86400000 -> 600000, 0 -> default <= 600000, 200 -> 1000) & unique config nonces
+  runner = createDoroRunner({
+    bridgeRoot,
+    doroBin: fakeBin,
+    getSettings: () => ({ doro: { timeoutMs: 45_000 } })
+  });
+
+  const statusAsync = await runner.getStatusAsync();
+  assert.equal(statusAsync.probe.available, true);
+  assert.deepEqual(statusAsync.workers, []);
+
+  const cfg = { id: "app", root: repo, mode: "direct", deny: [] };
+  const rHuge = await runner.runCode(cfg, { code: "return { configPath };", timeout_ms: 86_400_000 });
+  assert.equal(rHuge.ok, true);
+  const rZero = await runner.runCode(cfg, { code: 'return "zero";', timeout_ms: 0 });
+  assert.equal(rZero.ok, true);
+  const rTiny = await runner.runCode(cfg, { code: 'return "tiny";', timeout_ms: 200 });
+  assert.equal(rTiny.ok, true);
+
+  const callEvents = readFakeDoroLog(logFile).filter((e) => e.event === "call");
+  assert.deepEqual(
+    callEvents.slice(-3).map((e) => e.timeout_ms),
+    [600_000, 45_000, 1_000]
+  );
+
+  const configPath1 = rHuge.result.configPath;
+  assert.match(path.basename(configPath1), /^app-[0-9a-f]{16}-[0-9a-f]{12}\.json$/);
+  assert.equal(fs.existsSync(configPath1), true);
+
+  // Resetting and respawning the same project creates a distinct config filename so old cleanup never deletes active config
+  const resetRes = await runner.reset("app");
+  assert.equal(resetRes.resetCount, 1);
+  assert.equal(fs.existsSync(configPath1), false);
+
+  const rAfterReset = await runner.runCode(cfg, { code: "return { configPath };" });
+  assert.equal(rAfterReset.ok, true);
+  const configPath2 = rAfterReset.result.configPath;
+  assert.match(path.basename(configPath2), /^app-[0-9a-f]{16}-[0-9a-f]{12}\.json$/);
+  assert.notEqual(configPath2, configPath1);
+  assert.equal(fs.existsSync(configPath2), true);
 });

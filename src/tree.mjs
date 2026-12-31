@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import { acceptWebSocketUpgrade, connectWebSocket } from "./ws.mjs";
+import { MAX_RUN_CODE_TIMEOUT_MS } from "./doro-runner.mjs";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -19,6 +20,7 @@ export function createTreeManager({
   directTimeoutMs = 1500,
   directRetryCooldownMs = 60_000,
   relayBaseTimeoutMs = 60_000,
+  remoteQueueDeadlineMs = 4000,
   onLog = () => {}
 }) {
   const children = new Map();
@@ -206,9 +208,10 @@ export function createTreeManager({
   }
 
   function executeRemote(tool, args, signal) {
-    // The queue detaches this deadline as soon as execution starts.
-    const deadline = AbortSignal.timeout(4000);
-    return executeLocalTool(tool, args, signal ? AbortSignal.any([signal, deadline]) : deadline);
+    // Bound only queue waiting time; once dequeued, execution uses only the caller's real signal.
+    const deadline = AbortSignal.timeout(remoteQueueDeadlineMs);
+    const queueSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    return executeLocalTool(tool, args, signal, queueSignal);
   }
 
   function handleDirectUpgrade(req, socket, head) {
@@ -489,7 +492,7 @@ export function createTreeManager({
       const toolTimeout =
         toolName === "run_code"
           ? (Number.isFinite(rawRunTimeout) && rawRunTimeout > 0
-            ? Math.max(1000, Math.min(rawRunTimeout, 600_000))
+            ? Math.max(1000, Math.min(rawRunTimeout, MAX_RUN_CODE_TIMEOUT_MS))
             : Math.max(relayBaseTimeoutMs, 120_000))
           : relayBaseTimeoutMs;
       const callTimeoutMs = toolTimeout + 10_000 + 5_000 * hopsRemaining;

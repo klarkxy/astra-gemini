@@ -2,14 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { DEFAULT_DENY_PATTERNS } from "./registry.mjs";
 import { restrictToOwner, writeSecretFile } from "./secure-file.mjs";
 
+export const MAX_RUN_CODE_TIMEOUT_MS = 600_000;
+const MIN_RUN_CODE_TIMEOUT_MS = 1_000;
 const PROBE_TTL_MS = 30_000;
+const PROBE_CMD_TIMEOUT_MS = 5_000;
 const probeCache = new Map();
+const inFlightProbes = new Map();
 
 const SENSITIVE_ENV_KEYS = new Set([
   "ASTRA_TOKEN",
@@ -94,30 +98,124 @@ function detectDialect(helpText) {
   return "unknown";
 }
 
-function runProbeCommand(binPath, args) {
+function buildProbeFailure(resolved, versionRes) {
+  const errText = versionRes.error
+    ? (versionRes.error.code === "ENOENT"
+      ? `未找到 doro 可执行文件 (${resolved})`
+      : versionRes.error.message)
+    : String(versionRes.stderr || versionRes.stdout || `exit code ${versionRes.status}`).trim().slice(0, 300);
+  return {
+    available: false,
+    bin: resolved,
+    version: "",
+    dialect: "unknown",
+    error: errText || "doro 探测失败"
+  };
+}
+
+function buildProbeSuccess(resolved, versionRes, helpRes) {
+  const versionOutput = `${versionRes.stdout || ""}\n${versionRes.stderr || ""}`;
+  const versionLine = versionOutput
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean) || "";
+  const helpOutput = `${helpRes.stdout || ""}\n${helpRes.stderr || ""}`;
+  return {
+    available: true,
+    bin: resolved,
+    version: versionLine,
+    dialect: detectDialect(helpOutput)
+  };
+}
+
+function buildProbeSpawnSpec(binPath, args) {
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binPath)) {
     if (/[\r\n\0"&|<>^!%]/.test(binPath)) {
-      return {
-        status: null,
-        stdout: "",
-        stderr: "",
-        error: new Error(`Invalid Windows script path: ${binPath}`)
-      };
+      return { error: new Error(`Invalid Windows script path: ${binPath}`) };
     }
     const line = `""${binPath}" ${args.join(" ")}"`;
-    return spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line], {
-      encoding: "utf8",
-      timeout: 5000,
-      windowsHide: true,
-      shell: false,
-      windowsVerbatimArguments: true
-    });
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", line],
+      extraOptions: { windowsVerbatimArguments: true }
+    };
   }
-  return spawnSync(binPath, args, {
+  return { command: binPath, args, extraOptions: {} };
+}
+
+function runProbeCommand(binPath, args) {
+  const spec = buildProbeSpawnSpec(binPath, args);
+  if (spec.error) {
+    return { status: null, stdout: "", stderr: "", error: spec.error };
+  }
+  return spawnSync(spec.command, spec.args, {
     encoding: "utf8",
-    timeout: 5000,
+    timeout: PROBE_CMD_TIMEOUT_MS,
     windowsHide: true,
-    shell: false
+    shell: false,
+    ...spec.extraOptions
+  });
+}
+
+function runProbeCommandAsync(binPath, args, timeoutMs = PROBE_CMD_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const spec = buildProbeSpawnSpec(binPath, args);
+    if (spec.error) {
+      resolve({ status: null, stdout: "", stderr: "", error: spec.error });
+      return;
+    }
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let timer = null;
+    let child = null;
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(outcome);
+    };
+
+    try {
+      child = spawn(spec.command, spec.args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        shell: false,
+        ...spec.extraOptions
+      });
+    } catch (error) {
+      finish({ status: null, stdout: "", stderr: "", error });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      const err = new Error(`probe timed out after ${timeoutMs}ms`);
+      err.code = "ETIMEDOUT";
+      finish({ status: null, stdout, stderr, error: err });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on("data", (chunk) => {
+      stdout = (stdout + chunk.toString("utf8")).slice(0, 65_536);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(0, 65_536);
+    });
+    child.once("error", (error) => {
+      finish({ status: null, stdout, stderr, error });
+    });
+    child.once("close", (status) => {
+      finish({ status, stdout, stderr, error: null });
+    });
   });
 }
 
@@ -140,40 +238,58 @@ export function probeDoro(binPath, { force = false } = {}) {
   }
 
   if (versionRes.error || versionRes.status !== 0) {
-    const errText = versionRes.error
-      ? (versionRes.error.code === "ENOENT"
-        ? `未找到 doro 可执行文件 (${resolved})`
-        : versionRes.error.message)
-      : String(versionRes.stderr || versionRes.stdout || `exit code ${versionRes.status}`).trim().slice(0, 300);
-    const result = {
-      available: false,
-      bin: resolved,
-      version: "",
-      dialect: "unknown",
-      error: errText || "doro 探测失败"
-    };
+    const result = buildProbeFailure(resolved, versionRes);
     probeCache.set(resolved, { expiresAt: now + PROBE_TTL_MS, result });
     return { ...result };
   }
 
-  const versionOutput = `${versionRes.stdout || ""}\n${versionRes.stderr || ""}`;
-  const versionLine = versionOutput
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean) || "";
-
   const helpRes = runProbeCommand(resolved, ["mcp", "--help"]);
-  const helpOutput = `${helpRes.stdout || ""}\n${helpRes.stderr || ""}`;
-  const dialect = detectDialect(helpOutput);
-
-  const result = {
-    available: true,
-    bin: resolved,
-    version: versionLine,
-    dialect
-  };
+  const result = buildProbeSuccess(resolved, versionRes, helpRes);
   probeCache.set(resolved, { expiresAt: now + PROBE_TTL_MS, result });
   return { ...result };
+}
+
+export async function probeDoroAsync(binPath, { force = false } = {}) {
+  const resolved = resolveDoroBinary(binPath);
+  const now = Date.now();
+  if (!force) {
+    const cached = probeCache.get(resolved);
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.result };
+    }
+    const existing = inFlightProbes.get(resolved);
+    if (existing) {
+      return { ...(await existing) };
+    }
+  }
+
+  const run = (async () => {
+    let versionRes = await runProbeCommandAsync(resolved, ["--version"]);
+    if (versionRes.error || versionRes.status !== 0) {
+      const altRes = await runProbeCommandAsync(resolved, ["version"]);
+      if (!altRes.error && altRes.status === 0) {
+        versionRes = altRes;
+      }
+    }
+    let result;
+    if (versionRes.error || versionRes.status !== 0) {
+      result = buildProbeFailure(resolved, versionRes);
+    } else {
+      const helpRes = await runProbeCommandAsync(resolved, ["mcp", "--help"]);
+      result = buildProbeSuccess(resolved, versionRes, helpRes);
+    }
+    probeCache.set(resolved, { expiresAt: Date.now() + PROBE_TTL_MS, result });
+    return result;
+  })();
+
+  inFlightProbes.set(resolved, run);
+  try {
+    return { ...(await run) };
+  } finally {
+    if (inFlightProbes.get(resolved) === run) {
+      inFlightProbes.delete(resolved);
+    }
+  }
 }
 
 function sanitizeChildEnv() {
@@ -195,7 +311,7 @@ function clampInt(value, fallback, min, max) {
 function normalizeDoroSettings(raw = {}) {
   return {
     binPath: typeof raw?.binPath === "string" ? raw.binPath.trim() : "",
-    timeoutMs: clampInt(raw?.timeoutMs, 120_000, 1_000, 3_600_000),
+    timeoutMs: clampInt(raw?.timeoutMs, 120_000, MIN_RUN_CODE_TIMEOUT_MS, MAX_RUN_CODE_TIMEOUT_MS),
     maxResultBytes: clampInt(raw?.maxResultBytes, 65_536, 1_024, 10 * 1024 * 1024),
     idleTtlMs: clampInt(raw?.idleTtlMs, 1_800_000, 0, 24 * 3_600_000),
     modulesDir: typeof raw?.modulesDir === "string" ? raw.modulesDir.trim() : ""
@@ -289,14 +405,18 @@ export function createDoroRunner({
     return out;
   }
 
-  async function closeWorker(worker) {
+  async function closeWorker(worker, { reason = "", silent = false } = {}) {
     if (!worker || worker.closingPromise) {
       return worker?.closingPromise;
     }
+    const wasReady = worker.ready;
     worker.closed = true;
     worker.ready = false;
     if (workers.get(worker.project) === worker) {
       workers.delete(worker.project);
+    }
+    if (!silent && !shuttingDown && wasReady) {
+      onLog("Doro 窗口退出", `${worker.project}${reason ? ` (${reason})` : ""}`);
     }
     worker.closingPromise = (async () => {
       try {
@@ -345,8 +465,9 @@ export function createDoroRunner({
       modulesDir
     });
     const configHash = crypto.createHash("sha256").update(hashPayload, "utf8").digest("hex").slice(0, 16);
+    const instanceId = crypto.randomBytes(6).toString("hex");
     const safeProjectId = String(projectCfg.id || "project").replace(/[^a-zA-Z0-9_-]/g, "_");
-    const configPath = path.join(configDir, `${safeProjectId}-${configHash}.json`);
+    const configPath = path.join(configDir, `${safeProjectId}-${configHash}-${instanceId}.json`);
     const cliArgs = [
       "mcp",
       "--config",
@@ -373,7 +494,8 @@ export function createDoroRunner({
     signal?.throwIfAborted();
 
     const doroSettings = currentDoroSettings();
-    const probeInfo = probeDoro(resolveDoroBinary(doroBin, doroSettings.binPath));
+    const probeInfo = await probeDoroAsync(resolveDoroBinary(doroBin, doroSettings.binPath));
+    signal?.throwIfAborted();
     if (!probeInfo.available) {
       throw new Error(`doro 不可用：${probeInfo.error || "请先安装 doro 或在设置中配置正确路径。"}`);
     }
@@ -387,7 +509,7 @@ export function createDoroRunner({
           return existing;
         }
       } else {
-        await closeWorker(existing);
+        await closeWorker(existing, { silent: true });
       }
     }
 
@@ -431,21 +553,12 @@ export function createDoroRunner({
       });
     }
 
-    const evict = (reason) => {
-      if (worker.closed) return;
-      worker.closed = true;
-      worker.ready = false;
-      if (workers.get(worker.project) === worker) {
-        workers.delete(worker.project);
-      }
-      safeUnlink(worker.configPath);
-      if (!shuttingDown) {
-        onLog("Doro 窗口退出", `${worker.project}${reason ? ` (${reason})` : ""}`);
-      }
+    transport.onclose = () => {
+      void closeWorker(worker, { reason: "closed" });
     };
-
-    transport.onclose = () => evict("closed");
-    transport.onerror = (err) => evict(err?.message || "transport error");
+    transport.onerror = (err) => {
+      void closeWorker(worker, { reason: err?.message || "transport error" });
+    };
 
     worker.startupPromise = (async () => {
       try {
@@ -455,7 +568,7 @@ export function createDoroRunner({
         onLog("Doro 窗口就绪", `${worker.project} (pid=${worker.pid ?? "?"}, ${worker.dialect})`);
         return worker;
       } catch (err) {
-        await closeWorker(worker);
+        await closeWorker(worker, { silent: true });
         const detail = stderrTail.trim() ? ` | stderr: ${stderrTail.trim().slice(-300)}` : "";
         throw new Error(`启动 doro 失败 (${projectCfg.id}): ${err.message}${detail}`);
       }
@@ -488,17 +601,22 @@ export function createDoroRunner({
       toolArgs.session = args.session.trim();
     }
 
-    const rawTimeout = args.timeout_ms !== undefined ? args.timeout_ms : args.timeoutMs;
     const doroSettings = currentDoroSettings();
-    let effectiveTimeoutMs = doroSettings.timeoutMs;
+    const defaultTimeoutMs = Math.min(doroSettings.timeoutMs, MAX_RUN_CODE_TIMEOUT_MS);
+    const rawTimeout = args.timeout_ms !== undefined ? args.timeout_ms : args.timeoutMs;
+    let effectiveTimeoutMs = defaultTimeoutMs;
     if (rawTimeout !== undefined) {
       const parsedTimeout = Number(rawTimeout);
-      if (!Number.isInteger(parsedTimeout) || parsedTimeout < 0) {
+      if (!Number.isFinite(parsedTimeout) || !Number.isInteger(parsedTimeout) || parsedTimeout < 0) {
         throw new Error("timeout_ms must be a non-negative integer.");
       }
-      toolArgs.timeout_ms = parsedTimeout;
-      effectiveTimeoutMs = parsedTimeout > 0 ? parsedTimeout : Math.max(doroSettings.timeoutMs, 600_000);
+      if (parsedTimeout === 0) {
+        effectiveTimeoutMs = defaultTimeoutMs;
+      } else {
+        effectiveTimeoutMs = Math.max(MIN_RUN_CODE_TIMEOUT_MS, Math.min(parsedTimeout, MAX_RUN_CODE_TIMEOUT_MS));
+      }
     }
+    toolArgs.timeout_ms = effectiveTimeoutMs;
 
     const worker = await ensureWorker(projectCfg, signal);
     const requestTimeoutMs = Math.max(effectiveTimeoutMs + 15_000, 30_000);
@@ -511,7 +629,7 @@ export function createDoroRunner({
       );
     } catch (err) {
       if (!signal?.aborted && (worker.closed || /closed|eof|broken pipe|not connected/i.test(err?.message || ""))) {
-        await closeWorker(worker);
+        await closeWorker(worker, { reason: err?.message || "disconnected" });
       }
       throw err;
     }
@@ -528,6 +646,14 @@ export function createDoroRunner({
     };
   }
 
+  async function getStatusAsync({ forceProbe = false } = {}) {
+    const probe = await probeDoroAsync(currentBinPath(), { force: forceProbe });
+    return {
+      probe,
+      workers: listWorkers()
+    };
+  }
+
   async function reset(projectId = "") {
     const target = String(projectId || "").trim();
     if (target) {
@@ -535,12 +661,12 @@ export function createDoroRunner({
       if (!worker) {
         return { resetCount: 0, workers: listWorkers() };
       }
-      await closeWorker(worker);
+      await closeWorker(worker, { silent: true });
       onLog("Doro 窗口重置", target);
       return { resetCount: 1, workers: listWorkers() };
     }
     const all = Array.from(workers.values());
-    await Promise.all(all.map((w) => closeWorker(w)));
+    await Promise.all(all.map((w) => closeWorker(w, { silent: true })));
     if (all.length > 0) {
       onLog("Doro 窗口重置", `已释放全部 ${all.length} 个窗口`);
     }
@@ -550,7 +676,7 @@ export function createDoroRunner({
   async function shutdown() {
     shuttingDown = true;
     const all = Array.from(workers.values());
-    await Promise.all(all.map((w) => closeWorker(w)));
+    await Promise.all(all.map((w) => closeWorker(w, { silent: true })));
     workers.clear();
     try {
       fs.rmSync(configDir, { recursive: true, force: true });
@@ -562,6 +688,7 @@ export function createDoroRunner({
   return {
     runCode,
     getStatus,
+    getStatusAsync,
     reset,
     shutdown
   };
