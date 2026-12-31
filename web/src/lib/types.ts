@@ -1,69 +1,42 @@
-export interface SdkFunction {
-  signature?: string;
-  description?: string;
+export interface DoroProbe {
+  available: boolean;
+  bin: string;
+  version: string;
+  dialect: "cap" | "preset" | "unknown";
+  error?: string;
 }
 
-export interface SdkInfo {
-  name: string;
-  scope?: string;
-  enabled: boolean;
-  title?: string;
-  category?: string;
-  description?: string;
-  functions?: Record<string, SdkFunction>;
+export interface DoroWorkerInfo {
+  project: string;
+  pid: number | null;
+  dialect: string;
+  startedAt: string;
+  lastUsedAt: string;
+  calls: number;
+  ready: boolean;
+}
+
+export interface DoroStatus {
+  probe: DoroProbe;
+  workers: DoroWorkerInfo[];
+}
+
+export interface DoroSettings {
+  binPath?: string;
+  timeoutMs?: number;
+  maxResultBytes?: number;
+  idleTtlMs?: number;
+  modulesDir?: string;
 }
 
 export interface ProjectInfo {
   project: string;
   root?: string;
-  mode?: string;
+  mode: "readonly" | "direct";
   needsPermissionReview?: boolean;
+  deny?: string[];
   description?: string;
-  sdks: string[] | "*" | string;
   exists?: boolean;
-}
-
-interface RollbackProgress {
-  retained?: { path: string; location: string }[];
-  processed?: string[];
-  remaining?: string[];
-  recoveryId?: string;
-}
-
-export interface RollbackResult extends RollbackProgress {
-  ok: boolean;
-  error?: string;
-  confirmation?: string;
-  conflicts?: {
-    path: string;
-    expected: string | null;
-    current: string | null;
-    target: string | null;
-  }[];
-}
-
-export interface BackupInfo extends RollbackProgress {
-  status: "pending" | "completed" | "failed" | "legacy" | "corrupt" | "payload_missing";
-  kind: "patch" | "recovery";
-  recoverable?: boolean;
-  project: string;
-  backupId: string;
-  createdAt: string;
-  files?: string[];
-}
-
-export interface BackupPage {
-  ok: true;
-  backups: BackupInfo[];
-  total: number;
-  page: number;
-  pageSize: number;
-  bytes: number;
-  eligible: number;
-  eligibleBytes: number;
-  revision: string;
-  blocked: boolean;
-  blockedReason: "payload" | "manifest" | null;
 }
 
 export interface TunnelStatus {
@@ -103,6 +76,7 @@ export interface Settings {
   mcpPathEnabled?: boolean;
   directEnabled?: boolean;
   advertiseLan?: boolean;
+  doro?: DoroSettings;
   upstream?: { enabled?: boolean; url?: string; token?: string };
   tunnel?: { mode?: string; publicUrl?: string; hasToken?: boolean };
   [key: string]: unknown;
@@ -146,6 +120,9 @@ export interface RemoteStatus {
 export interface EnvItem {
   available: boolean;
   version?: string;
+  bin?: string;
+  dialect?: string;
+  error?: string;
 }
 
 export interface StatusResponse {
@@ -169,11 +146,10 @@ export interface StatusResponse {
   uptimeSec: number;
   settings: Settings;
   projects: ProjectInfo[];
-  sdks: SdkInfo[];
-  backups: BackupInfo[];
+  doro?: DoroStatus;
   tunnel: TunnelStatus;
   tree: TreeStatus;
   logs: LogEntry[];
 }
 
-export type PageId = "overview" | "connect" | "sdks" | "projects" | "tree" | "backups" | "env";
+export type PageId = "overview" | "connect" | "doro" | "projects" | "tree" | "env";

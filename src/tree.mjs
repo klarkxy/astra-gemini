@@ -106,7 +106,6 @@ export function createTreeManager({
     const allProjects = getAggregatedProjects({ includeRoot: false }).map((p) => ({
       project: p.project,
       mode: p.mode,
-      sdks: p.sdks,
       ...(p.needsPermissionReview ? { needsPermissionReview: true } : {}),
       exists: p.exists,
       online: p.online,
@@ -486,9 +485,12 @@ export function createTreeManager({
       const leafProjectName = parts[parts.length - 1];
 
       const hopsRemaining = Math.max(0, parts.length - 2);
+      const rawRunTimeout = Number(args.timeout_ms ?? args.timeoutMs);
       const toolTimeout =
-        toolName === "exec_verify"
-          ? Math.max(1000, Math.min(Number(args.timeoutMs) || 30_000, 120_000))
+        toolName === "run_code"
+          ? (Number.isFinite(rawRunTimeout) && rawRunTimeout > 0
+            ? Math.max(1000, Math.min(rawRunTimeout, 600_000))
+            : Math.max(relayBaseTimeoutMs, 120_000))
           : relayBaseTimeoutMs;
       const callTimeoutMs = toolTimeout + 10_000 + 5_000 * hopsRemaining;
 

@@ -20,7 +20,7 @@ function fixture(t, mode = "installed") {
   return { programRoot, target, env, boot, base };
 }
 
-test("empty source, explicit root, Docker old volume and portable relocation", t => {
+test("empty source, explicit root, Docker old volume and portable relocation", (t) => {
   const { programRoot, target, env, boot, base } = fixture(t, "portable");
   assert.equal(resolveDataRoot({ programRoot, env: {} }), programRoot);
   assert.equal(boot(), path.join(programRoot, "data"));
@@ -41,7 +41,7 @@ test("empty source, explicit root, Docker old volume and portable relocation", t
   }
 });
 
-test("ambiguous sources, occupied destination and future versions never merge", t => {
+test("ambiguous sources, occupied destination and future versions never merge", (t) => {
   const { programRoot, target, env, boot } = fixture(t);
   const portable = path.join(programRoot, "data");
   fs.mkdirSync(portable);
@@ -59,7 +59,7 @@ test("ambiguous sources, occupied destination and future versions never merge", 
   assert.ok(!fs.existsSync(env.ASTRA_BRIDGE_ROOT));
 });
 
-test("corrupt identity survives migration and direct loading", t => {
+test("corrupt identity survives migration and direct loading", (t) => {
   const { programRoot, target, boot } = fixture(t);
   const file = path.join(programRoot, "identity.json");
   fs.writeFileSync(file, "{}");
@@ -69,11 +69,11 @@ test("corrupt identity survives migration and direct loading", t => {
   assert.ok(!fs.existsSync(target));
 });
 
-test("active service blocks copying", async t => {
+test("active service blocks copying", async (t) => {
   const { programRoot, target, env, boot } = fixture(t);
   fs.writeFileSync(path.join(programRoot, "projects.json"), "{}");
   const server = net.createServer();
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   env.PORT = String(server.address().port);
   assert.throws(boot, /停止旧服务/);
@@ -81,20 +81,19 @@ test("active service blocks copying", async t => {
 });
 
 for (const failure of ["corrupt copy", "interrupted rename"]) {
-  test(failure + ": keep original, verify backup and retry exactly once", t => {
+  test(failure + ": keep original, verify backup and retry exactly once", (t) => {
     const { programRoot, target, boot } = fixture(t);
     const token = path.join(programRoot, "token.txt");
     fs.writeFileSync(token, "original");
-    const global = path.join(programRoot, "sdks/global");
-    fs.mkdirSync(global, { recursive: true });
-    fs.copyFileSync("sdks/global/git.mjs", path.join(global, "git.mjs"));
-    fs.writeFileSync(path.join(global, "custom.mjs"), "export default 1");
+    fs.writeFileSync(path.join(programRoot, "projects.json"), JSON.stringify({ demo: { root: programRoot, mode: "readonly" } }));
     fs.mkdirSync(target, { recursive: true });
     const { copyFileSync, renameSync } = fs;
     if (failure === "corrupt copy") {
       t.mock.method(fs, "copyFileSync", (src, dst, flags) => {
         copyFileSync(src, dst, flags);
-        if (dst.startsWith(target + ".stage-")) fs.writeFileSync(dst, "changed");
+        if (dst.startsWith(target + ".stage-") && path.basename(dst) === "token.txt") {
+          fs.writeFileSync(dst, "changed");
+        }
       });
     } else {
       t.mock.method(fs, "renameSync", (src, dst) => {
@@ -106,12 +105,12 @@ for (const failure of ["corrupt copy", "interrupted rename"]) {
     t.mock.restoreAll();
     assert.equal(fs.readFileSync(token, "utf8"), "original");
     assert.ok(!fs.existsSync(path.join(target, "token.txt")));
-    const backups = () => fs.readdirSync(path.dirname(target)).filter(n => n.includes(".backup-"));
+    const backups = () => fs.readdirSync(path.dirname(target)).filter((n) => n.includes(".backup-"));
     assert.equal(backups().length, 1);
     assert.equal(fs.readFileSync(path.join(path.dirname(target), backups()[0], "token.txt"), "utf8"), "original");
     assert.equal(boot(), target);
-    assert.ok(!fs.existsSync(path.join(target, "sdks/global/git.mjs")));
-    assert.ok(fs.existsSync(path.join(target, "sdks/global/custom.mjs")));
+    assert.equal(fs.readFileSync(path.join(target, "token.txt"), "utf8"), "original");
+    assert.ok(fs.existsSync(path.join(target, "projects.json")));
     fs.writeFileSync(path.join(target, "token.txt"), "rotated");
     boot();
     assert.equal(fs.readFileSync(path.join(target, "token.txt"), "utf8"), "rotated");
@@ -123,7 +122,7 @@ for (const failure of ["corrupt copy", "interrupted rename"]) {
   });
 }
 
-test("a read-only legacy install stays untouched and missing migrated identity blocks restart", t => {
+test("a read-only legacy install stays untouched and missing migrated identity blocks restart", (t) => {
   const { programRoot, target, boot } = fixture(t);
   const address = loadIdentity(programRoot).address;
   const file = path.join(programRoot, "identity.json");
@@ -141,14 +140,14 @@ test("a read-only legacy install stays untouched and missing migrated identity b
   }
 });
 
-test("explicit migration into an already migrated root refuses B and keeps A", t => {
+test("explicit migration into an already migrated root refuses B and keeps A", (t) => {
   const { programRoot, base, env, boot, target } = fixture(t);
   const other = path.join(base, "B");
   const first = loadIdentity(programRoot).address;
   const second = loadIdentity(other).address;
   env.ASTRA_MIGRATE_FROM = programRoot;
   boot();
-  const snapshot = () => fs.readdirSync(target).map(name => [name, fs.readFileSync(path.join(target, name))]);
+  const snapshot = () => fs.readdirSync(target).map((name) => [name, fs.readFileSync(path.join(target, name))]);
   const before = snapshot();
   env.ASTRA_MIGRATE_FROM = other;
   assert.throws(boot, /目标非空/);
@@ -158,33 +157,38 @@ test("explicit migration into an already migrated root refuses B and keeps A", t
   assert.equal(loadIdentity(boot()).address, first);
 });
 
-test("startup uses the external project config and leaves a broken unused default untouched", async t => {
+test("startup uses the external project config and leaves a broken unused default untouched", async (t) => {
   const { programRoot, base } = fixture(t);
   const unused = path.join(programRoot, "projects.json");
   const external = path.join(base, "external.json");
-  const config = JSON.stringify({ selected: { root: base, mode: "readonly", sdks: [] } });
+  const config = JSON.stringify({ selected: { root: base, mode: "readonly" } });
   fs.writeFileSync(unused, "{");
   fs.writeFileSync(external, config);
   for (const attempt of [1, 2]) {
     const server = createBridgeServer({ bridgeRoot: programRoot, projectsConfigPath: external, authMode: "none" });
     try {
-      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
       const response = await fetch(`http://127.0.0.1:${server.address().port}/api/status`);
       assert.equal(response.status, 200);
       assert.match(JSON.stringify((await response.json()).projects), /selected/);
       assert.equal(fs.readFileSync(unused, "utf8"), "{", "unused default on boot " + attempt);
       assert.equal(fs.readFileSync(external, "utf8"), config);
-    } finally { server.close(); }
+    } finally {
+      server.close();
+    }
   }
 });
 
-test("startup rejects a broken active project config and migration still validates the source", t => {
+test("startup rejects a broken active project config and migration still validates the source", (t) => {
   const { programRoot, base, env, boot, target } = fixture(t);
   const external = path.join(base, "external.json");
   const file = path.join(programRoot, "projects.json");
   fs.writeFileSync(file, "{}");
   fs.writeFileSync(external, "{");
-  assert.throws(() => createBridgeServer({ bridgeRoot: programRoot, projectsConfigPath: external, authMode: "none" }).close(), /项目配置|external.json/);
+  assert.throws(
+    () => createBridgeServer({ bridgeRoot: programRoot, projectsConfigPath: external, authMode: "none" }).close(),
+    /项目配置|external.json/
+  );
   assert.equal(fs.readFileSync(external, "utf8"), "{");
   fs.writeFileSync(external, "{}");
   fs.writeFileSync(file, "{");
@@ -193,10 +197,10 @@ test("startup rejects a broken active project config and migration still validat
   assert.ok(!fs.existsSync(target));
 });
 
-test("re-migration requires the recorded identity before backup and preserves it after recovery", t => {
+test("re-migration requires the recorded identity before backup and preserves it after recovery", (t) => {
   const { programRoot, base, boot } = fixture(t);
   const address = loadIdentity(programRoot).address;
-  const projects = JSON.stringify({ demo: { root: base, mode: "readonly", sdks: [] } });
+  const projects = JSON.stringify({ demo: { root: base, mode: "readonly" } });
   fs.writeFileSync(path.join(programRoot, "projects.json"), projects);
   const a = boot();
   const b = path.join(base, "B");
@@ -217,34 +221,48 @@ test("re-migration requires the recorded identity before backup and preserves it
   assert.equal(JSON.parse(fs.readFileSync(path.join(b, ".astra-data.json"), "utf8")).migration.identity, true);
 });
 
-test("an interrupted backup is never published, retry produces a restorable backup", t => {
+test("an interrupted backup is never published, retry produces a restorable backup", (t) => {
   const { programRoot, target, base, boot, env } = fixture(t);
   const address = loadIdentity(programRoot).address;
   fs.writeFileSync(path.join(programRoot, "projects.json"), "{}");
-  const snapshot = dir => fs.readdirSync(dir).sort().map(name => [name, fs.readFileSync(path.join(dir, name))]);
+  const snapshot = (dir) => fs.readdirSync(dir).sort().map((name) => [name, fs.readFileSync(path.join(dir, name))]);
   const original = snapshot(programRoot);
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
     import fs from "node:fs";
     import { prepareDataRoot } from "./src/data-root.mjs";
     const copy = fs.copyFileSync;
     fs.copyFileSync = (...args) => { copy(...args); process.exit(73); };
     prepareDataRoot(JSON.parse(fs.readFileSync(0, "utf8")));
-  `], { input: JSON.stringify({ programRoot, env }) });
+  `
+    ],
+    { input: JSON.stringify({ programRoot, env }) }
+  );
   assert.equal(child.status, 73);
   assert.deepEqual(snapshot(programRoot), original);
   assert.ok(!fs.existsSync(target));
   const parent = path.dirname(target);
   const entries = () => fs.readdirSync(parent);
-  assert.ok(!entries().some(name => name.includes(".backup-")));
-  const unfinished = entries().find(name => name.includes(".incomplete-"));
+  assert.ok(!entries().some((name) => name.includes(".backup-")));
+  const unfinished = entries().find((name) => name.includes(".incomplete-"));
   assert.ok(unfinished);
-  const restore = source => prepareDataRoot({ env: { PORT: "0", ASTRA_MIGRATE_FROM: source,
-    ASTRA_BRIDGE_ROOT: path.join(base, "restored") } });
+  const restore = (source) =>
+    prepareDataRoot({
+      env: {
+        PORT: "0",
+        ASTRA_MIGRATE_FROM: source,
+        ASTRA_BRIDGE_ROOT: path.join(base, "restored")
+      }
+    });
   assert.throws(() => restore(path.join(parent, unfinished)), /未完成/);
   assert.throws(() => prepareDataRoot({ root: path.join(parent, unfinished) }), /未完成/);
   assert.equal(boot(), target);
   const { migration } = JSON.parse(fs.readFileSync(path.join(target, ".astra-data.json"), "utf8"));
-  assert.deepEqual(entries().filter(name => name.includes(".backup-")), [migration.backup]);
+  assert.deepEqual(entries().filter((name) => name.includes(".backup-")), [migration.backup]);
   const backup = path.join(parent, migration.backup);
   assert.deepEqual(snapshot(backup), original);
   const restored = restore(backup);
@@ -253,12 +271,17 @@ test("an interrupted backup is never published, retry produces a restorable back
   assert.deepEqual(snapshot(programRoot), original);
 });
 
-test("hard interruption before target publication leaves an unusable stage and a restorable backup", t => {
+test("hard interruption before target publication leaves an unusable stage and a restorable backup", (t) => {
   const { programRoot, target, env } = fixture(t);
   const address = loadIdentity(programRoot).address;
-  const projects = JSON.stringify({ demo: { root: programRoot, mode: "readonly", sdks: [] } });
+  const projects = JSON.stringify({ demo: { root: programRoot, mode: "readonly" } });
   fs.writeFileSync(path.join(programRoot, "projects.json"), projects);
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
     import fs from "node:fs";
     import { prepareDataRoot } from "./src/data-root.mjs";
     const { programRoot, target, env } = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -268,15 +291,19 @@ test("hard interruption before target publication leaves an unusable stage and a
       rename(from, to);
     };
     prepareDataRoot({ programRoot, env });
-  `], { input: JSON.stringify({ programRoot, target, env }) });
+  `
+    ],
+    { input: JSON.stringify({ programRoot, target, env }) }
+  );
   assert.equal(child.status, 74);
   assert.ok(!fs.existsSync(target));
   const parent = path.dirname(target);
   const entries = fs.readdirSync(parent);
-  const stage = path.join(parent, entries.find(name => name.includes(".stage-")));
+  const stage = path.join(parent, entries.find((name) => name.includes(".stage-")));
   const { migration } = JSON.parse(fs.readFileSync(path.join(stage, ".astra-data.json"), "utf8"));
-  assert.deepEqual(entries.filter(name => name.includes(".backup-")), [migration.backup]);
-  const restore = source => prepareDataRoot({ env: { PORT: "0", ASTRA_MIGRATE_FROM: source, ASTRA_BRIDGE_ROOT: target } });
+  assert.deepEqual(entries.filter((name) => name.includes(".backup-")), [migration.backup]);
+  const restore = (source) =>
+    prepareDataRoot({ env: { PORT: "0", ASTRA_MIGRATE_FROM: source, ASTRA_BRIDGE_ROOT: target } });
   assert.throws(() => prepareDataRoot({ root: stage }), /未完成/);
   assert.throws(() => restore(stage), /未完成/);
   assert.deepEqual(fs.readdirSync(parent), entries);

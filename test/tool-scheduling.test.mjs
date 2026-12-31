@@ -6,6 +6,7 @@ import path from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { createBridgeServer } from "../src/server.mjs";
 import { createToolQueue } from "../src/tool-queue.mjs";
+import { createFakeDoroBin } from "./helpers/fake-doro.mjs";
 
 test("cancel queued jobs without releasing active work or blocking later reads", async () => {
   const schedule = createToolQueue();
@@ -26,7 +27,10 @@ test("a waiting writer blocks later readers even with free slots", async () => {
   const gate = Promise.withResolvers();
   const order = [];
   const read = schedule(true, () => gate.promise);
-  const write = schedule(false, () => { order.push("write"); throw new Error("failed"); });
+  const write = schedule(false, () => {
+    order.push("write");
+    throw new Error("failed");
+  });
   const next = schedule(true, () => order.push("read"));
   assert.deepEqual(order, []);
   gate.resolve();
@@ -34,184 +38,193 @@ test("a waiting writer blocks later readers even with free slots", async () => {
   assert.deepEqual(order, ["write", "read"]);
 });
 
-test("built-in lazy SDK declarations match callable methods", async () => {
-  const dir = new URL("../sdks/global/", import.meta.url);
-  for (const file of fs.readdirSync(dir).filter(name => name.endsWith(".mjs"))) {
-    const { meta, createSdk } = await import(new URL(file, dir));
-    const instance = createSdk({ bridgeRoot: process.cwd(), project: { id: "demo", root: process.cwd() } });
-    assert.deepEqual(Object.keys(meta.functions).sort(), Object.keys(instance).filter(k => typeof instance[k] === "function").sort(), file);
-  }
-});
-
-test("built-in query metadata limits reads to four and gives queued writes priority", async () => {
-  const queries = {
-    git: ["status", "diff", "show", "blame", "log", "branches"],
-    npm: ["listScripts"], pnpm: ["listScripts", "listWorkspaces"],
-    cargo: ["info"], go: ["info"], python: ["info"],
-    http: ["probePort"], worktree: ["list"]
-  };
+test("tool queue enforces four concurrent readers and FIFO writers", async () => {
   const schedule = createToolQueue();
   const started = [];
-  const reads = [], writes = [];
-  for (const [name, methods] of Object.entries(queries)) {
-    const { meta } = await import(`../sdks/global/${name}.mjs`);
-    for (const method of methods) assert.ok(meta.functions[method], `${name}.${method}`);
-    for (const [method, spec] of Object.entries(meta.functions)) {
-      const id = `${name}.${method}`;
-      if (!methods.includes(method)) assert.notEqual(spec.readOnly, true, id);
-      const gate = Promise.withResolvers();
-      const job = { id, release: gate.resolve, start: () => schedule(spec.readOnly === true, () => {
-        started.push(id);
-        return gate.promise;
-      }) };
-      (methods.includes(method) ? reads : writes).push(job);
-    }
-  }
-  const pending = reads.map(job => job.start());
-  const ids = jobs => jobs.map(job => job.id);
+  const mkJob = (id, readOnly) => {
+    const gate = Promise.withResolvers();
+    return {
+      id,
+      release: gate.resolve,
+      start: () =>
+        schedule(readOnly, () => {
+          started.push(id);
+          return gate.promise;
+        })
+    };
+  };
+  const reads = [1, 2, 3, 4, 5, 6].map((n) => mkJob(`r${n}`, true));
+  const writes = [1, 2].map((n) => mkJob(`w${n}`, false));
+  const pendingReads = reads.map((job) => job.start());
+  const ids = (jobs) => jobs.map((job) => job.id);
+
   assert.deepEqual(started, ids(reads.slice(0, 4)));
   for (let i = 0; i < reads.length - 4; i++) {
     reads[i].release();
-    await pending[i];
+    await pendingReads[i];
     await nextTurn();
     assert.deepEqual(started, ids(reads.slice(0, i + 5)));
   }
-  const writers = writes.map(job => job.start());
-  const late = reads[0].start();
+
+  const pendingWrites = writes.map((job) => job.start());
+  const lateRead = mkJob("rLate", true);
+  const pendingLate = lateRead.start();
+
   for (let i = reads.length - 4; i < reads.length; i++) {
     assert.deepEqual(started, ids(reads));
     reads[i].release();
-    await pending[i];
+    await pendingReads[i];
     await nextTurn();
   }
+
   for (const [i, job] of writes.entries()) {
     assert.deepEqual(started, ids([...reads, ...writes.slice(0, i + 1)]));
     job.release();
-    await writers[i];
+    await pendingWrites[i];
     await nextTurn();
   }
-  await late;
-  assert.deepEqual(started, ids([...reads, ...writes, reads[0]]));
+
+  assert.deepEqual(started, ids([...reads, ...writes, lateRead]));
+  lateRead.release();
+  await pendingLate;
 });
 
 async function client(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "astra-queue-"));
-  const dir = path.join(root, "sdks", "global");
-  fs.mkdirSync(dir, { recursive: true });
-  const configure = mode => fs.writeFileSync(path.join(root, "projects.json"), JSON.stringify({
-    demo: { root, mode, sdks: ["probe", "unused"] }
-  }));
+  const repo = path.join(root, "repo");
+  const bridgeRoot = path.join(root, "bridge");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(bridgeRoot, { recursive: true });
+  const fakeDoro = createFakeDoroBin(path.join(root, "bin"), { dialect: "cap" });
+  const configure = (mode) =>
+    fs.writeFileSync(path.join(bridgeRoot, "projects.json"), JSON.stringify({ demo: { root: repo, mode } }));
   configure("direct");
-  fs.writeFileSync(path.join(dir, "hidden.mjs"), 'throw Error("not granted");');
-  fs.writeFileSync(path.join(dir, "unused.mjs"),
-    'export const meta = { lazy: true, functions: { fail: {} } }; export function createSdk() { throw Error("unused"); }');
-  fs.writeFileSync(path.join(dir, "probe.mjs"),
-    `import fs from "node:fs";
-    import { setTimeout as delay } from "node:timers/promises";
-    export const meta = { lazy: true, functions: { read: { readOnly: true }, write: {}, events: {} } };
-    export function createSdk() {
-      const events = [];
-      let active = 0, peak = 0;
-      return {
-        async read(id) {
-          events.push("start" + id);
-          peak = Math.max(peak, ++active);
-          await delay(40);
-          active--;
-          events.push("end" + id);
-          return id;
-        },
-        async write(id) {
-          events.push("write" + id);
-          fs.appendFileSync("effects", id);
-          if (id === "slow") await delay(1300);
-          if (id === "hold") while (!fs.existsSync("release")) await delay(10);
-          await delay(20);
-          events.push("done" + id);
-          if (id === "bad") throw Error("expected failure");
-        },
-        events() { return { peak, events }; }
-      };
-    }`);
-  const server = createBridgeServer({ bridgeRoot: root, nodeId: "queue", authMode: "none" });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(async () => {
-    fs.writeFileSync(path.join(root, "release"), "");
-    await new Promise(resolve => server.close(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
+
+  const server = createBridgeServer({
+    bridgeRoot,
+    nodeId: "queue",
+    doroBin: fakeDoro,
+    authMode: "none"
   });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    fs.writeFileSync(path.join(repo, "release"), "");
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+
   let id = 0;
-  async function call(name, script, timeoutMs, signal) {
+  async function call(name, args, signal) {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/mcp`, {
-      method: "POST", signal, headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: name ? "tools/call" : "tools/list",
-        params: name ? { name, arguments: { project: "demo", script, timeoutMs } } : {} })
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: name ? "tools/call" : "tools/list",
+        params: name ? { name, arguments: args } : {}
+      })
     });
     assert.equal(response.status, 200);
     return (await response.json()).result;
   }
-  return { call, root, configure, server, exec: (script, timeout) => call("exec_verify", script, timeout) };
+
+  const writeCode = `
+    fs.appendFileSync(path.join(cwd, "effects"), inputs.id);
+    if (inputs.id === "slow") await delay(1200);
+    if (inputs.id === "hold") {
+      while (!fs.existsSync(path.join(cwd, "release"))) await delay(10);
+    }
+    if (inputs.id === "bad") throw new Error("expected failure");
+    return { id: inputs.id };
+  `;
+
+  return {
+    call,
+    repo,
+    configure,
+    server,
+    runWrite: (tag, timeoutMs, signal) =>
+      call(
+        "run_code",
+        {
+          project: "demo",
+          code: writeCode,
+          inputs: { id: tag },
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {})
+        },
+        signal
+      )
+  };
 }
 
-test("MCP discovery stays fixed and SDK reads respect the four-reader limit and FIFO writes", async t => {
-  const { call, exec } = await client(t);
+test("MCP discovery stays fixed at two tools and run_code serializes writes while errors stay isolated", async (t) => {
+  const { call, runWrite } = await client(t);
   const before = await call();
-  assert.deepEqual(before.tools.map(tool => tool.name), ["list_projects", "pull_snapshot", "apply_patch", "list_sdks", "exec_verify"]);
-  assert.deepEqual((await call("list_sdks")).structuredContent.sdks.map(s => s.name), ["probe", "unused"]);
-  const reply = await exec(`const p = sdk.probe;
-    const batch = await Promise.allSettled([...[1,2,3,4,5].map(p.read), p.write("bad"), p.write("ok"), p.read(6)]);
-    return { ...await p.events(), failure: batch[5].reason.message, last: batch[7].value, hidden: typeof sdk.hidden };`);
-  assert.equal(reply.isError, false, reply.content[0].text);
-  const { peak, events, failure, last, hidden } = reply.structuredContent.result;
-  assert.equal(peak, 4);
-  assert.equal(hidden, "undefined");
-  assert.equal(failure, "expected failure");
-  assert.equal(last, 6);
-  assert.deepEqual(events.slice(-6), ["writebad", "donebad", "writeok", "doneok", "start6", "end6"]);
-  assert.equal((await exec('await sdk.probe.write("bad")')).isError, true);
+  assert.deepEqual(
+    before.tools.map((tool) => tool.name),
+    ["list_projects", "run_code"]
+  );
+  const ok = await runWrite("ok");
+  assert.equal(ok.isError, false, ok.content[0].text);
+  assert.deepEqual(ok.structuredContent.result, { id: "ok" });
+
+  const bad = await runWrite("bad");
+  assert.equal(bad.isError, true);
+  assert.match(bad.content[0].text, /expected failure/);
+
   assert.deepEqual(await call(), before);
 });
 
-test("MCP queued verification honors revoked grants at dispatch", async t => {
-  const { root, exec, configure, call } = await client(t);
-  const first = exec('await sdk.probe.write("hold")');
-  const effects = path.join(root, "effects");
+test("MCP queued run_code honors revoked direct mode at dispatch", async (t) => {
+  const { repo, runWrite, configure, call } = await client(t);
+  const first = runWrite("hold");
+  const effects = path.join(repo, "effects");
   for (let i = 0; i < 500 && !fs.existsSync(effects); i++) await delay(10);
   assert.equal(fs.readFileSync(effects, "utf8"), "hold");
-  const second = exec('await sdk.probe.write("late")');
+  const second = runWrite("late");
   await delay(200);
   configure("readonly");
-  fs.writeFileSync(path.join(root, "release"), "");
+  fs.writeFileSync(path.join(repo, "release"), "");
   assert.equal((await first).isError, false);
-  assert.match((await second).content[0].text, /readonly/);
+  const secondRes = await second;
+  assert.equal(secondRes.isError, true);
+  assert.match(secondRes.content[0].text, /readonly/);
   assert.equal(fs.readFileSync(effects, "utf8"), "hold");
   configure("direct");
-  assert.equal((await call("list_sdks")).isError, false);
+  assert.equal((await call("list_projects", {})).isError, false);
 });
 
-test("closing a queued HTTP call prevents its SDK side effect", async t => {
-  const { root, server, exec, call } = await client(t);
-  const first = exec('await sdk.probe.write("hold")');
-  const effects = path.join(root, "effects");
+test("closing a queued HTTP call prevents its run_code side effect", async (t) => {
+  const { repo, server, runWrite } = await client(t);
+  const first = runWrite("hold");
+  const effects = path.join(repo, "effects");
   for (let i = 0; i < 500 && !fs.existsSync(effects); i++) await delay(10);
   assert.equal(fs.readFileSync(effects, "utf8"), "hold");
   const controller = new AbortController();
-  const closed = new Promise(resolve => server.once("request", (req, res) => {
-    res.once("close", resolve);
-    req.once("end", () => setImmediate(() => controller.abort()));
-  }));
-  await assert.rejects(call("exec_verify", 'await sdk.probe.write("late")', 3000, controller.signal), { name: "AbortError" });
+  const closed = new Promise((resolve) =>
+    server.once("request", (req, res) => {
+      res.once("close", resolve);
+      req.once("end", () => setImmediate(() => controller.abort()));
+    })
+  );
+  await assert.rejects(runWrite("late", 3000, controller.signal), { name: "AbortError" });
   await closed;
-  fs.writeFileSync(path.join(root, "release"), "");
+  fs.writeFileSync(path.join(repo, "release"), "");
   assert.equal((await first).isError, false);
-  assert.equal((await exec('await sdk.probe.write("next")')).isError, false);
+  assert.equal((await runWrite("next")).isError, false);
   assert.equal(fs.readFileSync(effects, "utf8"), "holdnext");
 });
 
-test("sandbox timeout drops pending writes", async t => {
-  const { root, exec } = await client(t);
-  const reply = await exec('await Promise.all([sdk.probe.write("slow"), sdk.probe.write("late")])', 1000);
+test("run_code timeout returns timedOut error without corrupting subsequent calls", async (t) => {
+  const { repo, runWrite } = await client(t);
+  const reply = await runWrite("slow", 250);
+  assert.equal(reply.isError, true);
   assert.equal(reply.structuredContent.timedOut, true);
-  assert.match(reply.structuredContent.error, /1000ms/);
-  assert.equal(fs.readFileSync(path.join(root, "effects"), "utf8"), "slow");
+  assert.match(reply.structuredContent.error, /250ms/);
+  assert.equal(fs.readFileSync(path.join(repo, "effects"), "utf8"), "slow");
+  const after = await runWrite("after");
+  assert.equal(after.isError, false);
+  assert.equal(fs.readFileSync(path.join(repo, "effects"), "utf8"), "slowafter");
 });

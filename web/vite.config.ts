@@ -19,8 +19,20 @@ const adminProxy = {
   }
 };
 
+const normalizeHtmlLf = {
+  name: "normalize-html-lf",
+  enforce: "post" as const,
+  generateBundle(_options: unknown, bundle: Record<string, { type: string; source?: string | Uint8Array }>) {
+    for (const [fileName, output] of Object.entries(bundle)) {
+      if (fileName.endsWith(".html") && output.type === "asset" && typeof output.source === "string") {
+        output.source = output.source.replace(/\r+\n|\r/g, "\n");
+      }
+    }
+  }
+};
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), viteSingleFile()],
+  plugins: [react(), tailwindcss(), viteSingleFile(), normalizeHtmlLf],
   resolve: {
     alias: { "@": path.resolve(__dirname, "src") }
   },

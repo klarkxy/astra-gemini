@@ -1,4 +1,5 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
+import { probeDoro, resolveDoroBinary } from "./doro-runner.mjs";
 
 const CONFIG_CHANGED = "隧道配置已更新，请重试启动。";
 const QUIC_FAILURE_RE = /failed to dial (?:a )?quic|quic:\s*timeout|no recent network activity|udp.*blocked/i;
@@ -16,9 +17,10 @@ function probe(cmd, args = ["--version"]) {
   return { available: true, version: text };
 }
 
-export function checkEnvironment() {
+export function checkEnvironment({ doroBin = "" } = {}) {
   return {
     node: { available: true, version: process.version },
+    doro: probeDoro(resolveDoroBinary(doroBin)),
     git: probe("git"),
     pnpm: probe("pnpm"),
     npm: probe("npm"),

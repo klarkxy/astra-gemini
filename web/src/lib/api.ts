@@ -1,9 +1,8 @@
 import type {
-  BackupInfo,
-  BackupPage,
+  DoroProbe,
+  DoroWorkerInfo,
   EnvItem,
   RemoteStatus,
-  RollbackResult,
   StatusResponse
 } from "./types";
 
@@ -85,22 +84,36 @@ async function req<T>(method: string, url: string, body?: unknown, signal?: Abor
 
 export interface ProjectUpdate {
   intent: "create" | "update";
-  expectedPermissions?: { mode: string; sdks: string[] | string };
+  expectedPermissions?: { mode: string };
   project: string;
   root?: string;
-  mode?: string;
+  mode?: "readonly" | "direct";
   description?: string;
-  sdks?: "*" | string[];
   deny?: string[];
-  allowedScripts?: string[] | null;
+}
+
+export interface DoroStatusResponse {
+  ok: boolean;
+  error?: string;
+  probe?: DoroProbe;
+  workers?: DoroWorkerInfo[];
+}
+
+export interface DoroResetResponse {
+  ok: boolean;
+  error?: string;
+  resetCount?: number;
+  workers?: DoroWorkerInfo[];
 }
 
 export const api = {
   status: () => req<StatusResponse>("GET", "/api/status", undefined, AbortSignal.timeout(10000)),
   env: () => req<{ ok: boolean; env: Record<string, EnvItem> }>("GET", "/api/env"),
   remote: () => req<RemoteStatus>("GET", "/api/remote", undefined, AbortSignal.timeout(10000)),
-  toggleSdk: (name: string, enabled: boolean) =>
-    req<ApiResult>("POST", "/api/sdks/toggle", { name, enabled }),
+  doroStatus: () => req<DoroStatusResponse>("GET", "/api/doro/status"),
+  probeDoro: () => req<DoroStatusResponse>("POST", "/api/doro/probe"),
+  resetDoro: (project?: string) =>
+    req<DoroResetResponse>("POST", "/api/doro/reset", project ? { project } : {}),
   saveProject: (body: ProjectUpdate) => req<ApiResult>("POST", "/api/projects", body),
   removeProject: (id: string) =>
     req<ApiResult>("DELETE", `/api/projects/${encodeURIComponent(id)}`),
@@ -108,14 +121,6 @@ export const api = {
     req<ApiResult>("POST", "/api/tree/upstream", body),
   removeChild: (nodeId: string) =>
     req<ApiResult>("DELETE", `/api/tree/children/${encodeURIComponent(nodeId)}`),
-  backups: (page: number, signal: AbortSignal, reserve = false) =>
-    req<BackupPage | { ok: false; error: string }>("GET", `/api/backups?page=${page}${reserve ? "&reserve=1" : ""}`, undefined, signal),
-  cleanupBackups: (revision: string, reserve?: boolean) =>
-    req<{ ok: true; removed: number } | { ok: false; error: string }>("POST", "/api/backups/cleanup", { revision, reserve }),
-  recovery: (project: string, backupId: string) =>
-    req<{ ok: boolean; point?: BackupInfo; error?: string }>("POST", "/api/backups/recovery", { project, backupId }),
-  rollback: (project: string, backupId: string, confirmation?: string) =>
-    req<RollbackResult>("POST", "/api/backups/rollback", { project, backupId, confirmation }),
   tunnelStart: () => req<ApiResult>("POST", "/api/tunnel/start"),
   tunnelStop: () => req<ApiResult>("POST", "/api/tunnel/stop"),
   saveTunnelConfig: (body: { mode: string; publicUrl: string; token?: string }) =>

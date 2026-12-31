@@ -12,19 +12,17 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { ConnectPage } from "@/pages/ConnectPage";
-import { SdksPage } from "@/pages/SdksPage";
+import { DoroPage } from "@/pages/DoroPage";
 import { ProjectsPage } from "@/pages/ProjectsPage";
 import { TreePage } from "@/pages/TreePage";
-import { BackupsPage } from "@/pages/BackupsPage";
 import { EnvPage } from "@/pages/EnvPage";
 
 const NAV: { id: PageId; label: string }[] = [
   { id: "overview", label: "概览" },
   { id: "connect", label: "接入客户端" },
-  { id: "sdks", label: "SDK 能力" },
+  { id: "doro", label: "Doro 引擎" },
   { id: "projects", label: "本地项目" },
   { id: "tree", label: "星图组网" },
-  { id: "backups", label: "备份回滚" },
   { id: "env", label: "自检与日志" }
 ];
 
@@ -92,10 +90,9 @@ function Shell({ page, go }: { page: PageId; go: (p: PageId) => void }) {
   const pages: Record<PageId, ReactNode> = {
     overview: <OverviewPage go={go} />,
     connect: <ConnectPage />,
-    sdks: <SdksPage />,
+    doro: <DoroPage />,
     projects: <ProjectsPage />,
     tree: <TreePage />,
-    backups: <BackupsPage />,
     env: <EnvPage />
   };
   return (

@@ -24,7 +24,7 @@ const SECRET_ROWS: { kind: SecretKind; label: string; impact: string }[] = [
   {
     kind: "client",
     label: "客户端 Token",
-    impact: "已接入的代码工具会失效，需要更新各客户端的 Bearer Token；Gemini Capability URL 不受影响。"
+    impact: "已接入的代码工具与已签发的 OAuth 令牌都会立即失效，需要重新授权或更新 Bearer Token；免 OAuth 路径密钥不受影响。"
   },
   {
     kind: "join",
@@ -38,8 +38,8 @@ const SECRET_ROWS: { kind: SecretKind; label: string; impact: string }[] = [
   },
   {
     kind: "mcpPath",
-    label: "Gemini 路径密钥",
-    impact: "已保存到 Gemini 的免 OAuth URL 会立即失效，需要在 Connected Apps 中更新地址；/mcp Bearer 直连不受影响。"
+    label: "免 OAuth 路径密钥",
+    impact: "已保存的免 OAuth 私密 URL 会立即失效，需要在客户端中更新地址；标准 /mcp 的 OAuth 2.1 与 Bearer 直连不受影响。"
   }
 ];
 
@@ -51,7 +51,7 @@ function GeminiAddress({ url }: { url: string }) {
       onToggle={() => setVisible((v) => !v)}
       value={url}
       emptyText=""
-      copyMessage="已复制 Gemini 免 OAuth MCP 地址"
+      copyMessage="已复制免 OAuth MCP 私密地址"
     />
   );
 }
@@ -64,7 +64,7 @@ export function ConnectPage() {
   if (!status) {
     return (
       <>
-        <PageHead title="接入客户端" sub="代码工具直连 MCP；Gemini App 通过免 OAuth 密钥路径接入。" />
+        <PageHead title="接入客户端" sub="标准 /mcp 原生支持 OAuth 2.1 与 Bearer Token 直连，同时保留免 OAuth 私密路径。" />
         <SkeletonRows />
       </>
     );
@@ -113,14 +113,18 @@ export function ConnectPage() {
 
   return (
     <>
-      <PageHead title="接入客户端" sub="代码工具直连 MCP；Gemini App 通过免 OAuth 密钥路径接入。" />
-      <Block title="直连 MCP（代码工具）">
+      <PageHead title="接入客户端" sub="标准 /mcp 原生支持 OAuth 2.1 与 Bearer Token 直连，同时保留免 OAuth 私密路径。" />
+
+      <Block
+        title="标准 MCP 入口（OAuth 2.1 / Bearer 直连）"
+        sub="标准 MCP 地址原生支持 OAuth 2.1 发现与授权（Gemini App / Claude 等客户端可直接填写并完成浏览器授权），也支持 Bearer Token 直连。"
+      >
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-x-7 gap-y-4">
-          <FieldRow label="MCP 地址">
+          <FieldRow label="标准 MCP 地址（OAuth 2.1 与 Bearer 共用）">
             <MonoBox title={mcpUrl}>{mcpUrl}</MonoBox>
-            <CopyButton text={mcpUrl} message="已复制 MCP 地址" />
+            <CopyButton text={mcpUrl} message="已复制标准 MCP 地址" />
           </FieldRow>
-          <FieldRow label="客户端 Token">
+          <FieldRow label="客户端 Token（OAuth 授权与 Bearer 凭据）">
             <MaskedValue
               visible={showToken}
               onToggle={() => setShowToken((v) => !v)}
@@ -131,9 +135,14 @@ export function ConnectPage() {
           </FieldRow>
         </div>
         <p className="text-muted-foreground mt-4 text-[13px]">
-          请求头 <code className="font-mono">Authorization: Bearer {TOKEN_PH}</code>
+          OAuth 2.1 客户端直接填写上方 MCP 地址，在授权页输入客户端 Token 即可完成接入；Bearer 直连使用请求头{" "}
+          <code className="font-mono">Authorization: Bearer {TOKEN_PH}</code>。
         </p>
-        <div className="mt-3 space-y-4">
+        <p className="text-muted-foreground mt-2 text-xs">
+          暴露工具：<code className="font-mono">list_projects</code>（列出可用项目与权限模式）与{" "}
+          <code className="font-mono">run_code</code>（在已授权的可读写项目中通过持久化 Doro 窗口执行代码）。
+        </p>
+        <div className="mt-4 space-y-4">
           <FieldRow label="Claude Code">
             <MonoBox title={claudeCmd}>{claudeCmd}</MonoBox>
             <CopyButton text={claudeCmd} message="已复制 Claude Code 命令" />
@@ -156,7 +165,7 @@ export function ConnectPage() {
             const rotatable = Boolean(status.rotatable?.[row.kind]);
             return (
               <div key={row.kind} className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                <strong className="w-24 shrink-0 text-[13px]">{row.label}</strong>
+                <strong className="w-28 shrink-0 text-[13px]">{row.label}</strong>
                 <Button
                   variant="outline"
                   size="sm"
@@ -175,7 +184,10 @@ export function ConnectPage() {
         </div>
       </Block>
 
-      <Block title="Gemini App（免 OAuth 密钥路径）" sub="高熵路径本身就是凭据；Gemini Advanced 留空即可直连，无需 Cloudflare Worker 或 OAuth。">
+      <Block
+        title="免 OAuth 私密路径（兼容备选）"
+        sub="推荐优先使用上方标准 /mcp 的 OAuth 2.1；若客户端不便走 OAuth 流程，也可启用高熵私密路径免鉴权接入。"
+      >
         <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
           <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
             <Switch disabled={updatingGemini} checked={mcpPathEnabled} onCheckedChange={(v) => void saveMcpPathEnabled(v)} />
@@ -187,11 +199,11 @@ export function ConnectPage() {
         </div>
         {geminiMcpUrl ? (
           <>
-            <FieldRow label="在 Gemini「Settings → Connected Apps → Add custom app」填写">
+            <FieldRow label="免 OAuth MCP 地址（Connected Apps / 自定义 MCP 留空 Advanced）">
               <GeminiAddress key={geminiMcpUrl} url={geminiMcpUrl} />
             </FieldRow>
             <p className="text-muted-foreground mt-1.5 text-xs">
-              Advanced 留空；完整 URL 就是凭据，不要提交到 issue、日志或公开仓库。
+              完整 URL 本身就是凭据，不要提交到 issue、日志或公开仓库。
             </p>
           </>
         ) : (
@@ -208,9 +220,11 @@ export function ConnectPage() {
             </li>
           ))}
         </ul>
-        <p className="text-muted-foreground mt-2 text-xs">这些阶段只反映当前私密地址的探测和请求，无法确认客户端身份。请在 Gemini 新对话中调用 list_projects 核对结果。</p>
+        <p className="text-muted-foreground mt-2 text-xs">
+          这些阶段只反映当前私密地址的探测和请求，无法确认客户端身份。接入后请在新对话中调用 list_projects 或 run_code 核对结果。
+        </p>
         <ol className="m-0 mt-4 list-decimal space-y-2.5 pl-5 text-[13px]">
-          <li>反向代理需将 /mcp/* 的 GET、HEAD、POST、OPTIONS 转发给 Astra，并在访问日志中隐藏密钥路径。</li>
+          <li>反向代理需将 /mcp、/mcp/*、/oauth/* 与 /.well-known/* 的 GET、HEAD、POST、DELETE、OPTIONS 转发给 Astra，并在访问日志中隐藏私密路径。</li>
           <li>若 Gemini 不显示 Connected Apps，请使用英文界面、美国出口，并开启 Gemini Apps Activity。</li>
         </ol>
       </Block>

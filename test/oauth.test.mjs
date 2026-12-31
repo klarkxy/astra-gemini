@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createOAuthServer } from "../src/oauth.mjs";
+import { createOAuthServer, extractCredentialFromInput } from "../src/oauth.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,7 +13,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 function makeTempBridgeRoot(tmpBase, name) {
   const dir = path.join(tmpBase, name);
-  fs.cpSync(path.join(REPO_ROOT, "sdks"), path.join(dir, "sdks"), { recursive: true });
+  fs.mkdirSync(dir, { recursive: true });
   fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(dir, "src"), "junction");
   fs.writeFileSync(path.join(dir, "projects.json"), "{}", "utf8");
   return dir;
@@ -105,7 +105,16 @@ async function issueAuthCode(base, { clientId, redirectUri, clientToken, state =
   return { code, verifier, challenge, location };
 }
 
-test("OAuth metadata + 401 challenge: /mcp and /mcp/ advertise resource_metadata, all 4 well-known endpoints consistent", async () => {
+test("extractCredentialFromInput extracts secret from raw token, query params, hash fragment, and /mcp/<secret> URLs", () => {
+  assert.equal(extractCredentialFromInput("  plain-token  "), "plain-token");
+  assert.equal(extractCredentialFromInput("https://astra.example.com/mcp?secret-key=tok-q1"), "tok-q1");
+  assert.equal(extractCredentialFromInput("https://astra.example.com/mcp?token=tok-q2"), "tok-q2");
+  assert.equal(extractCredentialFromInput("https://astra.example.com/ui#k=tok-hash"), "tok-hash");
+  assert.equal(extractCredentialFromInput("https://astra.example.com/mcp/tok-path-123"), "tok-path-123");
+  assert.equal(extractCredentialFromInput(""), "");
+});
+
+test("OAuth metadata + 401 challenge + CORS *: /mcp and all 4 well-known endpoints consistent", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-meta-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   const secret = "a".repeat(64);
@@ -132,6 +141,7 @@ test("OAuth metadata + 401 challenge: /mcp and /mcp/ advertise resource_metadata
       });
       assert.equal(unauth.status, 401, reqPath);
       assert.equal(unauth.headers.get("www-authenticate"), expectedChallenge, reqPath);
+      assert.equal(unauth.headers.get("access-control-allow-origin"), "*", reqPath);
       await unauth.text();
     }
 
@@ -139,10 +149,24 @@ test("OAuth metadata + 401 challenge: /mcp and /mcp/ advertise resource_metadata
     assert.equal(headUnauth.status, 401);
     assert.equal(headUnauth.headers.get("www-authenticate"), expectedChallenge);
 
+    for (const optPath of [
+      "/mcp",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-authorization-server",
+      "/oauth/register",
+      "/oauth/authorize",
+      "/oauth/token"
+    ]) {
+      const opt = await fetch(`${base}${optPath}`, { method: "OPTIONS", headers: { Origin: "https://gemini.google.com" } });
+      assert.equal(opt.status, 204, optPath);
+      assert.equal(opt.headers.get("access-control-allow-origin"), "*", optPath);
+    }
+
     const pr1 = await fetch(`${base}/.well-known/oauth-protected-resource`);
     const pr2 = await fetch(`${base}/.well-known/oauth-protected-resource/mcp`);
     assert.equal(pr1.status, 200);
     assert.equal(pr2.status, 200);
+    assert.equal(pr1.headers.get("access-control-allow-origin"), "*");
     assert.match(pr1.headers.get("content-type") || "", /application\/json/);
     const pr1Json = await pr1.json();
     const pr2Json = await pr2.json();
@@ -158,6 +182,7 @@ test("OAuth metadata + 401 challenge: /mcp and /mcp/ advertise resource_metadata
     const as2 = await fetch(`${base}/.well-known/openid-configuration`);
     assert.equal(as1.status, 200);
     assert.equal(as2.status, 200);
+    assert.equal(as1.headers.get("access-control-allow-origin"), "*");
     const as1Json = await as1.json();
     const as2Json = await as2.json();
     assert.deepEqual(as1Json, as2Json);
@@ -177,17 +202,19 @@ test("OAuth metadata + 401 challenge: /mcp and /mcp/ advertise resource_metadata
     assert.equal((await mcpPost(base, null, `/mcp/${encodeURIComponent(secret)}`)).status, 200);
     assert.equal((await mcpPost(base, null, `/mcp?secret-key=${encodeURIComponent(secret)}`)).status, 200);
 
-    // CORS/OPTIONS semantics preserved on /mcp.
-    const opt = await fetch(`${base}/mcp`, { method: "OPTIONS", headers: { Origin: "https://gemini.google.com" } });
-    assert.equal(opt.status, 204);
-    assert.equal(opt.headers.get("access-control-allow-origin"), "https://gemini.google.com");
-    const evilOrigin = await fetch(`${base}/mcp`, {
+    // LocalMCP-aligned /mcp does not 403 cross-origin requests; auth gates access and CORS returns *.
+    const crossOriginAuth = await fetch(`${base}/mcp`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: "https://evil.example.com" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer client-tok",
+        Origin: "https://external-client.example"
+      },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
     });
-    assert.equal(evilOrigin.status, 403);
-    await evilOrigin.text();
+    assert.equal(crossOriginAuth.status, 200);
+    assert.equal(crossOriginAuth.headers.get("access-control-allow-origin"), "*");
+    await crossOriginAuth.json();
   } finally {
     server.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -232,7 +259,7 @@ test("OAuth origin fallback derives issuer from request Host when publicUrl is n
   }
 });
 
-test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded refresh rotation, replay cascade revocation, persistence & secret rotation", async () => {
+test("OAuth full flow: DCR -> authorize (password + approve/pin + URL credential) -> stateless HMAC tokens -> refresh replay revocation -> secret rotation", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-flow-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   const secret = "b".repeat(64);
@@ -278,12 +305,12 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
     assert.equal(reg.body.token_endpoint_auth_method, "none");
     assert.deepEqual(reg.body.grant_types, ["authorization_code", "refresh_token"]);
 
-    const { challenge: formChallenge } = pkcePair();
+    const { verifier: pinVerifier, challenge: pinChallenge } = pkcePair();
     const authParams = {
       client_id: clientId,
       redirect_uri: redirectUri,
       response_type: "code",
-      code_challenge: formChallenge,
+      code_challenge: pinChallenge,
       code_challenge_method: "S256",
       state: "state-xyz"
     };
@@ -293,7 +320,34 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
     assert.equal(getAuth.status, 200);
     assert.equal(getAuth.headers.get("location"), null);
     assert.match(getAuth.text, /name="password"/);
+    assert.match(getAuth.text, /name="approve"/);
     assert.ok(getAuth.csrf);
+
+    // approve=1 + pin pasted as full URL extracts credential and issues stateless astra_ac_ code
+    const pinAuth = await postAuthorize(base, {
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pinChallenge,
+      code_challenge_method: "S256",
+      state: "pin-state",
+      approve: "1",
+      pin: `https://astra.example.com/mcp?secret-key=${clientToken}`
+    });
+    assert.equal(pinAuth.status, 302);
+    const pinLoc = new URL(pinAuth.location);
+    const pinCode = pinLoc.searchParams.get("code");
+    assert.match(pinCode || "", /^astra_ac_/);
+    assert.equal(pinLoc.searchParams.get("state"), "pin-state");
+    const pinTokenRes = await postToken(base, {
+      grant_type: "authorization_code",
+      code: pinCode,
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_verifier: pinVerifier
+    });
+    assert.equal(pinTokenRes.status, 200);
+    assert.match(pinTokenRes.body.access_token, /^astra_at_/);
+    assert.match(pinTokenRes.body.refresh_token, /^astra_rt_/);
 
     // Invalid authorize requests never redirect and never issue codes.
     for (const badParams of [
@@ -339,7 +393,6 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
       const badAttempt = await postToken(base, mutate(validFields));
       assert.equal(badAttempt.status, 400);
       assert.equal(badAttempt.body.error, "invalid_grant");
-      // The code must now be burned even when retried with valid PKCE verifier + client_id + redirect_uri.
       const retryAfterBurn = await postToken(base, validFields);
       assert.equal(retryAfterBurn.status, 400);
       assert.equal(retryAfterBurn.body.error, "invalid_grant");
@@ -360,20 +413,23 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
     assert.equal(tokenRes.body.token_type, "Bearer");
     assert.equal(tokenRes.body.scope, "mcp");
     assert.ok(tokenRes.body.expires_in > 0);
-    assert.ok(tokenRes.body.access_token);
-    assert.ok(tokenRes.body.refresh_token);
     let accessToken = tokenRes.body.access_token;
     let refreshToken = tokenRes.body.refresh_token;
+    assert.match(accessToken, /^astra_at_/);
+    assert.match(refreshToken, /^astra_rt_/);
 
     // Successful code replay rejected.
     const replay = await postToken(base, tokenFields);
     assert.equal(replay.status, 400);
     assert.equal(replay.body.error, "invalid_grant");
 
-    // OAuth Bearer token grants /mcp (and /mcp/) access.
+    // OAuth Bearer token grants /mcp (and /mcp/) access and lists strictly 2 tools.
     const mcpOk = await mcpPost(base, accessToken);
     assert.equal(mcpOk.status, 200);
-    assert.equal(mcpOk.body.result.tools.length, 5);
+    assert.deepEqual(
+      mcpOk.body.result.tools.map((tool) => tool.name),
+      ["list_projects", "run_code"]
+    );
     assert.equal((await mcpPost(base, accessToken, "/mcp/")).status, 200);
 
     // Existing Bearer client token and capability URL still work.
@@ -381,10 +437,9 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
     assert.equal((await mcpPost(base, null, `/mcp/${encodeURIComponent(secret)}`)).status, 200);
     assert.equal((await mcpPost(base, "not-a-token")).status, 401);
 
-    // Repeated refresh rotations supersede prior family accessTokens without unbounded growth.
+    // Repeated refresh rotations keep persisted family entries bounded (1 per active family).
     const statePath = path.join(bridgeState, "oauth-state.json");
     const firstRefreshToken = refreshToken;
-    const firstAccessToken = accessToken;
     for (let i = 0; i < 4; i++) {
       const refreshed = await postToken(base, {
         grant_type: "refresh_token",
@@ -397,24 +452,24 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
       accessToken = refreshed.body.access_token;
       refreshToken = refreshed.body.refresh_token;
     }
-    assert.equal((await mcpPost(base, firstAccessToken)).status, 401);
     assert.equal((await mcpPost(base, accessToken)).status, 200);
 
-    // State file exists, enforces owner-only 0600 on POSIX, caps active family tokens to 1, and stores hashes only.
+    // State file exists, enforces owner-only 0600 on POSIX, and stores hashes only.
     assert.equal(fs.existsSync(statePath), true);
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(statePath).mode & 0o777, 0o600);
     }
     const stateRaw = fs.readFileSync(statePath, "utf8");
     const parsedState = JSON.parse(stateRaw);
-    assert.equal(Object.keys(parsedState.accessTokens).length, 1);
-    assert.equal(Object.keys(parsedState.refreshTokens).length, 1);
+    // 2 families exist (pin flow + main flow), each bounded to 1 active access/refresh hash.
+    assert.equal(Object.keys(parsedState.accessTokens).length, 2);
+    assert.equal(Object.keys(parsedState.refreshTokens).length, 2);
     assert.equal(stateRaw.includes(accessToken), false);
     assert.equal(stateRaw.includes(refreshToken), false);
     assert.equal(stateRaw.includes(mintedMain.code), false);
     assert.equal(stateRaw.includes(clientToken), false);
 
-    // Persistence across restart: tokens, clients, and consumed refresh history survive with the same client token.
+    // Persistence across restart: stateless & persisted tokens survive with the same client token.
     server.close();
     server = createBridgeServer({
       bridgeRoot: bridgeState,
@@ -486,7 +541,35 @@ test("OAuth full flow: DCR -> authorize -> token (PKCE S256) -> MCP, bounded ref
   }
 });
 
-test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning, Allow header, per-IP lockout/DCR/token rate limits, and persistence failure logging", async () => {
+test("OAuth MCP session registry tracks, renews, invalidates on fingerprint change, and clears sessions", () => {
+  let fp = "fp-1";
+  const auth = createOAuthServer({
+    getIssuer: () => "https://astra.example.com",
+    verifyPassword: () => true,
+    getAuthFingerprint: () => fp
+  });
+  const sid = auth.registerMcpSession({ name: "gemini", version: "1.0" });
+  assert.match(sid, /^astra_sid_/);
+  const found = auth.lookupMcpSession(sid);
+  assert.equal(found?.clientName, "gemini");
+  assert.equal(found?.sessionId, sid);
+
+  // Re-registering with the same header reuses the active session ID.
+  const reused = auth.registerMcpSession({ name: "gemini", version: "1.1" }, { req: { headers: { "mcp-session-id": sid } } });
+  assert.equal(reused, sid);
+  assert.equal(auth.lookupMcpSession(sid)?.clientVersion, "1.1");
+
+  // Fingerprint rotation invalidates existing sessions immediately.
+  fp = "fp-2";
+  assert.equal(auth.lookupMcpSession(sid), null);
+
+  const sid2 = auth.registerMcpSession({ name: "claude", version: "2.0" });
+  assert.ok(auth.lookupMcpSession(sid2));
+  auth.clearMcpSessions();
+  assert.equal(auth.lookupMcpSession(sid2), null);
+});
+
+test("OAuth security: XSS, CSRF/approve gating, explicit publicUrl issuer pinning, Allow header, per-IP lockout/DCR/token rate limits, and persistence failure logging", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-oauth-sec-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   const clientToken = "sec-client-tok";
@@ -505,10 +588,10 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
   const base = `http://127.0.0.1:${server.address().port}`;
 
   try {
-    // 405 on /oauth/authorize advertises GET, HEAD, POST.
+    // 405 on /oauth/authorize advertises GET, HEAD, POST, OPTIONS.
     const method405 = await fetch(`${base}/oauth/authorize`, { method: "PUT" });
     assert.equal(method405.status, 405);
-    assert.equal(method405.headers.get("allow"), "GET, HEAD, POST");
+    assert.equal(method405.headers.get("allow"), "GET, HEAD, POST, OPTIONS");
     await method405.text();
 
     const xssName = `<script>alert("x")</script>`;
@@ -565,7 +648,7 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
     assert.equal(badCsrf.status, 403);
     assert.equal(badCsrf.location, null);
 
-    // Missing csrf is rejected unconditionally (both with Origin and when Origin/Sec-Fetch-Site are absent).
+    // Missing both csrf and approve=1 is rejected unconditionally.
     const noCsrfWithOrigin = await postAuthorize(base, { ...authParams, password: clientToken }, { Origin: base });
     assert.equal(noCsrfWithOrigin.status, 403);
     assert.equal(noCsrfWithOrigin.location, null);
@@ -579,8 +662,7 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
     assert.equal(badRedirect.status, 400);
     assert.equal(badRedirect.headers.get("location"), null);
 
-    // Per-IP password failure lockout: triggers on exactly failLimit (3rd) failure for IP A without locking out IP B,
-    // and valid login resets failure counter for IP B.
+    // Per-IP password failure lockout: triggers on failLimit (3rd) failure for IP A without locking out IP B.
     const attackerHeaders = { "X-Forwarded-For": "198.51.100.50", Accept: "application/json" };
     const legitHeaders = { "X-Forwarded-For": "203.0.113.77", Accept: "application/json" };
     assert.equal((await postAuthorize(base, { ...authParams, csrf: page.csrf, password: "bad-1" }, attackerHeaders)).status, 401);
@@ -588,9 +670,7 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
     const thirdFail = await postAuthorize(base, { ...authParams, csrf: page.csrf, password: "bad-3" }, attackerHeaders);
     assert.equal(thirdFail.status, 429);
     assert.equal(JSON.parse(thirdFail.text).error, "temporarily_unavailable");
-    // Even valid password from locked-out attacker IP stays 429 during window:
     assert.equal((await postAuthorize(base, { ...authParams, csrf: page.csrf, password: clientToken }, attackerHeaders)).status, 429);
-    // Legitimate IP is unaffected, and 2 failures followed by valid login resets its counter:
     assert.equal((await postAuthorize(base, { ...authParams, csrf: page.csrf, password: "bad-a" }, legitHeaders)).status, 401);
     assert.equal((await postAuthorize(base, { ...authParams, csrf: page.csrf, password: "bad-b" }, legitHeaders)).status, 401);
     assert.equal((await postAuthorize(base, { ...authParams, csrf: page.csrf, password: clientToken }, legitHeaders)).status, 302);
@@ -602,10 +682,18 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
       const r = await postToken(base, { grant_type: "refresh_token", client_id: clientId, refresh_token: "nope" }, tokenFloodIp);
       assert.equal(r.status, 400);
     }
-    const throttledToken = await postToken(base, { grant_type: "refresh_token", client_id: clientId, refresh_token: "nope" }, tokenFloodIp);
+    const throttledToken = await postToken(
+      base,
+      { grant_type: "refresh_token", client_id: clientId, refresh_token: "nope" },
+      tokenFloodIp
+    );
     assert.equal(throttledToken.status, 429);
     assert.equal(throttledToken.body.error, "temporarily_unavailable");
-    const otherIpToken = await postToken(base, { grant_type: "refresh_token", client_id: clientId, refresh_token: "nope" }, { "X-Forwarded-For": "203.0.113.88" });
+    const otherIpToken = await postToken(
+      base,
+      { grant_type: "refresh_token", client_id: clientId, refresh_token: "nope" },
+      { "X-Forwarded-For": "203.0.113.88" }
+    );
     assert.equal(otherIpToken.status, 400);
 
     // Explicit publicUrl pins resource & Origin against spoofed X-Forwarded-Proto / Host headers.
@@ -633,7 +721,12 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
       const spoofedOriginPost = await postAuthorize(
         pinnedBase,
         { ...authParams, resource: "https://astra.example.com/mcp", csrf: validResource.csrf, password: clientToken },
-        { "X-Forwarded-For": "198.51.100.12", "X-Forwarded-Proto": "https", Host: "spoofed.example.com", Origin: "https://spoofed.example.com" }
+        {
+          "X-Forwarded-For": "198.51.100.12",
+          "X-Forwarded-Proto": "https",
+          Host: "spoofed.example.com",
+          Origin: "https://spoofed.example.com"
+        }
       );
       assert.equal(spoofedOriginPost.status, 403);
     } finally {
@@ -674,8 +767,7 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
       shortLived.close();
     }
 
-    // Per-IP registration rate limit: invalid 400 requests do not consume valid registration slots,
-    // and exhausting IP A's quota returns 429 without blocking IP B.
+    // Per-IP registration rate limit
     const limited = createBridgeServer({
       bridgeRoot: bridgeState,
       nodeId: "oauth-sec",
@@ -688,7 +780,6 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
     try {
       const ipA = { "X-Forwarded-For": "198.51.100.1" };
       const ipB = { "X-Forwarded-For": "203.0.113.2" };
-      // Two malformed 400 requests from IP A must not consume IP A's 2 valid DCR slots:
       assert.equal((await registerClient(limitedBase, "{bad-json", ipA)).status, 400);
       assert.equal((await registerClient(limitedBase, { redirect_uris: ["http://evil.example.com/cb"] }, ipA)).status, 400);
       const r1 = await registerClient(limitedBase, { redirect_uris: ["https://a.example.com/cb"] }, ipA);
@@ -704,8 +795,7 @@ test("OAuth security: XSS, unconditional CSRF, explicit publicUrl issuer pinning
       limited.close();
     }
 
-    // Persistence error handling: when statePath points to a directory (EISDIR), save() logs a sanitized
-    // failure and registration fails closed with 500 instead of returning an unpersisted client_id.
+    // Persistence error handling
     const logged = [];
     const dirAsFile = path.join(tmpBase, "unwritable-dir");
     fs.mkdirSync(dirAsFile);
@@ -757,7 +847,7 @@ test("AUTH_MODE=none stays open and OAuth authorize still fails closed without a
   try {
     const mcp = await mcpPost(base, null);
     assert.equal(mcp.status, 200);
-    assert.equal(mcp.body.result.tools.length, 5);
+    assert.equal(mcp.body.result.tools.length, 2);
 
     const reg = await registerClient(base, { redirect_uris: ["https://client.example.com/cb"] });
     assert.equal(reg.status, 201);
@@ -828,13 +918,11 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
   let base = `http://127.0.0.1:${server.address().port}`;
 
   try {
-    // Client A occupies the only slot and is persisted.
     const regA = await registerClient(base, { client_name: "A", redirect_uris: [redirectUri] });
     assert.equal(regA.status, 201);
     const clientA = regA.body.client_id;
     assert.equal(fs.existsSync(statePath), true);
 
-    // 1. Registration write failure must not evict A, must not return a client_id, and must not leave B in memory.
     blockWrites();
     const regB = await registerClient(base, { client_name: "B", redirect_uris: ["https://other.example.com/cb"] });
     assert.equal(regB.status, 500);
@@ -864,7 +952,6 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
       code_verifier: verifier
     };
 
-    // 2. Token write failure returns server_error, no tokens, rolls back memory, and keeps the code retryable.
     blockWrites();
     const failedToken = await postToken(base, tokenFields);
     assert.equal(failedToken.status, 500);
@@ -902,7 +989,6 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     };
     await checkLogs();
 
-    // 3. Restart consistency: persisted client and token work after restart.
     server.close();
     server = createBridgeServer({
       bridgeRoot: bridgeState,
@@ -917,7 +1003,6 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     assert.equal((await mcpPost(base, access1)).status, 200);
     assert.equal((await getAuthorize(base, authParams)).status, 200);
 
-    // 4. Refresh write failure returns server_error and preserves the old refresh token for retry.
     blockWrites();
     const failedRefresh = await postToken(base, {
       grant_type: "refresh_token",
@@ -941,7 +1026,6 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     assert.ok(refreshed.body.refresh_token);
     assert.notEqual(refreshed.body.refresh_token, refresh1);
 
-    // 5. Restart again: rotated token persisted, consumed refresh token still rejected.
     server.close();
     server = createBridgeServer({
       bridgeRoot: bridgeState,
@@ -954,16 +1038,21 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     await listenOn(server);
     base = `http://127.0.0.1:${server.address().port}`;
     assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 200);
-    const replay = () => postToken(base, {
-      grant_type: "refresh_token", client_id: clientA, refresh_token: tokenRes.body.refresh_token
-    });
+    const replay = () =>
+      postToken(base, {
+        grant_type: "refresh_token",
+        client_id: clientA,
+        refresh_token: tokenRes.body.refresh_token
+      });
     blockWrites();
     const failedReplay = await replay();
     assert.equal(failedReplay.status, 500);
     assert.equal(failedReplay.body.error, "server_error");
     assert.equal((await mcpPost(base, refreshed.body.access_token)).status, 401);
     const revokedRefresh = await postToken(base, {
-      grant_type: "refresh_token", client_id: clientA, refresh_token: refreshed.body.refresh_token
+      grant_type: "refresh_token",
+      client_id: clientA,
+      refresh_token: refreshed.body.refresh_token
     });
     assert.equal(revokedRefresh.status, 400);
     assert.equal(revokedRefresh.body.error, "invalid_grant");
@@ -984,9 +1073,12 @@ test("OAuth persistence failures fail closed with rollback, and persisted state 
     const active = JSON.parse(fs.readFileSync(statePath, "utf8"));
     const expiry = active.refreshTokens[digest(fresh.body.refresh_token)].exp;
     t.mock.method(Date, "now", () => expiry);
-    const expired = () => postToken(base, {
-      grant_type: "refresh_token", client_id: clientA, refresh_token: fresh.body.refresh_token
-    });
+    const expired = () =>
+      postToken(base, {
+        grant_type: "refresh_token",
+        client_id: clientA,
+        refresh_token: fresh.body.refresh_token
+      });
     blockWrites();
     for (let attempt = 0; attempt < 2; attempt++) {
       const failedCleanup = await expired();

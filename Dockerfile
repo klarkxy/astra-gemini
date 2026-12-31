@@ -7,9 +7,10 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY package.json ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
 COPY src ./src
-COPY sdks/global ./sdks/global
 COPY docker/entrypoint.sh ./docker/entrypoint.sh
 COPY docker/settings-init.mjs ./docker/settings-init.mjs
 COPY docker/projects.default.json ./docker/projects.default.json
@@ -23,6 +24,9 @@ RUN chmod +x ./docker/entrypoint.sh \
 ENV ASTRA_MODE=docker \
     HOST=0.0.0.0 \
     PORT=3939
+
+# Mount or bake a Linux `doro` binary (e.g. -v /path/to/doro:/usr/local/bin/doro:ro
+# or set ASTRA_DORO_BIN=/path/to/doro) to enable `run_code` on direct projects.
 
 USER node
 

@@ -1,16 +1,24 @@
-import { createGeminiStatus } from "./gemini-status.mjs";
-import { handleClassicStatelessRpc } from "./classic-rpc.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { createGeminiStatus } from "./gemini-status.mjs";
+import { createDoroRunner } from "./doro-runner.mjs";
+import {
+  buildMcpSessionEchoHeaders,
+  corsHeaders,
+  createStatelessMcpServer,
+  extractMcpSessionId,
+  handleClassicStatelessRpc,
+  handleModernRpc,
+  loadStreamableHttpTransport,
+  readRpcBody,
+  sendJson as sendMcpJson
+} from "./mcp-protocol.mjs";
 import { deleteProject, getProject, listProjects, loadProjectsConfig, upsertProject } from "./registry.mjs";
-import { pullSnapshot } from "./snapshot.mjs";
-import { applyPatch, backupPage, cleanupBackups, getRecoveryPoint, listBackups, rollbackBackup } from "./patch.mjs";
 import { createToolQueue } from "./tool-queue.mjs";
-import { execVerify, listGlobalSdkCatalog, listSdks } from "./sdk-loader.mjs";
 import { prepareDataRoot, resolveDataRoot, resolveProjectsConfigPath } from "./data-root.mjs";
 import { loadSettings, saveSettings } from "./settings.mjs";
 import { checkEnvironment, createTunnelManager } from "./tunnel.mjs";
@@ -23,12 +31,13 @@ import { hardenSecretFiles, writeSecretFile } from "./secure-file.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_HTML_PATH = path.join(__dirname, "ui.html");
 
-const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
-const DEFAULT_MCP_VERSION = "2025-03-26";
+const DEFAULT_MCP_VERSION = "2025-11-25";
 const { name, version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const SERVER_INFO = { name, version };
+const MCP_STATE = { serverName: name, version };
 const ADMIN_WINDOW_MS = 10 * 60 * 1000;
 const ADMIN_FAIL_LIMIT = 10;
+const SSE_KEEPALIVE_MS = 25_000;
 const PUBLIC_UI_HEADERS = {
   "Content-Security-Policy": "frame-ancestors 'none'",
   "X-Frame-Options": "DENY",
@@ -37,11 +46,10 @@ const PUBLIC_UI_HEADERS = {
 };
 
 const SERVER_INSTRUCTIONS = [
-  "Astra Gemini is a multi-node local and subtree codebase bridge.",
+  "Astra Gemini is a multi-node local and subtree codebase bridge powered by Doro Mode.",
   "1. Call list_projects first to discover local aliases and online '<nodeId>/<project>' subtree projects.",
-  "2. Call pull_snapshot to inspect files (use paths globs or includeContent=false first on unfamiliar repos; pass knownHashes=[{path,hash}] on repeat pulls to skip unchanged files).",
-  "3. Call apply_patch with a standard unified diff ('--- a/path', '+++ b/path') and optional expectedHashes=[{path,hash,exists}] optimistic locking. Automatic rollback backups are created before patching.",
-  "4. Call list_sdks to inspect enabled verification SDKs, then use exec_verify only for direct projects with enabled SDKs to run git/test/build/fs_read checks in a sandboxed process. Every sdk.<name>.<fn>(...) call returns a Promise and MUST be awaited."
+  "2. Call run_code on projects with mode='direct' to execute JavaScript in a persistent doro window confined to the project root (pass session to keep state across turns, or omit for ephemeral runs).",
+  "3. Projects with mode='readonly' block run_code until switched to direct mode in the Astra Gemini console."
 ].join("\n");
 
 const TOOLS = [
@@ -52,85 +60,23 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} }
   },
   {
-    name: "pull_snapshot",
-    description: "Pull a filtered text code snapshot with bundleSha256 and optional incremental deduplication via knownHashes.",
-    annotations: { title: "Pull Code Snapshot", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    name: "run_code",
+    description: "Execute JavaScript in a persistent doro MCP window confined to a direct-mode project root (blocked for readonly projects).",
+    annotations: { title: "Run Code (Doro Mode)", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: "object",
-      required: ["project"],
+      required: ["project", "code"],
       properties: {
         project: { type: "string", description: "Project alias (or '<childNode>/<project>' for subtree nodes)." },
-        paths: { type: "array", items: { type: "string" }, description: "Optional glob/path filters for incremental pull." },
-        knownHashes: {
-          type: "array",
-          description: "Optional cached file hashes; unchanged files are omitted from `files` and deleted files are listed in `deleted`.",
-          items: {
-            type: "object",
-            required: ["path", "hash"],
-            properties: {
-              path: { type: "string", description: "Project-relative file path." },
-              hash: { type: "string", description: "SHA-256 or MD5 hex digest." }
-            }
-          }
+        code: { type: "string", description: "JavaScript source code to evaluate inside the project's persistent doro window." },
+        inputs: {
+          type: "object",
+          description: "Optional JSON object exposed to the script as per-turn inputs.",
+          properties: {},
+          additionalProperties: true
         },
-        includeContent: { type: "boolean", description: "Include file contents (default true; set false to list paths and hashes only)." },
-        maxFiles: { type: "number", description: "Max files to scan (default 200)." },
-        maxTotalBytes: { type: "number", description: "Max total UTF-8 bytes to return (default 2000000)." }
-      }
-    }
-  },
-  {
-    name: "apply_patch",
-    description: "Validate (optional patchSha256 + expectedHashes optimistic lock + git apply --check), auto-backup, apply a unified diff patch, and return postHashes.",
-    annotations: { title: "Apply Unified Diff Patch", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      required: ["project", "patch"],
-      properties: {
-        project: { type: "string", description: "Project alias (or '<childNode>/<project>' for subtree nodes)." },
-        patch: { type: "string", description: "Unified diff patch content." },
-        patchSha256: { type: "string", description: "Optional SHA-256 (or MD5) hex checksum of the patch text." },
-        expectedHashes: {
-          type: "array",
-          description: "Optional optimistic lock entries; rejects patch if local files diverged. Omit to skip locking; invalid values fail closed.",
-          items: {
-            type: "object",
-            required: ["path"],
-            properties: {
-              path: { type: "string", description: "Project-relative file path." },
-              hash: { type: "string", description: "Expected non-empty SHA-256 or MD5 hex digest before patching (required unless `exists` is false)." },
-              exists: { type: "boolean", description: "Set false to assert a newly created file does not exist yet (default true; when not false, `hash` is required)." }
-            }
-          }
-        },
-        dryRun: { type: "boolean", description: "If true, validate without modifying files on disk." }
-      }
-    }
-  },
-  {
-    name: "list_sdks",
-    description: "Hot-reload and list all verification SDKs currently enabled for a local or subtree project.",
-    annotations: { title: "List Verification SDKs", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: "object",
-      required: ["project"],
-      properties: {
-        project: { type: "string", description: "Project alias (or '<childNode>/<project>' for subtree nodes)." }
-      }
-    }
-  },
-  {
-    name: "exec_verify",
-    description: "Requires direct mode and an enabled SDK. Execute a short async JS verification script in a permission-sandboxed process on the target node with ONLY its enabled `sdk` namespace. Every `sdk.*` call crosses IPC and MUST be awaited.",
-    annotations: { title: "Execute Verification Script", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: "object",
-      required: ["project", "script"],
-      properties: {
-        project: { type: "string", description: "Project alias (or '<childNode>/<project>' for subtree nodes)." },
-        script: { type: "string", description: "Async JS body using `await sdk.<name>.<fn>(...)` and returning a compact JSON-serializable summary." },
-        timeoutMs: { type: "number", description: "Execution timeout in ms (default 30000, max 120000)." },
-        maxOutputBytes: { type: "number", description: "Output/log cap in bytes (default 8192)." }
+        session: { type: "string", description: "Optional named session to persist variables across calls; pass \"new\" for a unique session, or omit for ephemeral." },
+        timeout_ms: { type: "number", description: "Optional per-call execution timeout in milliseconds (0 = no timeout)." }
       }
     }
   }
@@ -182,13 +128,6 @@ function isJsonContentType(headerVal) {
   if (typeof headerVal !== "string") return false;
   const mediaType = headerVal.split(";")[0].trim().toLowerCase();
   return mediaType === "application/json" || (mediaType.startsWith("application/") && mediaType.endsWith("+json"));
-}
-
-function extractSafeMcpSessionId(headers) {
-  const raw = headers?.["mcp-session-id"];
-  const sid = String(Array.isArray(raw) ? raw[0] : raw || "").trim();
-  if (!sid || sid.length > 128 || /[^\x21-\x7E]/.test(sid)) return "";
-  return sid;
 }
 
 function sendJson(req, res, status, obj, extraHeaders = {}) {
@@ -318,26 +257,6 @@ function adminHostName(hostHeader) {
   return host.split(":")[0];
 }
 
-async function executeLocalTool(bridgeRoot, projectsConfigPath, name, args = {}) {
-  if (name === "list_projects") {
-    return listProjects(projectsConfigPath);
-  }
-  const projectCfg = getProject(projectsConfigPath, args.project);
-  switch (name) {
-    case "pull_snapshot":
-      return pullSnapshot(projectCfg, args);
-    case "apply_patch":
-      loadSettings(bridgeRoot);
-      return applyPatch(bridgeRoot, projectCfg, args);
-    case "list_sdks":
-      return listSdks(bridgeRoot, projectCfg);
-    case "exec_verify":
-      return execVerify(bridgeRoot, projectCfg, args);
-    default:
-      throw new Error(`Unknown tool: ${name}`);
-  }
-}
-
 export function createBridgeServer(options = {}) {
   const root = options.bridgeRoot;
   const projectsConfigPath = resolveProjectsConfigPath(resolveDataRoot({ root }), options.projectsConfigPath);
@@ -367,6 +286,47 @@ export function createBridgeServer(options = {}) {
   let warnedNoJoinToken = false;
   let warnedPublicBaseFallback = false;
 
+  const mcpSseClients = new Set();
+  let mcpSseKeepAliveTimer = null;
+
+  function stopMcpSseKeepAlive() {
+    if (mcpSseKeepAliveTimer) {
+      clearInterval(mcpSseKeepAliveTimer);
+      mcpSseKeepAliveTimer = null;
+    }
+  }
+
+  function ensureMcpSseKeepAlive() {
+    if (mcpSseKeepAliveTimer) return;
+    mcpSseKeepAliveTimer = setInterval(() => {
+      for (const client of mcpSseClients) {
+        if (client.res.writableEnded || client.res.destroyed) {
+          mcpSseClients.delete(client);
+          continue;
+        }
+        try {
+          client.res.write(": ping\n\n");
+        } catch {
+          mcpSseClients.delete(client);
+        }
+      }
+      if (mcpSseClients.size === 0) stopMcpSseKeepAlive();
+    }, SSE_KEEPALIVE_MS);
+    mcpSseKeepAliveTimer.unref?.();
+  }
+
+  function closeAllMcpSseClients() {
+    stopMcpSseKeepAlive();
+    for (const client of mcpSseClients) {
+      mcpSseClients.delete(client);
+      try {
+        client.res.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   if (authMode === "bearer" && !authToken) {
     throw new Error("AUTH_MODE=bearer requires ASTRA_TOKEN (or KIMI_BRIDGE_TOKEN) to be set.");
   }
@@ -379,6 +339,13 @@ export function createBridgeServer(options = {}) {
     });
     if (recentLogs.length > 60) recentLogs.length = 60;
   }
+
+  const doroRunner = createDoroRunner({
+    bridgeRoot,
+    getSettings: () => loadSettings(bridgeRoot),
+    doroBin: options.doroBin || "",
+    onLog: recordLog
+  });
 
   const tunnel = createTunnelManager(
     () => serverRef?.address?.()?.port || port,
@@ -458,59 +425,6 @@ export function createBridgeServer(options = {}) {
     return gemini.windowFor(effectivePublicUrl(), mcpPathToken, loadSettings(bridgeRoot).mcpPathEnabled !== false);
   }
 
-  function mcpOriginAllowed(req) {
-    const origin = req?.headers?.origin;
-    if (origin === undefined) return true;
-    const allowed = new Set([
-      "https://gemini.google.com",
-      "https://aistudio.google.com",
-      "https://developers.google.com"
-    ]);
-    for (const candidate of [configuredPublicUrl(), effectivePublicUrl()]) {
-      if (candidate && URL.canParse(candidate)) {
-        allowed.add(new URL(candidate).origin);
-      }
-    }
-    const extraOrigins = Array.isArray(options.mcpAllowedOrigins)
-      ? options.mcpAllowedOrigins
-      : String(process.env.ASTRA_MCP_ALLOWED_ORIGINS || "").split(",");
-    for (const entry of extraOrigins) {
-      const normalized = String(entry).trim().replace(/\/+$/, "");
-      if (normalized) allowed.add(normalized);
-    }
-    return allowed.has(String(origin));
-  }
-
-  function mcpHostAllowed(req) {
-    const host = req.headers.host?.toLowerCase();
-    if (!host) return false;
-    for (const local of ["localhost", "127.0.0.1", "[::1]"]) {
-      if (host === local || host === local + ":" + req.socket.localPort) return true;
-    }
-    return [configuredPublicUrl(), tunnel.status().publicUrl].some(base => {
-      if (!base || !URL.canParse(base)) return false;
-      const url = new URL(base);
-      return host === url.host || (!url.port && host === url.host + (url.protocol === "https:" ? ":443" : ":80"));
-    });
-  }
-
-  function mcpCorsHeaders(req, privatePath) {
-    const headers = {
-      "Access-Control-Allow-Methods": privatePath ? "GET, HEAD, POST, OPTIONS" : "HEAD, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-Secret-Key",
-      "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
-      "Access-Control-Max-Age": "86400",
-      Vary: privatePath && (req.method === "GET" || req.method === "HEAD") ? "Origin, Accept" : "Origin",
-      "Cache-Control": "no-store"
-    };
-    if (req?.headers?.origin !== undefined && mcpOriginAllowed(req)) {
-      headers["Access-Control-Allow-Origin"] = String(req.headers.origin);
-    }
-    return headers;
-  }
-
-  // 公网控制台：options 优先，settings.publicConsole 次之，最后回退 ASTRA_PUBLIC_CONSOLE=1；
-  // 同时需已显式配置固定公网地址（不随临时隧道自动开放）。
   function publicConsoleUrl() {
     const s = loadSettings(bridgeRoot);
     const enabled =
@@ -530,8 +444,6 @@ export function createBridgeServer(options = {}) {
     return adminKey || (authMode === "bearer" ? authToken : "");
   }
 
-  // 仅当密钥来自 bridgeRoot 下的文件（docker entrypoint / tray.ps1 注入）时才允许轮换；
-  // 由环境变量直接固定的值须改环境变量后重启。
   const SECRET_ROTATION = {
     client: { file: "token.txt", needsBearer: true, current: () => authToken, set: (v) => { authToken = v; } },
     join: { file: "join-token.txt", needsBearer: false, current: () => joinToken, set: (v) => { joinToken = v; } },
@@ -573,6 +485,12 @@ export function createBridgeServer(options = {}) {
     return `Bearer resource_metadata="${getPublicBase(reqLike)}/.well-known/oauth-protected-resource/mcp"`;
   }
 
+  function tokenEqual(expected, actual) {
+    const a = Buffer.from(String(expected ?? ""), "utf8");
+    const b = Buffer.from(String(actual ?? ""), "utf8");
+    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
   const oauth = createOAuthServer({
     getIssuer: (req) => getPublicBase(req),
     hasExplicitIssuer: () => Boolean(effectivePublicUrl()),
@@ -594,12 +512,6 @@ export function createBridgeServer(options = {}) {
     refreshTokenTtlMs: options.oauthRefreshTokenTtlMs
   });
 
-  function tokenEqual(expected, actual) {
-    const a = Buffer.from(String(expected ?? ""), "utf8");
-    const b = Buffer.from(String(actual ?? ""), "utf8");
-    return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
-  }
-
   function bearerToken(req) {
     const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
     return match ? match[1] : null;
@@ -619,13 +531,24 @@ export function createBridgeServer(options = {}) {
     return tokenEqual(joinToken, token);
   }
 
+  async function executeLocalTool(toolName, args = {}, signal) {
+    if (toolName === "list_projects") {
+      return listProjects(projectsConfigPath);
+    }
+    if (toolName === "run_code") {
+      const projectCfg = getProject(projectsConfigPath, args.project);
+      return doroRunner.runCode(projectCfg, args, { signal });
+    }
+    throw new Error(`Unknown tool: ${toolName}`);
+  }
+
   const schedule = createToolQueue();
   const tree = createTreeManager({
     getNodeId: () => fixedNodeId || loadSettings(bridgeRoot).nodeId,
     getLocalProjects: (opts) => listProjects(projectsConfigPath, opts),
     executeLocalTool: (tool, args, signal) => schedule(
-      tool === "pull_snapshot" || tool === "list_sdks",
-      () => executeLocalTool(bridgeRoot, projectsConfigPath, tool, args),
+      tool === "list_projects",
+      () => executeLocalTool(tool, args, signal),
       signal
     ),
     getNodeSecret: () => loadSettings(bridgeRoot).nodeSecret,
@@ -657,6 +580,37 @@ export function createBridgeServer(options = {}) {
     tree.connectUpstream(initialUpstream);
   }
 
+  function createMcpRegistry({ signal, remoteRequest = false, observation = {} } = {}) {
+    return {
+      descriptors: TOOLS,
+      descriptorsFor: () => TOOLS,
+      getInstructions: () => SERVER_INSTRUCTIONS,
+      async callTool(request) {
+        const toolName = request?.params?.name;
+        const toolArgs = request?.params?.arguments || {};
+        try {
+          const data = await tree.routeToolCall(toolName, toolArgs, { signal, remoteRequest });
+          const structured = data !== null && typeof data === "object" && !Array.isArray(data);
+          const isError = data?.ok === false;
+          if (isError) observation.error = "tool_error";
+          else observation.stage = "called";
+          return {
+            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            ...(structured ? { structuredContent: data } : {}),
+            isError
+          };
+        } catch (err) {
+          observation.error = "tool_error";
+          return {
+            content: [{ type: "text", text: JSON.stringify({ ok: false, error: err.message }) }],
+            isError: true
+          };
+        }
+      }
+    };
+  }
+
+  // In-process MCP handler used by createRemoteManager (P2P remote proxy).
   async function handleMcp({ headers = {}, bodyText = "", preAuthorized = false, signal, remoteRequest = false, observation = {} } = {}) {
     const respond = (status, obj, extraHeaders = {}) => {
       observation.error = obj.error?.code || (obj.result?.isError ? "tool_error" : null);
@@ -684,20 +638,9 @@ export function createBridgeServer(options = {}) {
     const id = hasId ? msg.id : null;
     const { method, params } = msg;
     observation.method = ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"].includes(method) ? method : "other";
-    const sessionId = extractSafeMcpSessionId(headers);
+    const sessionId = extractMcpSessionId({ headers });
     const sessionEchoHeaders = method !== "initialize" && sessionId ? { "Mcp-Session-Id": sessionId } : {};
-    const mcpProtocolVersion = headers["mcp-protocol-version"];
-    if (method !== "initialize" && mcpProtocolVersion !== undefined && !SUPPORTED_MCP_VERSIONS.includes(mcpProtocolVersion)) {
-      return respond(
-        400,
-        {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32600, message: `Unsupported MCP-Protocol-Version: ${mcpProtocolVersion}` }
-        },
-        sessionEchoHeaders
-      );
-    }
+
     const isClientResponse =
       !Object.hasOwn(msg, "method") && (Object.hasOwn(msg, "result") || Object.hasOwn(msg, "error"));
     if (isClientResponse) {
@@ -706,48 +649,53 @@ export function createBridgeServer(options = {}) {
     if (typeof method !== "string" || !method) {
       return respond(400, { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } }, sessionEchoHeaders);
     }
+    if (!hasId && method.startsWith("notifications/")) {
+      return { status: 202, headers: sessionEchoHeaders, bodyText: "" };
+    }
+
+    const registry = createMcpRegistry({ signal, remoteRequest, observation });
     try {
-      const requested = params?.protocolVersion;
-      const reply = await handleClassicStatelessRpc(msg, {
-        protocolVersion: SUPPORTED_MCP_VERSIONS.includes(requested) ? requested : DEFAULT_MCP_VERSION,
-        serverInfo: SERVER_INFO,
-        getInstructions: () => SERVER_INSTRUCTIONS,
-        descriptorsFor: () => TOOLS,
-        async callTool(name, args) {
-          try {
-            const data = await tree.routeToolCall(name, args, { signal, remoteRequest });
-            const structured = data !== null && typeof data === "object" && !Array.isArray(data);
-            return {
-              content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-              ...(structured ? { structuredContent: data } : {}),
-              isError: data?.ok === false
-            };
-          } catch (err) {
-            return {
-              content: [{ type: "text", text: JSON.stringify({ ok: false, error: err.message }) }],
-              isError: true
-            };
-          }
-        }
-      });
-      if (!reply) return { status: 202, headers: sessionEchoHeaders, bodyText: "" };
-      // Gemini-Bridge service.py _observe_result (MIT, pinned in NOTICE).
-      if (!reply.error && reply.result && !reply.result.isError) {
-        if (method === "initialize") {
-          observation.version = reply.result.protocolVersion;
-          observation.stage = "initialized";
-        } else if (method === "tools/list") observation.stage = "discovered";
-        else if (method === "tools/call") observation.stage = "called";
+      if (method === "initialize") {
+        const requested = String(params?.protocolVersion || "").trim();
+        const protocolVersion = requested || DEFAULT_MCP_VERSION;
+        const nextSessionId = oauth.registerMcpSession(params?.clientInfo || {}, { req: { headers } });
+        observation.version = protocolVersion;
+        observation.stage = "initialized";
+        return respond(
+          200,
+          {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              protocolVersion,
+              capabilities: { tools: { listChanged: true } },
+              serverInfo: SERVER_INFO,
+              instructions: SERVER_INSTRUCTIONS
+            }
+          },
+          nextSessionId ? { "Mcp-Session-Id": nextSessionId } : {}
+        );
       }
-      return respond(200, reply, sessionEchoHeaders);
+      if (method === "ping") {
+        return respond(200, { jsonrpc: "2.0", id, result: {} }, sessionEchoHeaders);
+      }
+      if (method === "tools/list") {
+        observation.stage = "discovered";
+        return respond(200, { jsonrpc: "2.0", id, result: { tools: TOOLS } }, sessionEchoHeaders);
+      }
+      if (method === "tools/call") {
+        const result = await registry.callTool(msg);
+        return respond(200, { jsonrpc: "2.0", id, result }, sessionEchoHeaders);
+      }
+      return respond(
+        200,
+        { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } },
+        sessionEchoHeaders
+      );
     } catch (err) {
       return respond(
         500,
-        {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32603, message: err.message }
-        },
+        { jsonrpc: "2.0", id, error: { code: -32603, message: err.message } },
         sessionEchoHeaders
       );
     }
@@ -772,15 +720,20 @@ export function createBridgeServer(options = {}) {
       try {
         handled = await oauth.handleRequest(req, res, url);
       } catch {
-        if (!res.headersSent) sendJson(req, res, 500, { error: "server_error" });
+        if (!res.headersSent) sendMcpJson(res, 500, { error: "server_error" }, {}, req);
       }
-      if (!handled && !res.headersSent) sendJson(req, res, 404, { error: "Not found." });
+      if (!handled && !res.headersSent) sendMcpJson(res, 404, { error: "Not found." }, {}, req);
       return;
     }
 
     if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-      if (options.launchId && req.method === "HEAD" && isDirectLocalhost(req) &&
-          req.headers.host === "127.0.0.1:" + req.socket.localPort && req.headers["x-astra-ready"] === "1") {
+      if (
+        options.launchId &&
+        req.method === "HEAD" &&
+        isDirectLocalhost(req) &&
+        req.headers.host === "127.0.0.1:" + req.socket.localPort &&
+        req.headers["x-astra-ready"] === "1"
+      ) {
         if (readConsolePage() === null) {
           res.writeHead(503).end();
           return;
@@ -855,7 +808,7 @@ export function createBridgeServer(options = {}) {
           return;
         }
         const fwdHeaders = {};
-        for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version"]) {
+        for (const h of ["authorization", "content-type", "accept", "mcp-protocol-version", "mcp-session-id"]) {
           if (req.headers[h] !== undefined) fwdHeaders[h] = req.headers[h];
         }
         const disconnect = new AbortController();
@@ -909,7 +862,6 @@ export function createBridgeServer(options = {}) {
 
       try {
         if (req.method === "GET" && url.pathname === "/api/status") {
-          const catalog = await listGlobalSdkCatalog(bridgeRoot);
           const settings = loadSettings(bridgeRoot);
           const safeSettings = {
             ...settings,
@@ -945,12 +897,32 @@ export function createBridgeServer(options = {}) {
             uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
             settings: safeSettings,
             projects: listProjects(projectsConfigPath, { includeRoot: true }),
-            sdks: catalog.sdks || [],
-            backups: listBackups(bridgeRoot),
+            doro: doroRunner.getStatus(),
             tunnel: { ...tunnel.status(), hasToken: Boolean(settings.tunnel?.token) },
             tree: tree.getTreeStatus(),
             logs: recentLogs
           });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/doro/status") {
+          sendJson(req, res, 200, { ok: true, ...doroRunner.getStatus() });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/doro/probe") {
+          const status = doroRunner.getStatus({ forceProbe: true });
+          recordLog("Doro 探测", status.probe.available ? `${status.probe.version} (${status.probe.dialect})` : (status.probe.error || "unavailable"));
+          sendJson(req, res, 200, { ok: true, ...status });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/doro/reset") {
+          const raw = await readBody(req);
+          const body = raw.trim() ? JSON.parse(raw) : {};
+          const projectId = typeof body?.project === "string" ? body.project.trim() : "";
+          const result = await doroRunner.reset(projectId);
+          sendJson(req, res, 200, { ok: true, ...result });
           return;
         }
 
@@ -970,32 +942,27 @@ export function createBridgeServer(options = {}) {
           writeSecretFile(path.join(bridgeRoot, spec.file), value);
           spec.set(value);
           if (kind === "mcpPath") gemini.reset();
+          if (kind === "client") {
+            oauth.clearMcpSessions();
+            closeAllMcpSseClients();
+          }
           recordLog("密钥轮换", kind);
           sendJson(req, res, 200, { ok: true, kind, value });
           return;
         }
 
         if (req.method === "GET" && url.pathname === "/api/env") {
-          sendJson(req, res, 200, { ok: true, env: checkEnvironment() });
-          return;
-        }
-
-        if (req.method === "POST" && url.pathname === "/api/sdks/toggle") {
-          const body = JSON.parse(await readBody(req));
-          const { name, enabled } = body || {};
-          if (!name || typeof enabled !== "boolean") {
-            sendJson(req, res, 400, { ok: false, error: "需要 name 和 enabled(boolean)。" });
-            return;
-          }
-          const updated = saveSettings(bridgeRoot, { globalSdkEnabled: { [name]: enabled } });
-          recordLog("SDK 开关", `${name} -> ${enabled ? "已开启" : "已关闭"}`);
-          sendJson(req, res, 200, { ok: true, settings: updated });
+          const currentDoroBin = options.doroBin || loadSettings(bridgeRoot).doro?.binPath || "";
+          sendJson(req, res, 200, { ok: true, env: checkEnvironment({ doroBin: currentDoroBin }) });
           return;
         }
 
         if (req.method === "POST" && url.pathname === "/api/projects") {
           const body = JSON.parse(await readBody(req));
           const saved = upsertProject(projectsConfigPath, body?.project, body);
+          if (saved.mode !== "direct") {
+            await doroRunner.reset(body.project);
+          }
           recordLog("保存项目", `${body.project} (${saved.mode})`);
           tree.pushRegistrationToUpstream();
           sendJson(req, res, 200, { ok: true, project: body.project, entry: saved });
@@ -1005,41 +972,10 @@ export function createBridgeServer(options = {}) {
         if (req.method === "DELETE" && url.pathname.startsWith("/api/projects/")) {
           const pid = decodeURIComponent(url.pathname.slice("/api/projects/".length));
           const removed = deleteProject(projectsConfigPath, pid);
+          await doroRunner.reset(pid);
           recordLog("移除项目", pid);
           tree.pushRegistrationToUpstream();
           sendJson(req, res, 200, { ok: true, removed });
-          return;
-        }
-
-        if (req.method === "GET" && url.pathname === "/api/backups") {
-          sendJson(req, res, 200, { ok: true, ...backupPage(bridgeRoot, url.searchParams.get("page"), url.searchParams.get("reserve") === "1") });
-          return;
-        }
-
-        if (req.method === "POST" && url.pathname === "/api/backups/cleanup") {
-          const body = JSON.parse(await readBody(req));
-          checkConfiguration();
-          sendJson(req, res, 200, { ok: true, ...cleanupBackups(bridgeRoot, body.revision, body.reserve === true) });
-          return;
-        }
-
-        if (req.method === "POST" && url.pathname === "/api/backups/recovery") {
-          const body = JSON.parse(await readBody(req));
-          try {
-            const cfg = getProject(projectsConfigPath, body.project);
-            sendJson(req, res, 200, { ok: true, point: getRecoveryPoint(bridgeRoot, cfg, body.backupId) });
-          } catch {
-            sendJson(req, res, 404, { ok: false, error: "恢复点不存在、已损坏或无权访问" });
-          }
-          return;
-        }
-        if (req.method === "POST" && url.pathname === "/api/backups/rollback") {
-          const body = JSON.parse(await readBody(req));
-          const projectCfg = getProject(projectsConfigPath, body.project);
-          checkConfiguration();
-          const result = rollbackBackup(bridgeRoot, projectCfg, body.backupId, body.confirmation);
-          recordLog(result.ok ? "一键还原" : "还原未完成", `${body.project} <- ${body.backupId}`);
-          sendJson(req, res, 200, result);
           return;
         }
 
@@ -1073,6 +1009,7 @@ export function createBridgeServer(options = {}) {
 
         if (req.method === "POST" && url.pathname === "/api/settings") {
           const body = JSON.parse(await readBody(req));
+          const current = loadSettings(bridgeRoot);
           const patch = {};
           if (typeof body.directEnabled === "boolean") patch.directEnabled = body.directEnabled;
           if (typeof body.advertiseLan === "boolean") patch.advertiseLan = body.advertiseLan;
@@ -1080,10 +1017,19 @@ export function createBridgeServer(options = {}) {
           if (typeof body.publicConsole === "boolean") patch.publicConsole = body.publicConsole;
           if (typeof body.mcpPathEnabled === "boolean") patch.mcpPathEnabled = body.mcpPathEnabled;
           if (body.p2p && typeof body.p2p === "object") {
-            const p2p = { ...(loadSettings(bridgeRoot).p2p || {}) };
+            const p2p = { ...(current.p2p || {}) };
             if (typeof body.p2p.enabled === "boolean") p2p.enabled = body.p2p.enabled;
             if (typeof body.p2p.upnp === "boolean") p2p.upnp = body.p2p.upnp;
             patch.p2p = p2p;
+          }
+          if (body.doro && typeof body.doro === "object" && !Array.isArray(body.doro)) {
+            const doroPatch = { ...(current.doro || {}) };
+            if (typeof body.doro.binPath === "string") doroPatch.binPath = body.doro.binPath.trim();
+            if (typeof body.doro.modulesDir === "string") doroPatch.modulesDir = body.doro.modulesDir.trim();
+            if (body.doro.timeoutMs !== undefined) doroPatch.timeoutMs = Number(body.doro.timeoutMs);
+            if (body.doro.maxResultBytes !== undefined) doroPatch.maxResultBytes = Number(body.doro.maxResultBytes);
+            if (body.doro.idleTtlMs !== undefined) doroPatch.idleTtlMs = Number(body.doro.idleTtlMs);
+            patch.doro = doroPatch;
           }
           if (Object.keys(patch).length) {
             saveSettings(bridgeRoot, patch);
@@ -1197,6 +1143,7 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
+    // MCP Transport Layer (aligned with LocalMCP src/server.js L770-935).
     const trimmedPath = url.pathname.replace(/\/+$/, "") || "/";
     const isBearerMcp = trimmedPath === "/mcp";
     const mcpSecretActive = loadSettings(bridgeRoot).mcpPathEnabled !== false && mcpPathToken.length >= 32;
@@ -1223,28 +1170,23 @@ export function createBridgeServer(options = {}) {
       const category = /text\/event-stream/i.test(accept) ? "stream" : /json/i.test(accept) ? "json" : /html/i.test(accept) ? "html" : "other";
       const stages = isPathSecretMcp ? geminiWindow().stages : null;
       res.once("finish", () => {
-        const { stage, method, version, error } = observation;
+        const { stage, method, version: obsVer, error } = observation;
         if (stages && stage && res.statusCode === 200 && !error) stages[stage] = true;
-        const protocol = version || req.headers["mcp-protocol-version"];
-        const safeVersion = SUPPORTED_MCP_VERSIONS.includes(protocol) ? protocol : "-";
-        const verb = ["GET", "HEAD", "OPTIONS", "POST"].includes(req.method) ? req.method : "other";
+        const protocol = obsVer || req.headers["mcp-protocol-version"] || "-";
+        const safeVersion = typeof protocol === "string" && /^\d{4}-\d{2}-\d{2}$/.test(protocol) ? protocol : "-";
+        const verb = ["GET", "HEAD", "OPTIONS", "POST", "DELETE"].includes(req.method) ? req.method : "other";
         recordLog(stages ? "MCP 私密路径" : "MCP", [verb, method || "probe", category, res.statusCode, safeVersion, error || "-"].join(" "));
       });
     }
+
     if (!isBearerMcp && !isPathSecretMcp) {
       sendJson(req, res, 404, { error: "Not found. Use POST /mcp, WS /ws/tree, WS /ws/direct, GET /health, or open /ui on localhost." });
       return;
     }
 
-    if (!mcpOriginAllowed(req) || (isPathSecretMcp && !mcpHostAllowed(req))) {
-      sendJson(req, res, 403, { error: "Forbidden origin or host." });
-      return;
-    }
-
-    const cors = mcpCorsHeaders(req, isPathSecretMcp);
-    const Allow = cors["Access-Control-Allow-Methods"];
+    const cors = corsHeaders();
     if (req.method === "OPTIONS") {
-      res.writeHead(204, { Allow, ...cors });
+      res.writeHead(204, { ...cors, Allow: "GET, HEAD, POST, DELETE, OPTIONS" });
       res.end();
       return;
     }
@@ -1255,91 +1197,199 @@ export function createBridgeServer(options = {}) {
         (typeof req.headers["x-secret-key"] === "string" ? req.headers["x-secret-key"].trim() : null))
       : null;
     const isQuerySecretAuthorized =
-      presentedMcpSecret !== null && mcpSecretActive && tokenEqual(mcpPathToken, presentedMcpSecret);
+      presentedMcpSecret !== null &&
+      ((mcpSecretActive && tokenEqual(mcpPathToken, presentedMcpSecret)) ||
+        (authMode === "bearer" && tokenEqual(authToken, presentedMcpSecret)));
     const hasExplicitWrongQuerySecret =
       presentedMcpSecret !== null && !isQuerySecretAuthorized && !bearerToken(req);
     const preAuthorized = isPathSecretMcp || isQuerySecretAuthorized;
 
     if (hasExplicitWrongQuerySecret || (!preAuthorized && !isClientAuthorized(req))) {
-      sendJson(req, res, 401, { error: "Unauthorized" }, {
-        "WWW-Authenticate": oauthChallenge(req),
-        ...cors
-      });
+      sendMcpJson(
+        res,
+        401,
+        { error: "Authorization required (valid secret-key or OAuth Bearer token)." },
+        { "WWW-Authenticate": oauthChallenge(req) },
+        req
+      );
       return;
     }
 
-    // Gemini-Bridge service.py dispatch (MIT, see NOTICE). Keep SSE on the unsupported transport.
-    if (isPathSecretMcp && req.method === "GET" && !/text\/event-stream/i.test(req.headers.accept || "")) {
-      gemini.acknowledge(req.headers["x-astra-probe"]);
-      sendRaw(req, res, 200, "ready", { ...cors, "Content-Type": "text/plain; charset=utf-8" });
-      return;
-    }
+    const authContext = {
+      kind: isPathSecretMcp
+        ? "path-secret"
+        : isQuerySecretAuthorized
+          ? "secret-key"
+          : authMode === "none"
+            ? "local"
+            : "bearer"
+    };
+
     if (req.method === "HEAD") {
-      res.writeHead(
-        200,
-        mergeHeadersWithVary(
-          {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-            "X-Accel-Buffering": "no",
-            "Content-Length": 0
-          },
-          cors
-        )
-      );
+      res.writeHead(200, {
+        ...cors,
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+        "Content-Length": 0
+      });
       res.end();
       return;
     }
 
-    if (req.method !== "POST") {
-      sendJson(req, res, 405, { error: "Method not allowed. Use POST." }, {
-        Allow,
-        ...cors
-      });
-      return;
-    }
+    if (req.method === "GET") {
+      const mcpSessionId = extractMcpSessionId(req);
+      const acceptHeader = String(req.headers.accept || "").toLowerCase();
+      const sessionEntry = mcpSessionId ? oauth.lookupMcpSession(mcpSessionId) : null;
+      if (sessionEntry && acceptHeader.includes("text/event-stream")) {
+        res.writeHead(200, {
+          ...cors,
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+          "Mcp-Session-Id": mcpSessionId
+        });
+        res.write(": connected\n\n");
+        const clientEntry = { res, sessionId: mcpSessionId, authContext };
+        mcpSseClients.add(clientEntry);
+        ensureMcpSseKeepAlive();
+        const cleanup = () => {
+          mcpSseClients.delete(clientEntry);
+          if (mcpSseClients.size === 0) stopMcpSseKeepAlive();
+        };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        return;
+      }
 
-    if (!isJsonContentType(req.headers["content-type"])) {
-      sendJson(
-        req,
+      if (isPathSecretMcp && !acceptHeader.includes("text/event-stream")) {
+        gemini.acknowledge(req.headers["x-astra-probe"]);
+        sendRaw(req, res, 200, "ready", { ...cors, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        return;
+      }
+
+      sendMcpJson(
         res,
-        415,
-        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: Content-Type must be application/json." } },
-        cors
+        405,
+        {
+          jsonrpc: "2.0",
+          error: {
+            code: -32000,
+            message:
+              "Method Not Allowed: provide a valid Mcp-Session-Id with Accept: text/event-stream for SSE notifications, or use stateless POST."
+          },
+          id: null
+        },
+        { Allow: "POST, DELETE, OPTIONS" },
+        req
       );
       return;
     }
 
-    let mcpBody;
-    try {
-      mcpBody = await readBody(req);
-    } catch (err) {
-      sendJson(req, res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } }, cors);
+    if (req.method === "DELETE") {
+      const mcpSessionId = extractMcpSessionId(req);
+      if (mcpSessionId) {
+        for (const client of mcpSseClients) {
+          if (client.sessionId === mcpSessionId) {
+            mcpSseClients.delete(client);
+            try {
+              client.res.end();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (mcpSseClients.size === 0) stopMcpSseKeepAlive();
+      }
+      sendMcpJson(res, 200, { ok: true }, {}, req);
       return;
     }
+
+    if (req.method !== "POST") {
+      sendMcpJson(res, 405, { error: "Method not allowed." }, { Allow: "GET, HEAD, POST, DELETE, OPTIONS" }, req);
+      return;
+    }
+
+    if (!isJsonContentType(req.headers["content-type"])) {
+      sendMcpJson(res, 415, { error: "Expected JSON" }, {}, req);
+      return;
+    }
+
+    let body;
+    try {
+      body = await readRpcBody(req);
+    } catch (error) {
+      sendMcpJson(
+        res,
+        error instanceof RangeError ? 413 : 400,
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid request body" } },
+        {},
+        req
+      );
+      return;
+    }
+
+    const bodyMethod = !Array.isArray(body) && body && typeof body === "object" ? body.method : undefined;
+    observation.method = ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call", "server/discover"].includes(bodyMethod)
+      ? bodyMethod
+      : "other";
+    if (bodyMethod === "initialize") {
+      observation.version = String(body?.params?.protocolVersion || DEFAULT_MCP_VERSION);
+      observation.stage = "initialized";
+    } else if (bodyMethod === "tools/list") {
+      observation.stage = "discovered";
+    }
+
     const disconnect = new AbortController();
     res.once("close", () => disconnect.abort());
-    const mcpRes = await handleMcp({
-      signal: disconnect.signal,
-      headers: req.headers,
-      bodyText: mcpBody,
-      observation,
-      preAuthorized
+    const registry = createMcpRegistry({ signal: disconnect.signal, observation });
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Accel-Buffering", "no");
+
+    if (await handleModernRpc(req, res, body, registry, authContext, MCP_STATE)) return;
+    if (await handleClassicStatelessRpc(req, res, body, registry, authContext, MCP_STATE, oauth)) return;
+
+    const isInitializeRequest = Array.isArray(body)
+      ? body.some((item) => item?.method === "initialize")
+      : body?.method === "initialize";
+    if (!isInitializeRequest) {
+      const echoHeaders = buildMcpSessionEchoHeaders(req, res);
+      if (echoHeaders["Mcp-Session-Id"]) {
+        res.setHeader("Mcp-Session-Id", echoHeaders["Mcp-Session-Id"]);
+      }
+    }
+
+    const [mcpServer, StreamableHTTPServerTransport] = await Promise.all([
+      createStatelessMcpServer(registry, authContext, MCP_STATE, { includeInstructions: isInitializeRequest }),
+      loadStreamableHttpTransport()
+    ]);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true
     });
-    const mcpTransportHeaders = mergeHeadersWithVary(
-      {
-        "Cache-Control": "no-store",
-        "X-Accel-Buffering": "no",
-        ...cors
-      },
-      mcpRes.headers
-    );
-    sendRaw(req, res, mcpRes.status, mcpRes.bodyText, mcpTransportHeaders);
+
+    res.on("close", () => {
+      transport.close().catch(() => {});
+      mcpServer.close().catch(() => {});
+    });
+
+    try {
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } catch {
+      if (!res.headersSent) {
+        sendMcpJson(res, 500, { error: "Internal server error" }, {}, req);
+      }
+    }
   });
 
   serverRef = server;
-  server.keepAliveTimeout = options.keepAliveTimeoutMs ?? 65_000;
-  server.headersTimeout = options.headersTimeoutMs ?? 66_000;
+  server.keepAliveTimeout = options.keepAliveTimeoutMs ?? 120_000;
+  server.headersTimeout = options.headersTimeoutMs ?? 125_000;
 
   const remote = createRemoteManager({
     identity: loadIdentity(bridgeRoot),
@@ -1394,9 +1444,14 @@ export function createBridgeServer(options = {}) {
 
   const origClose = server.close.bind(server);
   server.close = (...args) => {
+    const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+    closeAllMcpSseClients();
+    const doroDone = doroRunner.shutdown().catch(() => {});
     tunnel.stop();
     tree.shutdown();
-    const res = origClose(...args);
+    const res = origClose((err) => {
+      if (cb) doroDone.finally(() => cb(err));
+    });
     if (typeof server.closeAllConnections === "function") {
       server.closeAllConnections();
     }
@@ -1404,6 +1459,7 @@ export function createBridgeServer(options = {}) {
   };
 
   server.tree = tree;
+  server.doro = doroRunner;
   return server;
 }
 

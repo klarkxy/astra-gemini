@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --test test/backups.test.mjs",
+    "test": "node --test test/poll.test.mjs",
     "build": "npm run typecheck && vite build",
     "typecheck": "tsc --noEmit"
   },

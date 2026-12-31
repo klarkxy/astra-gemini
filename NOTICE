@@ -1,7 +1,10 @@
 Astra Gemini
 Copyright 2026 Klarkxy
 
-The classic RPC dispatcher in src/classic-rpc.mjs adapts LocalMCP.
+The MCP transport, protocol dispatch, SSE session management, and OAuth 2.1
+handlers in src/mcp-protocol.mjs, src/oauth.mjs, and src/server.mjs adapt
+LocalMCP (src/server.js, src/core/protocol.js, src/core/auth.js, and
+src/tools/registry.js).
 Copyright 2026 Tong Li (QuietPhoenix / @ssesweb)
 https://github.com/ssesweb/local-mcp/tree/90f06d81cd778bf98c36fe07f3f564c571880e59
 See third_party/local-mcp/LICENSE (Apache-2.0), third_party/local-mcp/NOTICE
@@ -13,8 +16,12 @@ Copyright (c) 2026 Sword-New-New
 https://github.com/Sword-New-New/Gemini-Bridge/tree/6b89efcbd367b5a2b5f9f57ccdf103b4e14088d3dbcae15d5adff3f4ce48b9cd
 See third_party/Gemini-Bridge/LICENSE (MIT).
 
+MCP server/client transport uses the official @modelcontextprotocol/sdk (MIT)
+and zod (MIT). Code execution delegates to an external `doro` binary invoked
+over stdio MCP.
+
 Windows distributions include unmodified Node.js (Node.js contributors,
 MIT and included third-party terms, runtime/node.LICENSE) and cloudflared
 (Cloudflare, Inc., Apache-2.0, runtime/cloudflared.LICENSE). See
 runtime.json for versions, upstream locations and checksums. Git for
-Windows is optional and distributed separately.
+Windows and doro are optional and distributed separately.
