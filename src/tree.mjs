@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import { acceptWebSocketUpgrade, connectWebSocket } from "./ws.mjs";
-import { MAX_RUN_CODE_TIMEOUT_MS } from "./doro-runner.mjs";
 
 export const PROTOCOL_VERSION = 1;
+const MAX_RUN_CODE_TIMEOUT_MS = 600_000;
 
 class UnsentFrameError extends Error {}
 

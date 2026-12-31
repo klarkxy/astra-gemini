@@ -495,6 +495,9 @@ export function createDoroRunner({
 
     const doroSettings = currentDoroSettings();
     const probeInfo = await probeDoroAsync(resolveDoroBinary(doroBin, doroSettings.binPath));
+    if (shuttingDown) {
+      throw new Error("Doro runner is shutting down.");
+    }
     signal?.throwIfAborted();
     if (!probeInfo.available) {
       throw new Error(`doro 不可用：${probeInfo.error || "请先安装 doro 或在设置中配置正确路径。"}`);
@@ -505,11 +508,17 @@ export function createDoroRunner({
     if (existing && !existing.closed) {
       if (existing.configHash === spec.configHash) {
         await existing.startupPromise;
+        if (shuttingDown) {
+          throw new Error("Doro runner is shutting down.");
+        }
         if (!existing.closed && existing.ready) {
           return existing;
         }
       } else {
         await closeWorker(existing, { silent: true });
+        if (shuttingDown) {
+          throw new Error("Doro runner is shutting down.");
+        }
       }
     }
 

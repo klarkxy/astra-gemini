@@ -323,13 +323,21 @@ test("OAuth full flow: DCR -> authorize (password + approve/pin + URL credential
     assert.match(getAuth.text, /name="approve"/);
     assert.ok(getAuth.csrf);
 
-    // approve=1 + pin pasted as full URL extracts credential and issues stateless astra_ac_ code
-    const pinAuth = await postAuthorize(base, {
+    // approve=1 + valid CSRF + pin pasted as full URL extracts credential and issues astra_ac_ code
+    const pinParams = {
       client_id: clientId,
       redirect_uri: redirectUri,
+      response_type: "code",
       code_challenge: pinChallenge,
       code_challenge_method: "S256",
-      state: "pin-state",
+      state: "pin-state"
+    };
+    const pinPage = await getAuthorize(base, pinParams);
+    assert.equal(pinPage.status, 200);
+    assert.ok(pinPage.csrf);
+    const pinAuth = await postAuthorize(base, {
+      ...pinParams,
+      csrf: pinPage.csrf,
       approve: "1",
       pin: `https://astra.example.com/mcp?secret-key=${clientToken}`
     });
@@ -654,10 +662,14 @@ test("OAuth security: XSS, CSRF/approve gating, explicit publicUrl issuer pinnin
     assert.equal(badCsrf.status, 403);
     assert.equal(badCsrf.location, null);
 
-    // Missing both csrf and approve=1 is rejected unconditionally.
+    // Missing CSRF is rejected unconditionally, even when approve=1 is supplied.
     const noCsrfWithOrigin = await postAuthorize(base, { ...authParams, password: clientToken }, { Origin: base });
     assert.equal(noCsrfWithOrigin.status, 403);
     assert.equal(noCsrfWithOrigin.location, null);
+
+    const noCsrfWithApprove = await postAuthorize(base, { ...authParams, approve: "1", pin: clientToken }, { Origin: base });
+    assert.equal(noCsrfWithApprove.status, 403);
+    assert.equal(noCsrfWithApprove.location, null);
 
     const noCsrfHeaderless = await postAuthorize(base, { ...authParams, password: clientToken });
     assert.equal(noCsrfHeaderless.status, 403);
@@ -903,6 +915,17 @@ test("AUTH_MODE=none blocks cross-origin browser requests with 403, echoes loopb
     assert.equal(localPost.status, 200);
     assert.equal(localPost.headers.get("access-control-allow-origin"), loopbackOrigin);
     await localPost.json();
+
+    // Forwarded loopback port (e.g. docker -p 8080:3939) is also accepted under AUTH_MODE=none
+    const forwardedOrigin = "http://localhost:8080";
+    const fwdPost = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: forwardedOrigin },
+      body: pingPayload
+    });
+    assert.equal(fwdPost.status, 200);
+    assert.equal(fwdPost.headers.get("access-control-allow-origin"), forwardedOrigin);
+    await fwdPost.json();
 
     const reg = await registerClient(base, { redirect_uris: ["https://client.example.com/cb"] });
     assert.equal(reg.status, 201);

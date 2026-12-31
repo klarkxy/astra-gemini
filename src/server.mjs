@@ -1191,19 +1191,15 @@ export function createBridgeServer(options = {}) {
       }
       const origin = request.headers.origin;
       if (origin === undefined) return true;
-      const normalized = String(origin).trim().toLowerCase();
-      const localPort = request.socket?.localPort || serverRef?.address?.()?.port || port;
-      const allowed = new Set([
-        `http://127.0.0.1:${localPort}`,
-        `http://localhost:${localPort}`,
-        `http://[::1]:${localPort}`
-      ]);
-      if (Number(localPort) === 80) {
-        allowed.add("http://127.0.0.1");
-        allowed.add("http://localhost");
-        allowed.add("http://[::1]");
+      let parsed;
+      try {
+        parsed = new URL(String(origin).trim());
+      } catch {
+        return false;
       }
-      return allowed.has(normalized);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const host = parsed.hostname.toLowerCase();
+      return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
     }
 
     if (authMode === "none" && !isAllowedNoAuthOrigin(req)) {
@@ -1240,20 +1236,27 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
-    const presentedMcpSecret = isBearerMcp
-      ? (url.searchParams.get("secret-key") ??
-        url.searchParams.get("key") ??
-        (typeof req.headers["x-secret-key"] === "string" ? req.headers["x-secret-key"].trim() : null))
+    const querySecret = isBearerMcp
+      ? (url.searchParams.get("secret-key") ?? url.searchParams.get("key"))
+      : null;
+    const headerSecret = isBearerMcp && typeof req.headers["x-secret-key"] === "string"
+      ? req.headers["x-secret-key"].trim()
       : null;
     const isQuerySecretAuthorized =
-      presentedMcpSecret !== null &&
-      ((mcpSecretActive && tokenEqual(mcpPathToken, presentedMcpSecret)) ||
-        (authMode === "bearer" && tokenEqual(authToken, presentedMcpSecret)));
-    const hasExplicitWrongQuerySecret =
-      presentedMcpSecret !== null && !isQuerySecretAuthorized && !bearerToken(req);
-    const preAuthorized = isPathSecretMcp || isQuerySecretAuthorized;
+      querySecret !== null && mcpSecretActive && tokenEqual(mcpPathToken, querySecret);
+    const isHeaderSecretAuthorized =
+      headerSecret !== null &&
+      ((mcpSecretActive && tokenEqual(mcpPathToken, headerSecret)) ||
+        (authMode === "bearer" && tokenEqual(authToken, headerSecret)));
+    const hasExplicitWrongSecret =
+      ((querySecret !== null && !isQuerySecretAuthorized) ||
+        (headerSecret !== null && !isHeaderSecretAuthorized)) &&
+      !isQuerySecretAuthorized &&
+      !isHeaderSecretAuthorized &&
+      !bearerToken(req);
+    const preAuthorized = isPathSecretMcp || isQuerySecretAuthorized || isHeaderSecretAuthorized;
 
-    if (hasExplicitWrongQuerySecret || (!preAuthorized && !isClientAuthorized(req))) {
+    if (hasExplicitWrongSecret || (!preAuthorized && !isClientAuthorized(req))) {
       sendMcpJson(
         res,
         401,
@@ -1268,7 +1271,7 @@ export function createBridgeServer(options = {}) {
     const authContext = {
       kind: isPathSecretMcp
         ? "path-secret"
-        : isQuerySecretAuthorized
+        : (isQuerySecretAuthorized || isHeaderSecretAuthorized)
           ? "secret-key"
           : authMode === "none"
             ? "local"

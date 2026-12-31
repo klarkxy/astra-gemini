@@ -949,18 +949,26 @@ test("MCP secret-key query/header auth and Gemini URL token encoding edge cases"
   try {
     {
       const bridgeState = makeBridge("query-secret");
+      const capSecret = "q".repeat(64);
       const server = createBridgeServer({
         bridgeRoot: bridgeState,
         nodeId: "qsec",
         authMode: "bearer",
-        authToken: "custom-tok"
+        authToken: "custom-tok",
+        mcpPathToken: capSecret
       });
       await listenOn(server);
       const base = `http://127.0.0.1:${server.address().port}`;
       try {
-        const viaQuery = await postInit(`${base}/mcp?secret-key=custom-tok`);
-        assert.equal(viaQuery.status, 200);
-        assert.equal((await viaQuery.json()).result.serverInfo.name, "astra-gemini");
+        // Long-lived Bearer authToken must not be accepted in URL query strings.
+        const authViaQuery = await postInit(`${base}/mcp?secret-key=custom-tok`);
+        assert.equal(authViaQuery.status, 401);
+        await authViaQuery.text();
+
+        // Dedicated mcpPathToken works in ?secret-key=, while authToken works via x-secret-key header.
+        const capViaQuery = await postInit(`${base}/mcp?secret-key=${capSecret}`);
+        assert.equal(capViaQuery.status, 200);
+        assert.equal((await capViaQuery.json()).result.serverInfo.name, "astra-gemini");
 
         const viaHeader = await postInit(`${base}/mcp`, { "x-secret-key": "custom-tok" });
         assert.equal(viaHeader.status, 200);

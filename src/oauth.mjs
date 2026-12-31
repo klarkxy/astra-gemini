@@ -1003,10 +1003,7 @@ export function createOAuthServer({
       sendAuthorizeError(req, res, 400, "invalid_request", err.message);
       return;
     }
-    const approveFlag = params.get("approve") === "1";
-    const fields = parseAuthorizeFields(params, {
-      defaultResponseType: approveFlag ? "code" : ""
-    });
+    const fields = parseAuthorizeFields(params);
     const validated = validateAuthorizeFields(req, fields);
     if (validated.error) {
       sendAuthorizeError(req, res, validated.error.status, validated.error.error, validated.error.description);
@@ -1014,13 +1011,12 @@ export function createOAuthServer({
     }
     const csrf = computeCsrf(fields);
     const providedCsrf = params.get("csrf");
-    if (providedCsrf !== null && providedCsrf !== "") {
-      if (!timingSafeEqualStr(providedCsrf, csrf)) {
-        sendAuthorizeError(req, res, 403, "access_denied", "Invalid CSRF token.");
-        return;
-      }
-    } else if (!approveFlag) {
+    if (!providedCsrf) {
       sendAuthorizeError(req, res, 403, "access_denied", "Missing CSRF token.");
+      return;
+    }
+    if (!timingSafeEqualStr(providedCsrf, csrf)) {
+      sendAuthorizeError(req, res, 403, "access_denied", "Invalid CSRF token.");
       return;
     }
 

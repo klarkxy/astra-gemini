@@ -42,7 +42,7 @@ docker compose up -d
 ### Windows 托盘与便携包
 
 - 源码启动双击 `Start-AstraGemini.cmd`（需要 Node.js >= 25）。
-- 构建 Windows 便携包运行 `npm run package:windows`（输出到 `dist/`，含 `package.json`、`package-lock.json` 与全部 `src/*.mjs`）。
+- 构建 Windows 便携包前先在仓库根目录执行 `npm install`（或 `npm ci`），再运行 `npm run package:windows`（输出到 `dist/`，含 `package.json`、`package-lock.json`、生产依赖 `node_modules/` 与全部 `src/*.mjs`，解压后双击 `Start-Portable.cmd` 即可离线启动）。
 
 ## 数据目录和旧版迁移
 
