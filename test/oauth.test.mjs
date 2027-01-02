@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -916,16 +917,53 @@ test("AUTH_MODE=none blocks cross-origin browser requests with 403, echoes loopb
     assert.equal(localPost.headers.get("access-control-allow-origin"), loopbackOrigin);
     await localPost.json();
 
-    // Forwarded loopback port (e.g. docker -p 8080:3939) is also accepted under AUTH_MODE=none
-    const forwardedOrigin = "http://localhost:8080";
-    const fwdPost = await fetch(`${base}/mcp`, {
+    // Different loopback port or https loopback (not matching Host or publicUrl) is rejected with 403
+    const otherPortPost = await fetch(`${base}/mcp`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: forwardedOrigin },
+      headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:5173" },
       body: pingPayload
     });
+    assert.equal(otherPortPost.status, 403);
+    assert.equal(otherPortPost.headers.get("access-control-allow-origin"), null);
+    await otherPortPost.text();
+
+    const httpsLoopbackPost = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: `https://127.0.0.1:${port}` },
+      body: pingPayload
+    });
+    assert.equal(httpsLoopbackPost.status, 403);
+    assert.equal(httpsLoopbackPost.headers.get("access-control-allow-origin"), null);
+    await httpsLoopbackPost.text();
+
+    // Forwarded loopback port (e.g. docker -p 8080:3939, where browser sends Host: localhost:8080) is accepted
+    const forwardedOrigin = "http://localhost:8080";
+    const fwdPost = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/mcp",
+          method: "POST",
+          headers: {
+            Host: "localhost:8080",
+            "Content-Type": "application/json",
+            Origin: forwardedOrigin,
+            "Content-Length": Buffer.byteLength(pingPayload)
+          }
+        },
+        (res) => {
+          let raw = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => (raw += chunk));
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: raw }));
+        }
+      );
+      req.on("error", reject);
+      req.end(pingPayload);
+    });
     assert.equal(fwdPost.status, 200);
-    assert.equal(fwdPost.headers.get("access-control-allow-origin"), forwardedOrigin);
-    await fwdPost.json();
+    assert.equal(fwdPost.headers["access-control-allow-origin"], forwardedOrigin);
 
     const reg = await registerClient(base, { redirect_uris: ["https://client.example.com/cb"] });
     assert.equal(reg.status, 201);

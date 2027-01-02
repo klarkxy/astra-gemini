@@ -1185,6 +1185,16 @@ export function createBridgeServer(options = {}) {
       return;
     }
 
+    function isLoopbackHost(hostname) {
+      const h = String(hostname || "").toLowerCase();
+      return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+    }
+
+    function normalizedPort(urlObj) {
+      if (urlObj.port) return urlObj.port;
+      return urlObj.protocol === "https:" ? "443" : "80";
+    }
+
     function isAllowedNoAuthOrigin(request) {
       if (String(request.headers["sec-fetch-site"] || "").trim().toLowerCase() === "cross-site") {
         return false;
@@ -1197,9 +1207,30 @@ export function createBridgeServer(options = {}) {
       } catch {
         return false;
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-      const host = parsed.hostname.toLowerCase();
-      return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+      const pub = configuredPublicUrl();
+      if (pub) {
+        try {
+          if (parsed.origin === new URL(pub).origin) return true;
+        } catch {
+          // ignore malformed configured publicUrl
+        }
+      }
+      if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname)) return false;
+      const originPort = normalizedPort(parsed);
+      const localPort = request.socket?.localPort ? String(request.socket.localPort) : "";
+      if (localPort && originPort === localPort) return true;
+      const hostHeader = String(request.headers.host || "").trim();
+      if (hostHeader) {
+        try {
+          const reqUrl = new URL(`http://${hostHeader}`);
+          if (isLoopbackHost(reqUrl.hostname) && originPort === normalizedPort(reqUrl)) {
+            return true;
+          }
+        } catch {
+          // ignore malformed Host header
+        }
+      }
+      return false;
     }
 
     if (authMode === "none" && !isAllowedNoAuthOrigin(req)) {

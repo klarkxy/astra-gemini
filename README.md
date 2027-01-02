@@ -12,7 +12,7 @@
 - **标准 Streamable HTTP + OAuth 2.1 传输层**：
   - 集成官方 `@modelcontextprotocol/sdk` `Server` + `StreamableHTTPServerTransport`，结合经典无状态快速路径与现代协议分发，完整支持 `OPTIONS` CORS、`POST`、`GET` SSE 通知流（带 `Mcp-Session-Id` 与 25s 保活）、`DELETE` 会话清理与 `HEAD` 探活，接受任意客户端 `MCP-Protocol-Version`。
   - 完整 OAuth 2.1 闭环：`/.well-known/oauth-protected-resource`、`/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server`、`/.well-known/openid-configuration`、动态客户端注册 `/oauth/register`、PKCE S256 `/oauth/authorize`（支持粘贴完整链接自动提取密钥）与 `/oauth/token`（支持 `refresh_token` 轮换与重放吊销，HMAC 无状态令牌重启不掉线、轮换 `ASTRA_TOKEN` 立即作废）。
-  - 同时兼容免 OAuth 路径密钥 `/mcp/<mcpPathToken>`、`x-secret-key` / `?secret-key=` 与 Bearer Token 接入。
+  - 同时兼容免 OAuth 路径密钥 `/mcp/<mcpPathToken>`、`x-secret-key` 请求头与 Bearer Token 接入；查询参数 `?secret-key=` / `?key=` 仅接受已启用且长度不少于 32 的路径密钥 `mcpPathToken`（不接受 `ASTRA_TOKEN`）。
 - **多机树状组网与 P2P 代理**：支持多节点通过 `wss://…/ws/tree` 级联与直连升级，以及通过牵线服务转发 `/remote/<target>/mcp` 请求。
 - **本地管理控制台（`src/ui.html`）**：内置单文件控制台，涵盖概览、接入客户端、Doro 引擎（探测状态、参数配置、活跃窗口重置）、本地项目、星图组网与自检日志。
 
@@ -56,7 +56,7 @@ docker compose up -d
 
 1. **标准 OAuth 2.1（推荐）**：启动公网隧道或配置固定公网 HTTPS 地址，在客户端填写 `https://<host>/mcp`，客户端自动通过 `/.well-known/oauth-protected-resource/mcp` 与 `/oauth/register` 完成动态注册和 PKCE S256 授权。
 2. **免 OAuth 私密路径**：在控制台「接入客户端」启用路径密钥并确认公网探测通过后，使用 `https://<host>/mcp/<token>`。
-3. **Bearer Token / Secret Key**：本地或 CLI 客户端可直接向 `http://127.0.0.1:3939/mcp` 发送 `Authorization: Bearer <ASTRA_TOKEN>` 或 `x-secret-key`。
+3. **Bearer Token / Secret Key**：本地或 CLI 客户端可直接向 `http://127.0.0.1:3939/mcp` 发送 `Authorization: Bearer <ASTRA_TOKEN>` 或 `x-secret-key` 请求头；查询参数 `?secret-key=` / `?key=` 仅接受已启用且长度不少于 32 的 `mcpPathToken`（由 Docker/Windows 启动器自动生成或通过 `ASTRA_MCP_PATH_TOKEN` 配置，不接受 `ASTRA_TOKEN`）。
 
 验证工具列表应返回 `list_projects` 与 `run_code`。
 
