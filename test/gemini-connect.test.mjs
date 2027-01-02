@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { handleClassicStatelessRpc } from "../src/classic-rpc.mjs";
+import { handleClassicStatelessRpc } from "../src/mcp-protocol.mjs";
 import { createBridgeServer } from "../src/server.mjs";
 import { createTunnelManager } from "../src/tunnel.mjs";
 
@@ -15,7 +15,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 function makeTempBridgeRoot(tmpBase, name) {
   const dir = path.join(tmpBase, name);
-  fs.cpSync(path.join(REPO_ROOT, "sdks"), path.join(dir, "sdks"), { recursive: true });
+  fs.mkdirSync(dir, { recursive: true });
   fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(dir, "src"), "junction");
   fs.writeFileSync(path.join(dir, "projects.json"), "{}", "utf8");
   return dir;
@@ -49,6 +49,34 @@ function rawHttp(port, reqPath, { method = "GET", headers = {}, body = "" } = {}
   });
 }
 
+function openSse(port, reqPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers },
+      (res) => {
+        let data = "";
+        let resolved = false;
+        const closed = new Promise((done) => res.once("end", done));
+        res.on("data", (chunk) => {
+          data += chunk.toString("utf8");
+          if (!resolved && data.includes(": connected")) {
+            resolved = true;
+            resolve({ status: res.statusCode, headers: res.headers, data, req, res, closed });
+          }
+        });
+        res.once("end", () => {
+          if (!resolved) {
+            resolved = true;
+            resolve({ status: res.statusCode, headers: res.headers, data, req, res, closed });
+          }
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 function makeFakeProc() {
   const proc = new EventEmitter();
   proc.stdout = new EventEmitter();
@@ -72,7 +100,7 @@ async function waitUntil(fn, timeoutMs = 2000) {
   return false;
 }
 
-test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-body probe, and query secret aliases", async () => {
+test("LocalMCP-aligned transport: CORS *, arbitrary MCP-Protocol-Version, Mcp-Session-Id SSE GET/DELETE, HEAD probe, and 2-tool surface", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-gemini25-"));
   const bridgeRoot = makeTempBridgeRoot(tmpBase, "bridge");
   const secret = "a".repeat(64);
@@ -91,10 +119,10 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    assert.equal(server.keepAliveTimeout, 65_000);
-    assert.equal(server.headersTimeout, 66_000);
+    assert.equal(server.keepAliveTimeout, 120_000);
+    assert.equal(server.headersTimeout, 125_000);
 
-    // 1. HEAD probes return exact status codes with zero wire body bytes (RFC 9110)
+    // 1. HEAD probes return exact status codes with zero wire body bytes
     const headHealth = await rawHttp(port, "/health", { method: "HEAD" });
     assert.equal(headHealth.status, 200);
     assert.equal(headHealth.rawBytes, 0);
@@ -103,7 +131,11 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
     const headUnauth = await rawHttp(port, "/mcp", { method: "HEAD" });
     assert.equal(headUnauth.status, 401);
     assert.equal(headUnauth.rawBytes, 0);
-    assert.equal(headUnauth.headers["www-authenticate"], `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp"`);
+    assert.equal(headUnauth.headers["access-control-allow-origin"], "*");
+    assert.equal(
+      headUnauth.headers["www-authenticate"],
+      `Bearer resource_metadata="http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp"`
+    );
 
     const headWrongCap = await rawHttp(port, `/mcp/${"f".repeat(64)}`, { method: "HEAD" });
     assert.equal(headWrongCap.status, 404);
@@ -118,39 +150,33 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
     assert.equal(headValidQuery.status, 200);
     assert.equal(headValidQuery.rawBytes, 0);
 
+    // 2. OPTIONS returns 204 with CORS * and /mcp allows arbitrary Origin/Host (no 403 block)
     const cap = "/mcp/" + secret;
-    assert.equal((await rawHttp(port, cap)).status, 200);
-    for (const method of ["HEAD", "GET"]) {
-      const bare = await rawHttp(port, "/mcp", { method });
-      assert.equal(bare.status, 401);
-      assert.match(bare.headers["www-authenticate"], /resource_metadata=/);
-      const wrong = await rawHttp(port, cap + "x", { method });
-      assert.equal(wrong.status, 404);
-      assert.equal(wrong.headers["www-authenticate"], undefined);
-      for (const headers of [{ Origin: "https://bad.invalid" }, { Host: "bad.invalid" }]) {
-        assert.equal((await rawHttp(port, cap, { method, headers })).status, 403);
-      }
-    }
-    async function probes() {
-      for (const Accept of ["*/*", "text/html", "application/json", "text/event-stream", "application/json, TEXT/Event-Stream;q=0.8"]) {
-        const r = await rawHttp(port, cap, { headers: { Accept } });
-        assert.match(r.headers.vary, /Accept(?:,|$)/i);
-        assert.match(r.headers.vary, /Origin/i);
-        assert.equal(r.headers["cache-control"], "no-store");
-        if (/event-stream/i.test(Accept)) {
-          assert.equal(r.status, 405);
-          assert.notEqual(r.text, "ready");
-        } else {
-          assert.equal(r.status, 200);
-          assert.match(r.headers["content-type"], /^text\/plain/);
-          assert.equal(r.text, "ready");
-        }
-      }
-    }
-    await probes();
+    const opt = await rawHttp(port, "/mcp", { method: "OPTIONS", headers: { Origin: "https://any-client.example" } });
+    assert.equal(opt.status, 204);
+    assert.equal(opt.headers["access-control-allow-origin"], "*");
+    assert.match(opt.headers["access-control-expose-headers"] || "", /Mcp-Session-Id/);
 
-    // 2. Full MCP 2025-11-25 handshake over Capability URL and ?secret-key= / ?key= / X-Secret-Key
+    for (const headers of [{ Origin: "https://any-origin.example" }, { Host: "custom-proxy.example" }]) {
+      const r = await rawHttp(port, cap, { method: "GET", headers });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers["access-control-allow-origin"], "*");
+      assert.equal(r.text, "ready");
+    }
+
+    // Without valid Mcp-Session-Id, GET /mcp (or GET /mcp/<secret> with Accept: text/event-stream) returns 405
+    const bareGet = await rawHttp(port, "/mcp", { headers: { Authorization: "Bearer bearer-tok" } });
+    assert.equal(bareGet.status, 405);
+    assert.equal(bareGet.headers.allow, "POST, DELETE, OPTIONS");
+
+    const capSseNoSid = await rawHttp(port, cap, { headers: { Accept: "text/event-stream" } });
+    assert.equal(capSseNoSid.status, 405);
+    assert.equal(capSseNoSid.headers.allow, "POST, DELETE, OPTIONS");
+
+    // 3. Handshake over Bearer, Capability URL, ?secret-key=, ?key=, X-Secret-Key
+    //    Accepts newer MCP-Protocol-Version (e.g. 2026-09-01), issues Mcp-Session-Id, exposes strictly 2 tools.
     for (const [url, extraHeaders] of [
+      [`${base}/mcp`, { Authorization: "Bearer bearer-tok" }],
       [`${base}/mcp/${secret}`, {}],
       [`${base}/mcp?secret-key=${secret}`, {}],
       [`${base}/mcp?key=${secret}`, {}],
@@ -169,53 +195,97 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
           id: 1,
           method: "initialize",
           params: {
-            protocolVersion: "2025-11-25",
+            protocolVersion: "2026-09-01",
             capabilities: {},
-            clientInfo: { name: "gemini-connected-apps", version: "1.0.0" }
+            clientInfo: { name: "gemini-connected-apps", version: "2.0.0" }
           }
         })
       });
       assert.equal(initRes.status, 200);
+      assert.equal(initRes.headers.get("access-control-allow-origin"), "*");
       assert.equal(initRes.headers.get("x-accel-buffering"), "no");
       assert.equal(initRes.headers.get("cache-control"), "no-store");
       assert.match(initRes.headers.get("access-control-expose-headers") || "", /Mcp-Session-Id/);
+      const sid = initRes.headers.get("mcp-session-id");
+      assert.match(sid || "", /^astra_sid_/);
       const initJson = await initRes.json();
-      assert.equal(initJson.result.protocolVersion, "2025-11-25");
+      assert.equal(initJson.result.protocolVersion, "2026-09-01");
 
       const notifRes = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "MCP-Protocol-Version": "2025-11-25",
-          "Mcp-Session-Id": "gem_sid_12345",
+          "MCP-Protocol-Version": "2026-09-01",
+          "Mcp-Session-Id": sid,
           ...extraHeaders
         },
         body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
       });
       assert.equal(notifRes.status, 202);
-      assert.equal(notifRes.headers.get("mcp-session-id"), "gem_sid_12345");
+      assert.equal(notifRes.headers.get("mcp-session-id"), sid);
       assert.equal(await notifRes.text(), "");
 
       const toolsRes = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "MCP-Protocol-Version": "2025-11-25",
-          "Mcp-Session-Id": "gem_sid_12345",
+          "MCP-Protocol-Version": "2026-09-01",
+          "Mcp-Session-Id": sid,
           Origin: "https://developers.google.com",
           ...extraHeaders
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
       });
       assert.equal(toolsRes.status, 200);
-      assert.equal(toolsRes.headers.get("mcp-session-id"), "gem_sid_12345");
-      assert.equal(toolsRes.headers.get("access-control-allow-origin"), "https://developers.google.com");
+      assert.equal(toolsRes.headers.get("mcp-session-id"), sid);
+      assert.equal(toolsRes.headers.get("access-control-allow-origin"), "*");
       const toolsJson = await toolsRes.json();
-      assert.equal(toolsJson.result.tools.length, 5);
-      await probes();
+      assert.deepEqual(
+        toolsJson.result.tools.map((tool) => tool.name),
+        ["list_projects", "run_code"]
+      );
     }
 
-    // Wrong query secret fails closed with 401
+    // 4. GET /mcp with valid Mcp-Session-Id + Accept: text/event-stream opens SSE, DELETE /mcp closes it
+    const initForSse = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer bearer-tok" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } })
+    });
+    const sseSid = initForSse.headers.get("mcp-session-id");
+    assert.ok(sseSid);
+    await initForSse.json();
+
+    const sse = await openSse(port, "/mcp", {
+      Authorization: "Bearer bearer-tok",
+      Accept: "text/event-stream",
+      "Mcp-Session-Id": sseSid
+    });
+    assert.equal(sse.status, 200);
+    assert.match(sse.headers["content-type"] || "", /text\/event-stream/);
+    assert.equal(sse.headers["mcp-session-id"], sseSid);
+    assert.match(sse.data, /: connected/);
+
+    const delRes = await fetch(`${base}/mcp`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer bearer-tok", "Mcp-Session-Id": sseSid }
+    });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { ok: true });
+    await sse.closed;
+
+    // Deleted session is revoked: subsequent GET /mcp with the same Mcp-Session-Id must return 405
+    const reopened = await rawHttp(port, "/mcp", {
+      headers: {
+        Authorization: "Bearer bearer-tok",
+        Accept: "text/event-stream",
+        "Mcp-Session-Id": sseSid
+      }
+    });
+    assert.equal(reopened.status, 405);
+    assert.equal(reopened.headers.allow, "POST, DELETE, OPTIONS");
+
+    // 5. Wrong query secret fails closed with 401
     const badQuery = await fetch(`${base}/mcp?secret-key=${"b".repeat(64)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -224,7 +294,7 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
     assert.equal(badQuery.status, 401);
     await badQuery.text();
 
-    // Disabling mcpPathEnabled disables both path and query secret immediately
+    // 6. Disabling mcpPathEnabled disables both path and query secret immediately
     await fetch(`${base}/api/settings`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Astra-Admin": "bearer-tok" },
@@ -247,7 +317,7 @@ test("Gemini App 2025-11-25 handshake, Mcp-Session-Id stateless echo, HEAD zero-
   }
 });
 
-test("Quick Tunnel auto-populates publicGeminiMcpUrl and dynamic Origin allowlist without hiding Overview tunnel card", async () => {
+test("Quick Tunnel auto-populates publicGeminiMcpUrl without hiding Overview tunnel card", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-qtunnel-"));
   const bridgeRoot = makeTempBridgeRoot(tmpBase, "bridge");
   const secret = "c".repeat(64);
@@ -512,12 +582,32 @@ test("createTunnelManager automatically retries with --protocol http2 on QUIC fa
   }
 });
 
-test("classic RPC never replays a failed tool and ignores notifications", async () => {
+test("handleClassicStatelessRpc never replays a failed tool and ignores non-notification id-less messages", async () => {
   let calls = 0;
-  const registry = { callTool() { calls++; throw new Error("write failed"); } };
-  const msg = { jsonrpc: "2.0", method: "tools/call", params: { name: "apply_patch" } };
-  assert.equal(await handleClassicStatelessRpc(msg, registry), null);
-  await assert.rejects(handleClassicStatelessRpc({ ...msg, id: 0 }, registry), /write failed/);
+  const registry = {
+    callTool() {
+      calls++;
+      throw new Error("write failed");
+    },
+    descriptorsFor: () => [],
+    getInstructions: () => ""
+  };
+  const fakeReq = { headers: { accept: "application/json" } };
+  const fakeRes = {
+    writeHead() {
+      return this;
+    },
+    end() {}
+  };
+  const msg = { jsonrpc: "2.0", method: "tools/call", params: { name: "run_code" } };
+  assert.equal(
+    await handleClassicStatelessRpc(fakeReq, fakeRes, msg, registry, {}, { serverName: "astra-gemini", version: "0.1.0" }),
+    false
+  );
+  await assert.rejects(
+    handleClassicStatelessRpc(fakeReq, fakeRes, { ...msg, id: 0 }, registry, {}, { serverName: "astra-gemini", version: "0.1.0" }),
+    /write failed/
+  );
   assert.equal(calls, 1);
 });
 
@@ -528,24 +618,41 @@ test("private stages ignore self-checks and RPC errors, redact inputs and reset 
   const cap = "/mcp/" + secret;
   const admin = { "X-Astra-Admin": "admin-test", "Content-Type": "application/json" };
   let outbound = 0;
-  const server = createBridgeServer({ bridgeRoot, authMode: "bearer", authToken: "admin-test",
-    mcpPathToken: secret, upnp: false, geminiFetch: async (url, init) => {
+  const server = createBridgeServer({
+    bridgeRoot,
+    authMode: "bearer",
+    authToken: "admin-test",
+    mcpPathToken: secret,
+    upnp: false,
+    geminiFetch: async (url, init) => {
       outbound++;
       assert.equal(init.redirect, "error");
       assert.equal(new URL(url).pathname, "/health");
       return new Response(null, { status: 200 });
-    } });
+    }
+  });
   await listenLoopback(server);
-  t.after(() => { server.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+  t.after(() => {
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
   const { port } = server.address();
   const status = async () => JSON.parse((await rawHttp(port, "/api/status", { headers: admin })).text);
-  const change = async publicUrl => assert.equal((await rawHttp(port, "/api/settings", {
-    method: "POST", headers: admin, body: JSON.stringify({ publicUrl })
-  })).status, 200);
-  const rpc = async (method, params, path = cap) => JSON.parse((await rawHttp(port, path, {
-    method: "POST", headers: { "Content-Type": "application/json", Accept: "private-marker" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
-  })).text);
+  const change = async (publicUrl) =>
+    assert.equal(
+      (await rawHttp(port, "/api/settings", { method: "POST", headers: admin, body: JSON.stringify({ publicUrl }) })).status,
+      200
+    );
+  const rpc = async (method, params, reqPath = cap) =>
+    JSON.parse(
+      (
+        await rawHttp(port, reqPath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+        })
+      ).text
+    );
   await change("https://127.0.0.1");
   assert.equal((await status()).publicGeminiMcpUrl, null);
   assert.equal(outbound, 0);
@@ -556,10 +663,10 @@ test("private stages ignore self-checks and RPC errors, redact inputs and reset 
   for (const Host of ["bridge.example.com", "localhost:" + port]) {
     assert.equal((await rawHttp(port, cap, { headers: { Host } })).status, 200);
   }
-  for (const protocolVersion of ["2025-06-18", "2025-11-25"]) {
+  for (const protocolVersion of ["2025-06-18", "2025-11-25", "2026-09-01"]) {
     assert.equal((await rpc("initialize", { protocolVersion })).result.protocolVersion, protocolVersion);
     assert.equal((await rawHttp(port, cap, { method: "HEAD" })).rawBytes, 0);
-    assert.equal((await rpc("tools/list")).result.tools.length, 5);
+    assert.equal((await rpc("tools/list")).result.tools.length, 2);
     assert.equal((await rawHttp(port, cap)).text, "ready");
   }
   assert.equal((await rpc("private-marker")).error.code, -32601);
@@ -570,7 +677,6 @@ test("private stages ignore self-checks and RPC errors, redact inputs and reset 
   assert.deepEqual(st.geminiStages, { reachable: false, initialized: true, discovered: true, called: false });
   const logs = JSON.stringify(st.logs);
   assert.doesNotMatch(logs, /private-marker|s{64}|admin-test|bridge\.example/);
-  assert.match(logs, /-32601/);
   assert.match(logs, /tool_error/);
   assert.equal((await rpc("tools/call", params)).result.isError, false);
   assert.equal((await status()).geminiStages.called, true);

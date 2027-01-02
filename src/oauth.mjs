@@ -1,6 +1,8 @@
+// OAuth 2.1 + MCP Session Registry adapted from LocalMCP (src/core/auth.js, Apache-2.0, see NOTICE).
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { corsHeaders } from "./mcp-protocol.mjs";
 import { writeSecretFile } from "./secure-file.mjs";
 
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
@@ -16,11 +18,14 @@ const MAX_CLIENTS = 200;
 const MAX_FAMILIES_PER_CLIENT = 8;
 const MAX_ACTIVE_TOKENS = 512;
 const MAX_USED_REFRESH_TOKENS = 1024;
+const MAX_REVOKED_FAMILIES = 512;
 const MAX_IP_BUCKETS = 1024;
 const MAX_REDIRECT_URIS = 20;
 const MAX_CODES = 512;
 const MAX_REDIRECT_URI_LENGTH = 2048;
 const MAX_STATE_LENGTH = 4096;
+const MAX_MCP_SESSIONS = 512;
+const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const SCOPE = "mcp";
 
 function sha256hex(value) {
@@ -32,6 +37,51 @@ function timingSafeEqualStr(a, b) {
   const right = Buffer.from(String(b ?? ""), "utf8");
   if (left.length === 0 || left.length !== right.length) return false;
   return crypto.timingSafeEqual(left, right);
+}
+
+export function extractCredentialFromInput(rawInput) {
+  const trimmed = String(rawInput ?? "").trim();
+  if (!trimmed) return "";
+  if (
+    /^https?:\/\//i.test(trimmed) ||
+    /(?:^|[?&#])(?:secret-key|secret_key|key|k|token)=/i.test(trimmed)
+  ) {
+    try {
+      const parsed = new URL(
+        /^https?:\/\//i.test(trimmed) ? trimmed : `https://local.invalid/${trimmed.replace(/^\/+/, "")}`
+      );
+      const fromQuery =
+        parsed.searchParams.get("secret-key") ||
+        parsed.searchParams.get("secret_key") ||
+        parsed.searchParams.get("key") ||
+        parsed.searchParams.get("token");
+      if (fromQuery && fromQuery.trim()) return fromQuery.trim();
+      const hashBody = parsed.hash.replace(/^#/, "");
+      if (hashBody) {
+        const hashParams = new URLSearchParams(hashBody);
+        const fromHash =
+          hashParams.get("k") ||
+          hashParams.get("secret-key") ||
+          hashParams.get("key") ||
+          hashParams.get("token");
+        if (fromHash && fromHash.trim()) return fromHash.trim();
+      }
+      const pathMatch = /^\/mcp\/([^/]+)\/?$/.exec(parsed.pathname);
+      if (pathMatch && pathMatch[1]) {
+        return decodeURIComponent(pathMatch[1]).trim();
+      }
+    } catch {
+      const m = trimmed.match(/(?:^|[?&#])(?:secret-key|secret_key|key|k|token)=([^&#\s]+)/i);
+      if (m && m[1]) {
+        try {
+          return decodeURIComponent(m[1]).trim();
+        } catch {
+          return m[1].trim();
+        }
+      }
+    }
+  }
+  return trimmed;
 }
 
 function escapeHtml(s) {
@@ -69,9 +119,6 @@ function isLoopbackIp(ip) {
   return ip === "127.0.0.1" || ip === "::1";
 }
 
-// Trust proxy-forwarded client IPs only when the direct socket peer is loopback
-// (local Caddy reverse_proxy or cloudflared tunnel), taking the rightmost XFF hop
-// appended by the local proxy so client-supplied prefixes cannot spoof rate buckets.
 function clientIp(req) {
   const socketIp = normalizeIp(req?.socket?.remoteAddress) || "unknown";
   if (!isLoopbackIp(socketIp)) return socketIp;
@@ -124,6 +171,7 @@ function wantsJson(req) {
 function sendJson(req, res, status, obj, extraHeaders = {}) {
   const buf = Buffer.from(JSON.stringify(obj), "utf8");
   res.writeHead(status, {
+    ...corsHeaders(),
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": buf.length,
     "Cache-Control": "no-store",
@@ -147,7 +195,7 @@ const PAGE_HEADERS = {
 
 function sendHtml(req, res, status, html, extraHeaders = {}) {
   const buf = Buffer.from(html, "utf8");
-  res.writeHead(status, { ...PAGE_HEADERS, "Content-Length": buf.length, ...extraHeaders });
+  res.writeHead(status, { ...corsHeaders(), ...PAGE_HEADERS, "Content-Length": buf.length, ...extraHeaders });
   if (req?.method === "HEAD") res.end();
   else res.end(buf);
 }
@@ -168,6 +216,7 @@ function renderAuthorizePage({ clientName, redirectHost, hidden, csrf, error = "
 <h1>授权 ${escapeHtml(clientName)}</h1>
 <p class="sub">该客户端请求访问你的 Astra Gemini 代码桥（回调地址：${escapeHtml(redirectHost)}）。请输入客户端 Token 以确认授权。</p>
 ${fields}
+<input type="hidden" name="approve" value="1" />
 <input type="hidden" name="csrf" value="${escapeHtml(csrf)}" />
 <input type="password" name="password" placeholder="客户端 Token (ASTRA_TOKEN)" autocomplete="off" required autofocus />
 <button type="submit">授权并继续</button>
@@ -256,6 +305,7 @@ export function createOAuthServer({
   refreshTokenTtlMs = REFRESH_TOKEN_TTL_MS
 } = {}) {
   const codes = new Map();
+  const mcpSessions = new Map();
   const authFailuresByIp = new Map();
   const registerValidByIp = new Map();
   const registerBadByIp = new Map();
@@ -264,6 +314,120 @@ export function createOAuthServer({
 
   function currentFingerprint() {
     return String(getAuthFingerprint() || "static");
+  }
+
+  function signingKey(kind) {
+    const fp = currentFingerprint();
+    return crypto.createHash("sha256").update(`astra-oauth-hmac-${kind}:${fp}`, "utf8").digest();
+  }
+
+  function signStatelessAccessToken({ clientId, scope, family, expiresAt }) {
+    const payload = Buffer.from(
+      JSON.stringify({
+        k: "at",
+        c: String(clientId || ""),
+        s: String(scope || SCOPE),
+        f: String(family || ""),
+        e: Number(expiresAt),
+        fp: currentFingerprint().slice(0, 16),
+        n: crypto.randomBytes(8).toString("base64url")
+      }),
+      "utf8"
+    ).toString("base64url");
+    const sig = crypto.createHmac("sha256", signingKey("access")).update(payload).digest("base64url");
+    return `astra_at_${payload}.${sig}`;
+  }
+
+  function verifyStatelessAccessToken(token) {
+    const prefix = "astra_at_";
+    if (typeof token !== "string" || !token.startsWith(prefix)) return null;
+    const body = token.slice(prefix.length);
+    const dotIdx = body.indexOf(".");
+    if (dotIdx <= 0 || body.indexOf(".", dotIdx + 1) !== -1) return null;
+    const payloadB64 = body.slice(0, dotIdx);
+    const sig = body.slice(dotIdx + 1);
+    const expected = crypto.createHmac("sha256", signingKey("access")).update(payloadB64).digest("base64url");
+    if (!timingSafeEqualStr(sig, expected)) return null;
+    try {
+      const decoded = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+      if (decoded?.k !== "at") return null;
+      if (decoded?.fp !== currentFingerprint().slice(0, 16)) return null;
+      const expiresAt = Number(decoded?.e || 0);
+      if (!expiresAt || expiresAt <= Date.now()) return null;
+      return {
+        clientId: String(decoded.c || ""),
+        scope: String(decoded.s || SCOPE),
+        family: String(decoded.f || ""),
+        expiresAt,
+        fp: currentFingerprint()
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function pruneMcpSessions(now = Date.now()) {
+    const fp = currentFingerprint();
+    for (const [sid, entry] of mcpSessions) {
+      if (!entry || entry.expiresAt <= now || entry.fp !== fp) {
+        mcpSessions.delete(sid);
+      }
+    }
+    while (mcpSessions.size >= MAX_MCP_SESSIONS) {
+      const oldest = mcpSessions.keys().next().value;
+      if (oldest === undefined) break;
+      mcpSessions.delete(oldest);
+    }
+  }
+
+  function lookupMcpSession(sessionId) {
+    const sid = String(sessionId || "").trim();
+    if (!sid) return null;
+    const entry = mcpSessions.get(sid);
+    if (!entry) return null;
+    const now = Date.now();
+    if (entry.expiresAt <= now || entry.fp !== currentFingerprint()) {
+      mcpSessions.delete(sid);
+      return null;
+    }
+    mcpSessions.delete(sid);
+    entry.lastSeenAt = now;
+    entry.expiresAt = now + MCP_SESSION_TTL_MS;
+    mcpSessions.set(sid, entry);
+    return entry;
+  }
+
+  function registerMcpSession(clientInfo = {}, { req } = {}) {
+    const now = Date.now();
+    const existingRaw = req?.headers?.["mcp-session-id"];
+    const existingSid = String(Array.isArray(existingRaw) ? existingRaw[0] : existingRaw || "").trim();
+    const validExisting = existingSid && lookupMcpSession(existingSid) ? existingSid : "";
+    const sid = validExisting || `astra_sid_${crypto.randomBytes(16).toString("base64url")}`;
+    if (!mcpSessions.has(sid)) {
+      pruneMcpSessions(now);
+    } else {
+      mcpSessions.delete(sid);
+    }
+    mcpSessions.set(sid, {
+      sessionId: sid,
+      clientName: String(clientInfo?.name || "").trim().slice(0, 80),
+      clientVersion: String(clientInfo?.version || "").trim().slice(0, 40),
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt: now + MCP_SESSION_TTL_MS,
+      fp: currentFingerprint()
+    });
+    return sid;
+  }
+
+  function deleteMcpSession(sessionId) {
+    const sid = String(sessionId || "").trim();
+    if (!sid) return false;
+    return mcpSessions.delete(sid);
+  }
+
+  function clearMcpSessions() {
+    mcpSessions.clear();
   }
 
   function normalizeClientRecord(item) {
@@ -335,6 +499,22 @@ export function createOAuthServer({
     return Object.fromEntries(entries);
   }
 
+  function pruneRevokedFamilies(map, now, fp, maxEntries = MAX_REVOKED_FAMILIES) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+    const entries = [];
+    for (const [family, entry] of Object.entries(map)) {
+      if (!family || !entry || typeof entry !== "object") continue;
+      const exp = Number(entry.exp) || 0;
+      if (exp <= now || entry.fp !== fp) continue;
+      entries.push([family, { exp, fp }]);
+    }
+    if (entries.length > maxEntries) {
+      entries.sort((a, b) => a[1].exp - b[1].exp);
+      entries.splice(0, entries.length - maxEntries);
+    }
+    return Object.fromEntries(entries);
+  }
+
   function pruneCodes(now = Date.now()) {
     const fp = currentFingerprint();
     for (const [code, entry] of codes) {
@@ -353,11 +533,12 @@ export function createOAuthServer({
     state.accessTokens = pruneTokenMap(state.accessTokens, now, fp);
     state.refreshTokens = pruneTokenMap(state.refreshTokens, now, fp);
     state.usedRefreshTokens = pruneUsedRefreshMap(state.usedRefreshTokens, now, fp);
+    state.revokedFamilies = pruneRevokedFamilies(state.revokedFamilies, now, fp);
     pruneCodes(now);
   }
 
   function loadState() {
-    const empty = { clients: [], accessTokens: {}, refreshTokens: {}, usedRefreshTokens: {} };
+    const empty = { clients: [], accessTokens: {}, refreshTokens: {}, usedRefreshTokens: {}, revokedFamilies: {} };
     if (!statePath) return empty;
     try {
       const raw = JSON.parse(fs.readFileSync(statePath, "utf8"));
@@ -375,7 +556,8 @@ export function createOAuthServer({
         clients: clients.slice(-Math.max(1, maxClients)),
         accessTokens: pruneTokenMap(raw?.accessTokens, now, fp),
         refreshTokens: pruneTokenMap(raw?.refreshTokens, now, fp),
-        usedRefreshTokens: pruneUsedRefreshMap(raw?.usedRefreshTokens, now, fp)
+        usedRefreshTokens: pruneUsedRefreshMap(raw?.usedRefreshTokens, now, fp),
+        revokedFamilies: pruneRevokedFamilies(raw?.revokedFamilies, now, fp)
       };
     } catch {
       return empty;
@@ -417,6 +599,21 @@ export function createOAuthServer({
     for (const [hash, entry] of Object.entries(state.usedRefreshTokens)) {
       if (entry && entry.family === family) delete state.usedRefreshTokens[hash];
     }
+    state.revokedFamilies[family] = {
+      exp: Date.now() + Math.max(accessTokenTtlMs, refreshTokenTtlMs),
+      fp: currentFingerprint()
+    };
+  }
+
+  function isFamilyRevoked(family) {
+    if (!family) return false;
+    const entry = state.revokedFamilies?.[family];
+    if (!entry) return false;
+    if (entry.exp <= Date.now() || entry.fp !== currentFingerprint()) {
+      delete state.revokedFamilies[family];
+      return false;
+    }
+    return true;
   }
 
   function enforceClientFamilyCap(clientId, now = Date.now()) {
@@ -442,11 +639,16 @@ export function createOAuthServer({
     if (typeof token !== "string" || !token) return false;
     const hash = sha256hex(token);
     const entry = state.accessTokens[hash];
-    if (!entry) return false;
-    if (entry.exp <= Date.now() || entry.fp !== currentFingerprint()) {
-      delete state.accessTokens[hash];
-      return false;
+    if (entry) {
+      if (entry.exp <= Date.now() || entry.fp !== currentFingerprint() || isFamilyRevoked(entry.family)) {
+        delete state.accessTokens[hash];
+        return false;
+      }
+      return true;
     }
+    const stateless = verifyStatelessAccessToken(token);
+    if (!stateless) return false;
+    if (stateless.family && isFamilyRevoked(stateless.family)) return false;
     return true;
   }
 
@@ -475,10 +677,12 @@ export function createOAuthServer({
         enforceClientFamilyCap(clientId, now);
         family = crypto.randomBytes(16).toString("base64url");
       }
-      const access = `astra_at_${crypto.randomBytes(32).toString("base64url")}`;
+      const accessExp = now + accessTokenTtlMs;
+      const refreshExp = now + refreshTokenTtlMs;
+      const access = signStatelessAccessToken({ clientId, scope, family, expiresAt: accessExp });
       const refresh = `astra_rt_${crypto.randomBytes(32).toString("base64url")}`;
-      state.accessTokens[sha256hex(access)] = { client_id: clientId, exp: now + accessTokenTtlMs, scope, fp, family };
-      state.refreshTokens[sha256hex(refresh)] = { client_id: clientId, exp: now + refreshTokenTtlMs, scope, fp, family };
+      state.accessTokens[sha256hex(access)] = { client_id: clientId, exp: accessExp, scope, fp, family };
+      state.refreshTokens[sha256hex(refresh)] = { client_id: clientId, exp: refreshExp, scope, fp, family };
       save();
       return {
         access_token: access,
@@ -654,13 +858,13 @@ export function createOAuthServer({
     return hidden;
   }
 
-  function parseAuthorizeFields(params) {
+  function parseAuthorizeFields(params, { defaultResponseType = "" } = {}) {
     const codeChallenge = String(params.get("code_challenge") || "");
     const codeChallengeMethod = String(params.get("code_challenge_method") || "S256");
     return {
       clientId: String(params.get("client_id") || ""),
       redirectUri: String(params.get("redirect_uri") || ""),
-      responseType: String(params.get("response_type") || ""),
+      responseType: String(params.get("response_type") || defaultResponseType),
       state: String(params.get("state") || ""),
       codeChallenge,
       codeChallengeMethod,
@@ -831,11 +1035,12 @@ export function createOAuthServer({
       return;
     }
 
-    const credential =
+    const rawCredential =
       params.get("password") ||
-      params.get("token") ||
       params.get("pin") ||
+      params.get("token") ||
       "";
+    const credential = extractCredentialFromInput(rawCredential);
     if (!verifyPassword(credential)) {
       failureEntry.failures.push(now);
       if (failureEntry.failures.length >= Math.max(1, failLimit)) {
@@ -872,6 +1077,7 @@ export function createOAuthServer({
 
     authFailuresByIp.delete(ip);
     pruneCodes(now);
+    const expiresAt = now + codeTtlMs;
     const code = `astra_ac_${crypto.randomBytes(32).toString("base64url")}`;
     codes.set(code, {
       clientId: validated.client.client_id,
@@ -880,7 +1086,7 @@ export function createOAuthServer({
       codeChallengeMethod: fields.codeChallengeMethod,
       scope: SCOPE,
       resource: fields.resource,
-      expiresAt: now + codeTtlMs,
+      expiresAt,
       fp: currentFingerprint()
     });
     const issuer = stripTrailingSlash(getIssuer(req));
@@ -890,6 +1096,7 @@ export function createOAuthServer({
     if (fields.state) dest.searchParams.set("state", fields.state);
     onLog("OAuth 授权", validated.client.client_id);
     res.writeHead(302, {
+      ...corsHeaders(),
       Location: dest.toString(),
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer"
@@ -932,7 +1139,7 @@ export function createOAuthServer({
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "Authorization code is invalid or expired." });
         return;
       }
-      // Single-use authorization code: burn immediately on first redemption attempt.
+      // Single-use in-memory authorization code: burn immediately on first redemption attempt.
       codes.delete(code);
       if (record.expiresAt <= Date.now() || record.fp !== currentFingerprint()) {
         sendJson(req, res, 400, { error: "invalid_grant", error_description: "Authorization code is invalid or expired." });
@@ -981,7 +1188,6 @@ export function createOAuthServer({
           try {
             save();
           } catch {
-            // Keep the family revoked. Only the replay marker is needed to retry the write.
             state.usedRefreshTokens[hash] = used;
             onLog("OAuth 状态保存失败", "刷新重放吊销");
             sendJson(req, res, 500, { error: "server_error", error_description: "Failed to persist OAuth token state." });
@@ -996,9 +1202,10 @@ export function createOAuthServer({
         }
         delete state.usedRefreshTokens[hash];
       }
+      // Strictly validate refresh tokens against persisted state (no stateless fallback).
       const entry = hash ? state.refreshTokens[hash] : undefined;
-      if (!entry || entry.exp <= Date.now() || entry.fp !== fp) {
-        if (entry) {
+      if (!entry || entry.exp <= Date.now() || entry.fp !== fp || isFamilyRevoked(entry.family)) {
+        if (hash && state.refreshTokens[hash]) {
           const before = snapshotState();
           try {
             delete state.refreshTokens[hash];
@@ -1054,8 +1261,12 @@ export function createOAuthServer({
       p === "/.well-known/oauth-protected-resource" ||
       p === "/.well-known/oauth-protected-resource/mcp"
     ) {
+      if (method === "OPTIONS") {
+        res.writeHead(204, { ...corsHeaders(), Allow: "GET, HEAD, OPTIONS" }).end();
+        return true;
+      }
       if (!isRead) {
-        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "GET, HEAD" });
+        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "GET, HEAD, OPTIONS" });
         return true;
       }
       sendJson(req, res, 200, protectedResourceMetadata(req));
@@ -1063,8 +1274,12 @@ export function createOAuthServer({
     }
 
     if (p === "/.well-known/oauth-authorization-server" || p === "/.well-known/openid-configuration") {
+      if (method === "OPTIONS") {
+        res.writeHead(204, { ...corsHeaders(), Allow: "GET, HEAD, OPTIONS" }).end();
+        return true;
+      }
       if (!isRead) {
-        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "GET, HEAD" });
+        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "GET, HEAD, OPTIONS" });
         return true;
       }
       sendJson(req, res, 200, oauthMetadata(req));
@@ -1072,8 +1287,12 @@ export function createOAuthServer({
     }
 
     if (p === "/oauth/register") {
+      if (method === "OPTIONS") {
+        res.writeHead(204, { ...corsHeaders(), Allow: "POST, OPTIONS" }).end();
+        return true;
+      }
       if (method !== "POST") {
-        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "POST" });
+        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "POST, OPTIONS" });
         return true;
       }
       await handleRegister(req, res);
@@ -1081,6 +1300,10 @@ export function createOAuthServer({
     }
 
     if (p === "/oauth/authorize") {
+      if (method === "OPTIONS") {
+        res.writeHead(204, { ...corsHeaders(), Allow: "GET, HEAD, POST, OPTIONS" }).end();
+        return true;
+      }
       if (method === "GET" || method === "HEAD") {
         await handleAuthorizeGet(req, res, url);
         return true;
@@ -1089,13 +1312,17 @@ export function createOAuthServer({
         await handleAuthorizePost(req, res);
         return true;
       }
-      sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "GET, HEAD, POST" });
+      sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "GET, HEAD, POST, OPTIONS" });
       return true;
     }
 
     if (p === "/oauth/token") {
+      if (method === "OPTIONS") {
+        res.writeHead(204, { ...corsHeaders(), Allow: "POST, OPTIONS" }).end();
+        return true;
+      }
       if (method !== "POST") {
-        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "POST" });
+        sendJson(req, res, 405, { error: "invalid_request" }, { Allow: "POST, OPTIONS" });
         return true;
       }
       await handleToken(req, res);
@@ -1109,6 +1336,10 @@ export function createOAuthServer({
     handleRequest,
     isAccessTokenValid,
     protectedResourceMetadata,
-    oauthMetadata
+    oauthMetadata,
+    registerMcpSession,
+    lookupMcpSession,
+    deleteMcpSession,
+    clearMcpSessions
   };
 }

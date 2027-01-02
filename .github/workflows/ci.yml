@@ -31,6 +31,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
+      - run: npm ci --replace-registry-host=always
       - if: matrix.node != '25.0.0'
         run: npm test
       - if: matrix.node == '25.0.0'

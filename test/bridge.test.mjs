@@ -11,7 +11,6 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBridgeServer } from "../src/server.mjs";
-import { applyPatch, listBackups, normalizeExpectedHashes, rollbackBackup } from "../src/patch.mjs";
 import { PROTOCOL_VERSION } from "../src/tree.mjs";
 import { acceptWebSocketUpgrade, connectWebSocket, MiniWebSocket } from "../src/ws.mjs";
 import { loadIdentity } from "../src/identity.mjs";
@@ -19,499 +18,31 @@ import { openChannel } from "../src/secure-channel.mjs";
 import { createRendezvousServer } from "../src/rendezvous.mjs";
 import { createUpnpManager } from "../src/upnp.mjs";
 import { writeSecretFile } from "../src/secure-file.mjs";
-import { createSdk as createCargoSdk } from "../sdks/global/cargo.mjs";
-import { createSdk as createGoSdk } from "../sdks/global/go.mjs";
-import { createSdk as createNpmSdk } from "../sdks/global/npm.mjs";
 import { getProject } from "../src/registry.mjs";
-import { createSdk as createPnpmSdk } from "../sdks/global/pnpm.mjs";
-import { createSdk as createGitSdk } from "../sdks/global/git.mjs";
+import { createFakeDoroBin } from "./helpers/fake-doro.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-function fillRecentBackups(base, sourceId) {
-  const root = path.join(base, ".bridge-backup", "demo");
-  const m = JSON.parse(fs.readFileSync(path.join(root, sourceId, "manifest.json"), "utf8"));
-  for (let i = 0; i < 50; i++) {
-    const backupId = "other-" + i;
-    fs.mkdirSync(path.join(root, backupId));
-    fs.writeFileSync(path.join(root, backupId, "manifest.json"), JSON.stringify({
-      ...m, backupId, createdAt: "2099-01-01T00:00:00Z", progress: undefined, status: undefined
-    }));
-  }
-}
-
-test("rollback: SQL deletion resembling a diff header stays inside its hunk", t => {
-  const { base, cfg, file, read } = rollbackFixture(t);
-  fs.writeFileSync(file("test.sql"), "-- https://example.com\n");
-  const patch = "--- a/test.sql\n+++ b/test.sql\n@@ -1 +1 @@\n--- https://example.com\n+SELECT 1;\n";
-  const applied = applyPatch(base, cfg, { patch });
-  assert.deepEqual(applied.files, ["test.sql"]);
-  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
-  assert.equal(read("test.sql"), "-- https://example.com\n");
-});
-
-function rollbackFixture(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "astra-rollback-"));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  const root = path.join(base, "project");
-  fs.mkdirSync(root);
-  assert.equal(spawnSync("git", ["init"], { cwd: root }).status, 0);
-  const cfg = { id: "demo", root, mode: "direct" };
-  const file = name => path.join(root, name);
-  const read = name => fs.readFileSync(file(name), "utf8");
-  fs.writeFileSync(file("a"), "A\n");
-  fs.writeFileSync(file("old"), "original\n");
-  const patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-A\n+B\n" +
-    "--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-original\n" +
-    "--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+added\n";
-  const result = applyPatch(base, cfg, { patch });
-  assert.equal(result.ok, true, result.error);
-  const id = result.backupId;
-  const dir = path.join(base, ".bridge-backup", cfg.id, id);
-  const rollback = confirmation => rollbackBackup(base, cfg, id, confirmation);
-  return { base, cfg, file, read, id, dir, rollback };
-}
-
-test("rollback: one conflict blocks the batch, including recreated and removed files", t => {
-  const { base, cfg, file, read, rollback } = rollbackFixture(t);
-  fs.writeFileSync(file("old"), "manual");
-  const blocked = rollback();
-  assert.deepEqual(blocked.conflicts.map(e => e.path), ["old"]);
-  assert.equal(read("a"), "B\n");
-  assert.equal(read("new"), "added\n");
-  fs.writeFileSync(file("new"), "edited");
-  const stale = rollback(blocked.confirmation);
-  assert.equal(stale.ok, false);
-  assert.equal(read("new"), "edited");
-  const result = rollback(stale.confirmation);
-  assert.equal(result.ok, true);
-  assert.equal(read("a"), "A\n");
-  assert.equal(read("old"), "original\n");
-  assert.equal(fs.existsSync(file("new")), false);
-  assert.equal(rollbackBackup(base, cfg, result.recoveryId).ok, true);
-  assert.equal(read("new"), "edited");
-  assert.equal(read("old"), "manual");
-});
-
-test("rollback: a locally removed addition stops other files even when already absent from the baseline", t => {
-  const { file, read, rollback } = rollbackFixture(t);
-  fs.unlinkSync(file("new"));
-  const blocked = rollback();
-  assert.deepEqual(blocked.conflicts.map(e => e.path), ["new"]);
-  assert.equal(read("a"), "B\n");
-  assert.equal(fs.existsSync(file("old")), false);
-  assert.equal(rollback(blocked.confirmation).ok, true);
-});
-
-test("rollback: the returned recovery ID selects this edit among similar recovery points", t => {
-  const { base, cfg, file, read, rollback } = rollbackFixture(t);
-  const first = rollback();
-  assert.equal(first.ok, true);
-  fs.writeFileSync(file("a"), "later edit");
-  fs.writeFileSync(file("new"), "added\n");
-  fs.unlinkSync(file("old"));
-  const second = rollback(rollback().confirmation);
-  assert.equal(second.ok, true);
-  const points = listBackups(base).filter(b => b.kind === "recovery");
-  assert.equal(points.length, 2);
-  assert.deepEqual(points[0].files, points[1].files);
-  assert.notEqual(first.recoveryId, second.recoveryId);
-  const source = listBackups(base).find(b => b.kind === "patch");
-  assert.equal(source.recoveryId, second.recoveryId);
-  assert.equal(source.remaining, undefined);
-  assert.equal(rollbackBackup(base, cfg, source.recoveryId).ok, true);
-  assert.equal(read("a"), "later edit");
-});
-
-test("rollback: Windows case variants share one backup entry", { skip: process.platform !== "win32" }, t => {
-  const { base, cfg, read } = rollbackFixture(t);
-  const patch = "--- a/a\n+++ b/A\n@@ -1 +1 @@\n-B\n+C\n";
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  assert.equal(read("a"), "C\n");
-  assert.deepEqual(applied.files, ["A"]);
-  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
-  assert.equal(read("a"), "B\n");
-});
-
-test("rollback: reject alias reuse, moved and replaced directories", t => {
-  const { base, cfg, file, read, rollback } = rollbackFixture(t);
-  const original = cfg.root;
-  fs.renameSync(original, path.join(base, "moved"));
-  cfg.root = path.join(base, "moved");
-  assert.throws(() => rollback());
-  cfg.root = original;
-  fs.mkdirSync(original);
-  fs.writeFileSync(file("a"), "B\n");
-  assert.throws(() => rollback());
-  assert.equal(read("a"), "B\n");
-  assert.equal(fs.existsSync(file("old")), false);
-});
-
-test("rollback: directory collisions, broken payloads and unsafe manifests leave the batch intact", t => {
-  const { base, dir, file, read, rollback } = rollbackFixture(t);
-  fs.mkdirSync(file("old"));
-  assert.throws(() => rollback());
-  assert.equal(read("a"), "B\n");
-  fs.rmdirSync(file("old"));
-  fs.writeFileSync(path.join(dir, "files", "old"), "damaged");
-  assert.throws(() => rollback());
-  const manifest = path.join(dir, "manifest.json");
-  const m = JSON.parse(fs.readFileSync(manifest, "utf8"));
-  for (const status of ["pending", "failed", "legacy", "corrupt"]) {
-    m.status = status === "legacy" ? undefined : status;
-    fs.writeFileSync(manifest, status === "corrupt" ? "{" : JSON.stringify(m));
-    assert.equal(listBackups(base)[0].status, status);
-    assert.throws(() => rollback());
-    assert.equal(read("a"), "B\n");
-    assert.equal(read("new"), "added\n");
-  }
-});
-
-test("rollback: failed recovery copy stops writes, interrupted restore records progress and retries", t => {
-  const { base, cfg, file, read, rollback, id } = rollbackFixture(t);
-  const copy = t.mock.method(fs, "copyFileSync", () => { throw new Error("ENOSPC"); });
-  assert.throws(() => rollback(), /ENOSPC/);
-  copy.mock.restore();
-  assert.equal(read("a"), "B\n");
-  assert.ok(listBackups(base).some(m => m.status === "failed"));
-  const link = fs.linkSync;
-  const fault = t.mock.method(fs, "linkSync", (src, dest) => {
-    if (dest === file("old")) throw new Error("ENOSPC");
-    return link(src, dest);
-  });
-  fs.writeFileSync(file("a"), "manual");
-  const result = rollback(rollback().confirmation);
-  fault.mock.restore();
-  assert.equal(result.ok, false);
-  assert.deepEqual(result.processed, ["a"]);
-  fillRecentBackups(base, id);
-  assert.deepEqual(listBackups(base).find(m => m.backupId === id).remaining, ["old", "new"]);
-  assert.equal(read("a"), "A\n");
-  assert.equal(read("new"), "added\n");
-  const recoveryPath = path.join(base, ".bridge-backup", "demo", result.recoveryId, "manifest.json");
-  const saved = fs.readFileSync(recoveryPath, "utf8");
-  const damaged = JSON.parse(saved);
-  damaged.entries = damaged.entries.filter(e => e.path !== "a");
-  fs.writeFileSync(recoveryPath, JSON.stringify(damaged));
-  assert.throws(() => rollbackBackup(base, cfg, result.recoveryId));
-  assert.throws(() => rollback());
-  assert.equal(fs.existsSync(file("old")), false);
-  fs.writeFileSync(recoveryPath, saved);
-  const retry = rollback();
-  assert.equal(retry.ok, true);
-  assert.equal(retry.recoveryId, result.recoveryId);
-  assert.equal(read("old"), "original\n");
-  assert.equal(fs.existsSync(file("new")), false);
-  assert.equal(rollbackBackup(base, cfg, retry.recoveryId).ok, true);
-  assert.equal(read("a"), "manual");
-});
-
-test("rollback: a failed manifest commit after git writes still allows confirmed recovery", t => {
-  const { base, cfg, read } = rollbackFixture(t);
-  const rename = fs.renameSync;
-  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
-    if (path.basename(dest) === "manifest.json" && JSON.parse(fs.readFileSync(src, "utf8")).status === "completed") {
-      throw new Error("ENOSPC");
-    }
-    return rename(src, dest);
-  });
-  const result = applyPatch(base, cfg, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
-  fault.mock.restore();
-  assert.equal(result.ok, false);
-  assert.equal(read("a"), "C\n");
-  const blocked = rollbackBackup(base, cfg, result.backupId);
-  assert.equal(blocked.ok, false);
-  assert.ok(blocked.confirmation);
-  assert.equal(rollbackBackup(base, cfg, result.backupId, blocked.confirmation).ok, true);
-  assert.equal(read("a"), "B\n");
-});
-
-test("rollback: final progress failure retries without replacing the recovery point", t => {
-  const { base, rollback, id } = rollbackFixture(t);
-  const rename = fs.renameSync;
-  const fault = t.mock.method(fs, "renameSync", (src, dest) => {
-    if (path.basename(dest) === "manifest.json" && JSON.parse(fs.readFileSync(src, "utf8")).progress?.remaining.length === 0) {
-      throw new Error("ENOSPC");
-    }
-    return rename(src, dest);
-  });
-  const interrupted = rollback();
-  fault.mock.restore();
-  assert.equal(interrupted.ok, false);
-  const retry = rollback(rollback().confirmation);
-  assert.equal(retry.recoveryId, interrupted.recoveryId);
-  assert.equal(listBackups(base).find(b => b.backupId === id).remaining, undefined);
-});
-
-test("rollback: edit between git write and hashing is never trusted as patch output", t => {
-  const { base, cfg, file, read } = rollbackFixture(t);
-  const readFile = fs.readFileSync;
-  let edited = false;
-  const fault = t.mock.method(fs, "readFileSync", (name, ...args) => {
-    if (name === file("a") && readFile(name, "utf8") === "C\n") {
-      fs.writeFileSync(name, "manual");
-      edited = true;
-    }
-    return readFile(name, ...args);
-  });
-  const result = applyPatch(base, cfg, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
-  fault.mock.restore();
-  assert.equal(edited, true);
-  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, false);
-  assert.equal(read("a"), "manual");
-});
-
-test("rollback: case-distinct project aliases retain their own listing", t => {
-  const { base, cfg } = rollbackFixture(t);
-  const second = { ...cfg, id: "Demo", root: path.join(base, "second") };
-  fs.mkdirSync(second.root);
-  fs.writeFileSync(path.join(second.root, "a"), "B\n");
-  const applied = applyPatch(base, second, { patch: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" });
-  assert.equal(applied.ok, true, applied.error);
-  assert.equal(listBackups(base).find(b => b.backupId === applied.backupId).project, "Demo");
-  assert.equal(listBackups(base, "demo").length, 1);
-});
-
-test("rollback: POSIX colon names round-trip", { skip: process.platform === "win32" }, t => {
-  const { base, cfg, file } = rollbackFixture(t);
-  const patch = "--- /dev/null\n+++ b/report:2026.txt\n@@ -0,0 +1 @@\n+content\n";
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
-  assert.equal(fs.existsSync(file("report:2026.txt")), false);
-});
-
-test("rollback: reject a mixed symlink patch before writing ordinary files", t => {
-  const { base, cfg, read } = rollbackFixture(t);
-  const patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\ndiff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a\n";
-  assert.throws(() => applyPatch(base, cfg, { patch }), /符号链接/);
-  assert.equal(read("a"), "B\n");
-});
-
-test("rollback: preview honors project Git EOL attributes", t => {
-  const { base, cfg, file, read } = rollbackFixture(t);
-  fs.writeFileSync(file(".gitattributes"), "*.txt text eol=crlf\n");
-  const patch = "--- /dev/null\n+++ b/example.txt\n@@ -0,0 +1 @@\n+content\n";
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  assert.equal(read("example.txt"), "content\r\n");
-  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
-});
-
-test("rollback: unprefixed blank context preserves the following creation", t => {
-  const { base, cfg, file } = rollbackFixture(t);
-  fs.writeFileSync(file("one"), "first\n\nlast\n");
-  const patch = "--- a/one\n+++ b/one\n@@ -1,3 +1,3 @@\n-first\n+changed\n\n last\n" +
-    "--- /dev/null\n+++ b/two\n@@ -0,0 +1 @@\n+created\n";
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  assert.equal(fs.existsSync(file("two")), true);
-  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
-  assert.equal(fs.existsSync(file("two")), false);
-});
-
-test("rollback: metadata-only empty file participates in conflict detection and restore", t => {
-  const { base, cfg, file, read } = rollbackFixture(t);
-  const patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n" +
-    "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n";
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  assert.equal(read("empty"), "");
-  fs.writeFileSync(file("empty"), "manual");
-  const blocked = rollbackBackup(base, cfg, applied.backupId);
-  assert.equal(blocked.ok, false);
-  assert.equal(read("a"), "C\n");
-  assert.equal(rollbackBackup(base, cfg, applied.backupId, blocked.confirmation).ok, true);
-  assert.equal(fs.existsSync(file("empty")), false);
-});
-
-test("rollback: Git quoted UTF-8 paths use the decoded filename exactly once", t => {
-  const { base, cfg, file, read } = rollbackFixture(t);
-  fs.writeFileSync(file("中.txt"), "original\n");
-  const patch = '--- "a/\\344\\270\\255.txt"\n+++ "b/\\344\\270\\255.txt"\n@@ -1 +1 @@\n-original\n+edited\n';
-  const result = applyPatch(base, cfg, { patch });
-  assert.equal(result.ok, true, result.error);
-  assert.deepEqual(result.files, ["中.txt"]);
-  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, true);
-  assert.equal(read("中.txt"), "original\n");
-});
-
-test("rollback: distinct Unicode names survive JS case folding collisions", t => {
-  const { base, cfg, file } = rollbackFixture(t);
-  const names = ["İ.txt", "i\u0307.txt"];
-  const patch = names.map(name => "--- /dev/null\n+++ b/" + name + "\n@@ -0,0 +1 @@\n+text\n").join("");
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  assert.deepEqual(applied.files, names);
-  assert.equal(rollbackBackup(base, cfg, applied.backupId).ok, true);
-  assert.ok(names.every(name => !fs.existsSync(file(name))));
-});
-
-test("rollback: reject literal backslashes before applying any file", { skip: process.platform === "win32" }, t => {
-  const { base, cfg, read } = rollbackFixture(t);
-  const patch = '--- a/a\n+++ b/a\n@@ -1 +1 @@\n-B\n+C\n--- /dev/null\n+++ "b/a\\\\b.txt"\n@@ -0,0 +1 @@\n+text\n';
-  assert.throws(() => applyPatch(base, cfg, { patch }), /备份路径无效/);
-  assert.equal(read("a"), "B\n");
-});
-
-test("rollback: preserve an edit made immediately before displacement", t => {
-  const { file, read, rollback } = rollbackFixture(t);
-  const rename = fs.renameSync;
-  t.mock.method(fs, "renameSync", (src, dest) => {
-    if (src === file("a")) fs.writeFileSync(src, "late save");
-    return rename(src, dest);
-  });
-  assert.equal(rollback().ok, false);
-  assert.equal(read("a"), "late save");
-});
-
-test("rollback: registered subdirectory is the root for all patch stages", t => {
-  const { base, cfg, file } = rollbackFixture(t);
-  cfg.root = file("pkg");
-  fs.mkdirSync(cfg.root);
-  const patch = "--- /dev/null\n+++ b/pkg/new.txt\n@@ -0,0 +1 @@\n+content\n";
-  const result = applyPatch(base, cfg, { patch });
-  assert.equal(result.ok, true, result.error);
-  assert.equal(fs.existsSync(file("pkg/pkg/new.txt")), true);
-  assert.equal(rollbackBackup(base, cfg, result.backupId).ok, true);
-  assert.equal(fs.existsSync(file("pkg/pkg/new.txt")), false);
-  assert.equal(fs.existsSync(file("pkg/new.txt")), false);
-});
-
-test("rollback: unsupported links leave every original at its path", t => {
-  const { file, read, rollback } = rollbackFixture(t);
-  t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" }); });
-  const result = rollback();
-  assert.equal(result.ok, false);
-  assert.deepEqual(result.processed, []);
-  assert.equal(read("a"), "B\n");
-  assert.equal(read("new"), "added\n");
-  assert.equal(fs.existsSync(file("old")), false);
-});
-
-test("rollback: retain bytes written through an open handle during publication", t => {
-  const { base, id, file, rollback } = rollbackFixture(t);
-  const handle = fs.openSync(file("a"), "r+");
-  t.after(() => fs.closeSync(handle));
-  const link = fs.linkSync;
-  t.mock.method(fs, "linkSync", (src, dest) => {
-    if (dest === file("a")) fs.writeSync(handle, "late save");
-    return link(src, dest);
-  });
-  const result = rollback();
-  assert.equal(result.ok, false);
-  const source = listBackups(base).find(b => b.backupId === id);
-  assert.deepEqual(source.processed, ["a"]);
-  const retained = source.retained[0].location;
-  assert.ok(result.error.includes(retained));
-  assert.equal(fs.readFileSync(path.join(base, retained.slice(5)), "utf8"), "late save");
-});
-
-test("rollback: saves through an old descriptor remain accessible after success", t => {
-  const { base, file, rollback } = rollbackFixture(t);
-  const handle = fs.openSync(file("a"), "r+");
-  t.after(() => fs.closeSync(handle));
-  const result = rollback();
-  assert.equal(result.ok, true);
-  fs.writeSync(handle, "post-return save");
-  const point = listBackups(base).find(b => b.backupId === result.recoveryId);
-  const location = point.retained.find(r => r.path === "a").location;
-  assert.equal(fs.readFileSync(path.join(base, location.slice(5)), "utf8"), "post-return save");
-});
-
-test("rollback: retry treats a processed file edited back to patch output as a conflict", t => {
-  const { file, read, rollback } = rollbackFixture(t);
-  const link = fs.linkSync;
-  const fault = t.mock.method(fs, "linkSync", (a, b) => {
-    if (b === file("old")) throw new Error("ENOSPC");
-    link(a, b);
-  });
-  assert.deepEqual(rollback().processed, ["a"]);
-  fault.mock.restore();
-  fs.writeFileSync(file("a"), "B\n");
-  assert.equal(rollback().conflicts[0].path, "a");
-  assert.equal(read("a"), "B\n");
-  assert.equal(fs.existsSync(file("old")), false);
-});
-
-for (const moved of [false, true]) {
-  test("rollback: interruption at rename, moved=" + moved, t => {
-    const { base, cfg, file, read, rollback } = rollbackFixture(t);
-    fs.writeFileSync(file("a"), "manual");
-    const rename = fs.renameSync;
-    const fault = t.mock.method(fs, "renameSync", (a, b) => {
-      if (a !== file("a")) return rename(a, b);
-      if (moved) rename(a, b);
-      throw new Error("interrupted");
-    });
-    const failure = rollback(rollback().confirmation);
-    fault.mock.restore();
-    assert.equal(failure.ok, false);
-    if (!moved) {
-      assert.equal(read("a"), "manual");
-      assert.equal(failure.retained, undefined);
-      assert.ok(listBackups(base).every(b => !b.retained));
-    }
-    const retry = rollback(rollback().confirmation);
-    assert.equal(retry.ok, true);
-    assert.equal(retry.recoveryId, failure.recoveryId);
-    assert.equal(rollbackBackup(base, cfg, retry.recoveryId).ok, true);
-    assert.equal(read("a"), "manual");
-  });
-}
-
-test("rollback: a mounted second directory rejects the batch before displacing the first file", t => {
-  const { base, cfg, file, read } = rollbackFixture(t);
-  fs.mkdirSync(file("mounted"));
-  fs.writeFileSync(file("mounted/b"), "B\n");
-  const patch = ["a", "mounted/b"].map(p => "--- a/" + p + "\n+++ b/" + p + "\n@@ -1 +1 @@\n-B\n+C\n").join("");
-  const applied = applyPatch(base, cfg, { patch });
-  assert.equal(applied.ok, true, applied.error);
-  const rename = fs.renameSync;
-  t.mock.method(fs, "renameSync", (src, dest) => {
-    if (path.dirname(src) === file("mounted") && path.dirname(dest) !== file("mounted")) {
-      throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
-    }
-    return rename(src, dest);
-  });
-  const result = rollbackBackup(base, cfg, applied.backupId);
-  assert.equal(result.ok, false);
-  assert.deepEqual(result.processed, []);
-  assert.equal(read("a"), "C\n");
-  assert.equal(read("mounted/b"), "C\n");
-  assert.match(result.error, /跨卷/);
-});
-
-function initTempGitRepo(dir, { largeFile = false } = {}) {
+function initTempProjectDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
-  spawnSync("git", ["init"], { cwd: dir });
-  spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  spawnSync("git", ["config", "user.name", "Test User"], { cwd: dir });
-  fs.writeFileSync(path.join(dir, ".gitignore"), "ignored.log\n", "utf8");
-  fs.writeFileSync(path.join(dir, "ignored.log"), "should not appear\n", "utf8");
   fs.writeFileSync(path.join(dir, ".env"), "SECRET_KEY=topsecret\n", "utf8");
   fs.writeFileSync(path.join(dir, "app.js"), "export const answer = 41;\n", "utf8");
   fs.writeFileSync(path.join(dir, "sample.py"), "def add(a, b):\n    return a + b\n", "utf8");
-  if (largeFile) {
-    fs.writeFileSync(path.join(dir, "large.txt"), "AstraGeminiLine-0123456789\n".repeat(600), "utf8");
-  }
-  fs.writeFileSync(
-    path.join(dir, "package.json"),
-    JSON.stringify({ name: "demo-repo", scripts: { test: "node -e \"console.log('ALL_TESTS_OK')\"" } }, null, 2),
-    "utf8"
-  );
-  spawnSync("git", ["add", "."], { cwd: dir });
-  spawnSync("git", ["commit", "-m", "initial"], { cwd: dir });
-  fs.writeFileSync(path.join(dir, "draft.txt"), "uncommitted draft\n", "utf8");
 }
 
 function makeTempBridgeRoot(tmpBase, name) {
   const dir = path.join(tmpBase, name);
-  fs.cpSync(path.join(REPO_ROOT, "sdks"), path.join(dir, "sdks"), { recursive: true });
-  fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(dir, "src"), "junction");
+  fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+function listenOn(server) {
+  return new Promise((r) => server.listen(0, "127.0.0.1", r));
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => server.close(resolve));
 }
 
 async function rpc(baseUrl, token, method, params = {}, signal) {
@@ -524,7 +55,7 @@ async function rpc(baseUrl, token, method, params = {}, signal) {
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
   });
-  return { status: res.status, body: await res.json() };
+  return { status: res.status, headers: res.headers, body: await res.json() };
 }
 
 function rawGzipPost(port, token, payloadObj) {
@@ -550,7 +81,7 @@ function rawGzipPost(port, token, payloadObj) {
           const rawBuf = Buffer.concat(chunks);
           const enc = res.headers["content-encoding"] || "";
           const decoded = enc === "gzip" ? zlib.gunzipSync(rawBuf).toString("utf8") : rawBuf.toString("utf8");
-          resolve({ status: res.statusCode, encoding: enc, wireBytes: rawBuf.length, json: JSON.parse(decoded) });
+          resolve({ status: res.statusCode, encoding: enc, headers: res.headers, wireBytes: rawBuf.length, json: JSON.parse(decoded) });
         });
       }
     );
@@ -569,22 +100,64 @@ async function waitUntil(fn, timeoutMs = 4000) {
   return false;
 }
 
-test("Astra Gemini single-node: GUI firewall, SDK hot toggles, 9 dev SDKs, snapshot, patch+rollback", async () => {
+async function adminPost(baseUrl, apiPath, body, adminKey) {
+  const res = await fetch(`${baseUrl}${apiPath}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Astra-Admin": adminKey },
+    body: JSON.stringify(body)
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+function rawHttpRequest(port, reqPath, { method = "POST", headers = {}, body = "" } = {}) {
+  return new Promise((resolve, reject) => {
+    const buf = Buffer.from(body, "utf8");
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: reqPath,
+        method,
+        headers: {
+          "Content-Length": buf.length,
+          ...headers
+        }
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const rawBuf = Buffer.concat(chunks);
+          const enc = res.headers["content-encoding"] || "";
+          const text = enc === "gzip" ? zlib.gunzipSync(rawBuf).toString("utf8") : rawBuf.toString("utf8");
+          resolve({ status: res.statusCode, headers: res.headers, rawBytes: rawBuf.length, text });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (buf.length > 0) req.write(buf);
+    req.end();
+  });
+}
+
+test("Astra Gemini single-node: GUI firewall, /api/status doro, /api/doro/*, list_projects + run_code, legacy config tolerance, gzip", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-single-"));
   const demoRepo = path.join(tmpBase, "demo-repo");
   const roRepo = path.join(tmpBase, "ro-repo");
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge-root");
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
 
-  initTempGitRepo(demoRepo);
-  initTempGitRepo(roRepo);
+  initTempProjectDir(demoRepo);
+  initTempProjectDir(roRepo);
 
+  // Include legacy sdks/allowedScripts fields to confirm backward-compatible loading
   const projectsConfig = path.join(bridgeState, "projects.json");
   fs.writeFileSync(
     projectsConfig,
     JSON.stringify(
       {
-        demo: { root: demoRepo, mode: "direct", sdks: ["git", "pnpm", "npm", "python", "http", "fs_read", "worktree"] },
-        readonlyDemo: { root: roRepo, mode: "readonly", sdks: ["git"] }
+        demo: { root: demoRepo, mode: "direct", sdks: ["git"], allowedScripts: ["test"] },
+        readonlyDemo: { root: roRepo, mode: "readonly", sdks: ["fs_read"] }
       },
       null,
       2
@@ -597,11 +170,12 @@ test("Astra Gemini single-node: GUI firewall, SDK hot toggles, 9 dev SDKs, snaps
     bridgeRoot: bridgeState,
     projectsConfigPath: projectsConfig,
     nodeId: "local-pc",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: token
   });
 
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await listenOn(server);
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -614,268 +188,112 @@ test("Astra Gemini single-node: GUI firewall, SDK hot toggles, 9 dev SDKs, snaps
     assert.equal((await fetch(`${baseUrl}/ui`, { headers: { "cf-connecting-ip": "1.2.3.4" } })).status, 403);
     assert.equal((await rpc(baseUrl, "", "tools/list")).status, 401);
 
-    await fetch(`${baseUrl}/api/sdks/toggle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
-      body: JSON.stringify({ name: "worktree", enabled: true })
-    });
-
-    const validPatch = "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-export const answer = 41;\n+export const answer = 42;\n";
-    const applied = (await rpc(baseUrl, token, "tools/call", { name: "apply_patch", arguments: { project: "demo", patch: validPatch } }))
-      .body.result.structuredContent;
-    assert.equal(applied.ok, true);
-
-    const verifyRes = (await rpc(baseUrl, token, "tools/call", {
-      name: "exec_verify",
-      arguments: {
-        project: "demo",
-        script: `
-          const br = await sdk.git.branches();
-          const npmRes = await sdk.npm.run("test");
-          const pyCheck = await sdk.python.compileCheck("sample.py");
-          const localHealth = await sdk.http.request("http://127.0.0.1:${port}/health");
-          let ssrfBlocked = false;
-          try { await sdk.http.request("https://example.com"); } catch { ssrfBlocked = true; }
-          const grepHit = await sdk.fs_read.grep("answer = 42");
-          const envBlocked = (await sdk.fs_read.tail(".env")).ok === false;
-          const wt = await sdk.worktree.create("iso1");
-          const wtRm = await sdk.worktree.remove("iso1");
-          return { ok: br.ok && npmRes.ok && pyCheck.ok && localHealth.ok && ssrfBlocked && grepHit.count === 1 && envBlocked && wt.ok && wtRm.ok };
-        `
-      }
-    })).body.result.structuredContent;
-    assert.equal(verifyRes.ok, true, verifyRes.error);
-    assert.equal(verifyRes.result.ok, true);
-
-    const rollback = (backupId, confirmation) => fetch(`${baseUrl}/api/backups/rollback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
-      body: JSON.stringify({ project: "demo", backupId, confirmation })
+    const status = await fetch(`${baseUrl}/api/status`, {
+      headers: { "X-Astra-Admin": token }
     }).then((r) => r.json());
-    const file = path.join(demoRepo, "app.js");
-    fs.writeFileSync(file, "manual edit");
-    const conflict = await rollback(applied.backupId);
-    assert.equal(fs.readFileSync(file, "utf8"), "manual edit");
-    assert.equal(conflict.ok, false);
-    assert.equal(conflict.conflicts[0].expected, applied.postHashes["app.js"]);
-    fs.writeFileSync(file, "newer edit");
-    const stale = await rollback(applied.backupId, conflict.confirmation);
-    assert.equal(stale.ok, false);
-    assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
-    const restored = await rollback(applied.backupId, stale.confirmation);
-    assert.equal(restored.ok, true);
-    assert.match(fs.readFileSync(file, "utf8"), /answer = 41/);
-    fillRecentBackups(bridgeState, applied.backupId);
-    assert.equal(listBackups(bridgeState).some(b => b.backupId === restored.recoveryId), false);
-    const lookup = backupId => fetch(baseUrl + "/api/backups/recovery", {
-      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": token },
-      body: JSON.stringify({ project: "demo", backupId })
-    }).then(r => r.json());
-    const { point } = await lookup(restored.recoveryId);
-    assert.equal(point.project, "demo");
-    assert.equal(point.backupId, restored.recoveryId);
-    assert.deepEqual(point.files, ["app.js"]);
-    assert.equal((await lookup("missing")).ok, false);
-    assert.equal((await lookup(applied.backupId)).ok, false);
-    assert.equal((await rollback(point.backupId)).ok, true);
-    assert.equal(fs.readFileSync(file, "utf8"), "newer edit");
-  } finally {
-    server.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
+    assert.equal(status.ok, true);
+    assert.equal(status.doro.probe.available, true);
+    assert.equal(status.doro.probe.dialect, "cap");
+    assert.deepEqual(status.doro.workers, []);
 
-test("Astra Gemini integrity & traffic: knownHashes (SHA-256/MD5), deleted, bundleSha256, patchSha256, optimistic lock, HTTP gzip", async () => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-integrity-"));
-  const repo = path.join(tmpBase, "repo");
-  const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
-  initTempGitRepo(repo, { largeFile: true });
+    const probed = await adminPost(baseUrl, "/api/doro/probe", {}, token);
+    assert.equal(probed.status, 200);
+    assert.equal(probed.body.probe.available, true);
 
-  const projectsConfig = path.join(bridgeState, "projects.json");
-  fs.writeFileSync(projectsConfig, JSON.stringify({ demo: { root: repo, mode: "direct", sdks: ["git"] } }), "utf8");
+    const listed = await rpc(baseUrl, token, "tools/call", { name: "list_projects", arguments: {} });
+    assert.equal(listed.status, 200);
+    const projects = JSON.parse(listed.body.result.content[0].text);
+    assert.equal(projects.length, 2);
+    assert.equal(projects.find((p) => p.project === "demo").mode, "direct");
+    assert.equal(projects.find((p) => p.project === "readonlyDemo").mode, "readonly");
 
-  const token = "tok-v1";
-  const server = createBridgeServer({ bridgeRoot: bridgeState, projectsConfigPath: projectsConfig, nodeId: "pc", authMode: "bearer", authToken: token });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
+    const roRes = await rpc(baseUrl, token, "tools/call", {
+      name: "run_code",
+      arguments: { project: "readonlyDemo", code: "return 1;" }
+    });
+    assert.equal(roRes.body.result.isError, true);
+    assert.match(roRes.body.result.content[0].text, /readonly/);
 
-  try {
+    // Large run_code payload (> 4096B) compresses cleanly with gzip
     const gzRes = await rawGzipPost(port, token, {
       jsonrpc: "2.0",
-      id: 1,
+      id: 2,
       method: "tools/call",
-      params: { name: "pull_snapshot", arguments: { project: "demo" } }
+      params: {
+        name: "run_code",
+        arguments: {
+          project: "demo",
+          session: "s1",
+          inputs: { multiplier: 2 },
+          code: 'return { answer: 21 * inputs.multiplier, blob: "AstraGeminiLine-0123456789\\n".repeat(400) };'
+        }
+      }
     });
     assert.equal(gzRes.status, 200);
     assert.equal(gzRes.encoding, "gzip");
-    const snap1 = gzRes.json.result.structuredContent;
-    assert.ok(snap1.bundleSha256 && snap1.bundleSha256.length === 64);
-    assert.ok(gzRes.wireBytes < snap1.totalBytes / 3);
+    assert.equal(gzRes.json.result.structuredContent.ok, true);
+    assert.equal(gzRes.json.result.structuredContent.result.answer, 42);
+    assert.ok(gzRes.wireBytes < gzRes.json.result.structuredContent.result.blob.length / 3);
 
-    const knownHashes = { "ghost/removed.js": "0".repeat(64) };
-    for (const f of snap1.files) {
-      if (f.path === "app.js") {
-        knownHashes[f.path] = crypto.createHash("md5").update(f.content, "utf8").digest("hex");
-      } else {
-        knownHashes[f.path] = f.sha256;
-      }
-    }
+    const doroStatus = await fetch(`${baseUrl}/api/doro/status`, {
+      headers: { "X-Astra-Admin": token }
+    }).then((r) => r.json());
+    assert.equal(doroStatus.workers.length, 1);
+    assert.equal(doroStatus.workers[0].project, "demo");
 
-    const snap2 = (await rpc(baseUrl, token, "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "demo", knownHashes }
-    })).body.result.structuredContent;
-    assert.equal(snap2.changedCount, 0);
-    assert.equal(snap2.totalBytes, 0);
-    assert.equal(snap2.unchangedCount, snap1.fileCount);
-    assert.deepEqual(snap2.deleted, ["ghost/removed.js"]);
-    assert.equal(snap2.bundleSha256, snap1.bundleSha256);
-
-    const patch = "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-export const answer = 41;\n+export const answer = 55;\n";
-    const realPatchSha = crypto.createHash("sha256").update(patch, "utf8").digest("hex");
-
-    const badShaRes = (await rpc(baseUrl, token, "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch, patchSha256: "f".repeat(64) }
-    })).body.result.structuredContent;
-    assert.equal(badShaRes.ok, false);
-    assert.match(badShaRes.error, /integrity check failed/i);
-
-    const badLockRes = (await rpc(baseUrl, token, "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch, patchSha256: realPatchSha, expectedHashes: { "app.js": "0".repeat(64) } }
-    })).body.result.structuredContent;
-    assert.equal(badLockRes.ok, false);
-    assert.match(badLockRes.error, /Optimistic lock failed/i);
-
-    const appFile = snap1.files.find((f) => f.path === "app.js");
-    const okPatchRes = (await rpc(baseUrl, token, "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch, patchSha256: realPatchSha, expectedHashes: { "app.js": appFile.sha256 } }
-    })).body.result.structuredContent;
-    assert.equal(okPatchRes.ok, true);
-    assert.equal(okPatchRes.patchSha256, realPatchSha);
-    assert.equal(okPatchRes.postHashes["app.js"], crypto.createHash("sha256").update("export const answer = 55;\n", "utf8").digest("hex"));
+    const reset = await adminPost(baseUrl, "/api/doro/reset", { project: "demo" }, token);
+    assert.equal(reset.status, 200);
+    assert.equal(reset.body.resetCount, 1);
+    assert.deepEqual(reset.body.workers, []);
   } finally {
-    server.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
-test("Astra Gemini exec_verify sandbox: permission model blocks escapes, sdk calls still work", async () => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-sandbox-"));
-  const demoRepo = path.join(tmpBase, "demo-repo");
-  const bridgeState = makeTempBridgeRoot(tmpBase, "bridge-root");
-  initTempGitRepo(demoRepo);
-
-  const projectsConfig = path.join(bridgeState, "projects.json");
-  fs.writeFileSync(
-    projectsConfig,
-    JSON.stringify({ demo: { root: demoRepo, mode: "direct", sdks: ["git"] } }),
-    "utf8"
-  );
-
-  const token = "sandbox-tok";
-  const server = createBridgeServer({ bridgeRoot: bridgeState, projectsConfigPath: projectsConfig, nodeId: "sb", authMode: "bearer", authToken: token });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-
-  const outsideFile = path.join(REPO_ROOT, "package.json");
-
-  try {
-    const fsEscape = (await rpc(baseUrl, token, "tools/call", {
-      name: "exec_verify",
-      arguments: {
-        project: "demo",
-        script: `
-          const p = setTimeout.constructor("return process")();
-          try { p.getBuiltinModule("fs").readFileSync(${JSON.stringify(outsideFile)}); return "fs-open"; }
-          catch (e) { return e.code || e.name; }
-        `
-      }
-    })).body.result.structuredContent;
-    assert.equal(fsEscape.ok, true, fsEscape.error);
-    assert.equal(fsEscape.result, "ERR_ACCESS_DENIED");
-
-    const spawnEscape = (await rpc(baseUrl, token, "tools/call", {
-      name: "exec_verify",
-      arguments: {
-        project: "demo",
-        script: `
-          const p = sdk.git.branches.constructor("return process")();
-          try { p.getBuiltinModule("child_process").execSync("echo hi"); return "spawned"; }
-          catch (e) { return e.code || e.name; }
-        `
-      }
-    })).body.result.structuredContent;
-    assert.equal(spawnEscape.ok, true, spawnEscape.error);
-    assert.equal(spawnEscape.result, "ERR_ACCESS_DENIED");
-
-    const vmEscape = (await rpc(baseUrl, token, "tools/call", {
-      name: "exec_verify",
-      arguments: {
-        project: "demo",
-        script: `
-          try { const p = Object.constructor("return process")(); return typeof p; }
-          catch (e) { return e.name; }
-        `
-      }
-    })).body.result.structuredContent;
-    assert.equal(vmEscape.ok, true, vmEscape.error);
-    assert.equal(vmEscape.result, "ReferenceError");
-
-    const sdkOk = (await rpc(baseUrl, token, "tools/call", {
-      name: "exec_verify",
-      arguments: {
-        project: "demo",
-        script: `
-          const st = await sdk.git.status();
-          let badCall = "";
-          try { await sdk.git.nonexistent(); } catch (e) { badCall = e.constructor.name; }
-          return { statusOk: st.ok, badCall };
-        `
-      }
-    })).body.result.structuredContent;
-    assert.equal(sdkOk.ok, true, sdkOk.error);
-    assert.equal(sdkOk.result.statusOk, true);
-    assert.equal(sdkOk.result.badCall, "TypeError");
-  } finally {
-    server.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    await closeServer(server);
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
 for (const fault of ["before send", "after send", "before reply"]) {
-  test(`direct write fault ${fault}`, async t => {
+  test(`direct write fault ${fault}`, async (t) => {
     const sent = fault !== "before send";
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "astra-direct-write-"));
     const rootDir = path.join(dir, "root");
     const leafDir = path.join(dir, "leaf");
-    const sdkDir = path.join(leafDir, "sdks", "global");
-    fs.mkdirSync(rootDir);
-    fs.mkdirSync(sdkDir, { recursive: true });
-    fs.writeFileSync(path.join(leafDir, "projects.json"), JSON.stringify({
-      demo: { root: dir, mode: "direct", sdks: ["probe"] }
-    }));
-    fs.writeFileSync(path.join(sdkDir, "probe.mjs"), `import fs from "node:fs";
-      export const createSdk = () => ({ write() { fs.appendFileSync("effects", "x"); } });`);
-    const root = createBridgeServer({ bridgeRoot: rootDir, nodeId: "root", authMode: "bearer", authToken: "client", joinToken: "join" });
+    const fakeDoro = createFakeDoroBin(path.join(dir, "bin"), { dialect: "cap" });
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.mkdirSync(leafDir, { recursive: true });
+    fs.writeFileSync(path.join(leafDir, "projects.json"), JSON.stringify({ demo: { root: dir, mode: "direct" } }));
+
+    const root = createBridgeServer({
+      bridgeRoot: rootDir,
+      nodeId: "root",
+      doroBin: fakeDoro,
+      authMode: "bearer",
+      authToken: "client",
+      joinToken: "join"
+    });
     await listenOn(root);
     const candidates = [];
-    const leaf = createBridgeServer({ bridgeRoot: leafDir, nodeId: "leaf", authMode: "bearer", authToken: "leaf",
-      directCandidates: candidates, upstream: { enabled: true, url: `ws://127.0.0.1:${root.address().port}/ws/tree`, token: "join" } });
+    const leaf = createBridgeServer({
+      bridgeRoot: leafDir,
+      nodeId: "leaf",
+      doroBin: fakeDoro,
+      authMode: "bearer",
+      authToken: "leaf",
+      directCandidates: candidates,
+      upstream: { enabled: true, url: `ws://127.0.0.1:${root.address().port}/ws/tree`, token: "join" }
+    });
     await listenOn(leaf);
     candidates.push(`ws://127.0.0.1:${leaf.address().port}/ws/direct`);
     t.after(async () => {
-      await Promise.all([leaf, root].map(server => new Promise(resolve => server.close(resolve))));
+      await Promise.all([leaf, root].map(closeServer));
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     });
+
     const url = `http://127.0.0.1:${root.address().port}`;
-    assert.ok(await waitUntil(async () => JSON.stringify((await rpc(url, "client", "tools/call", {
-      name: "list_projects", arguments: {}
-    })).body).includes("leaf/demo")));
+    assert.ok(
+      await waitUntil(async () =>
+        JSON.stringify((await rpc(url, "client", "tools/call", { name: "list_projects", arguments: {} })).body).includes("leaf/demo")
+      )
+    );
     const send = MiniWebSocket.prototype.sendJson;
     let injected = false;
     t.mock.method(MiniWebSocket.prototype, "sendJson", function (frame) {
@@ -884,7 +302,7 @@ for (const fault of ["before send", "after send", "before reply"]) {
         this.close();
         return;
       }
-      if (fault !== "before reply" && !injected && frame.type === "rpc/call" && frame.tool === "exec_verify" && this.isClient) {
+      if (fault !== "before reply" && !injected && frame.type === "rpc/call" && frame.tool === "run_code" && this.isClient) {
         injected = true;
         if (sent) send.call(this, frame);
         throw new Error("injected transport failure");
@@ -892,13 +310,18 @@ for (const fault of ["before send", "after send", "before reply"]) {
       return send.call(this, frame);
     });
     const reply = await rpc(url, "client", "tools/call", {
-      name: "exec_verify", arguments: { project: "leaf/demo", script: "await sdk.probe.write()" }
+      name: "run_code",
+      arguments: {
+        project: "leaf/demo",
+        code: 'fs.appendFileSync(path.join(cwd, "effects"), "x"); return { ok: true };'
+      }
     });
     assert.ok(injected);
     const effects = path.join(dir, "effects");
     assert.ok(await waitUntil(() => fs.existsSync(effects)));
     const barrier = await rpc(`http://127.0.0.1:${leaf.address().port}`, "leaf", "tools/call", {
-      name: "list_sdks", arguments: { project: "demo" }
+      name: "list_projects",
+      arguments: {}
     });
     assert.equal(barrier.body.result.isError, false);
     assert.equal(fs.readFileSync(effects, "utf8"), "x");
@@ -908,10 +331,11 @@ for (const fault of ["before send", "after send", "before reply"]) {
   });
 }
 
-test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + Ticket Security", async t => {
+test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + Ticket Security", async (t) => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-direct-"));
   const leafRepo = path.join(tmpBase, "leaf-repo");
-  initTempGitRepo(leafRepo, { largeFile: true });
+  initTempProjectDir(leafRepo);
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
 
   const rootDir = makeTempBridgeRoot(tmpBase, "root");
   const branchDir = makeTempBridgeRoot(tmpBase, "branch");
@@ -921,37 +345,46 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
   fs.writeFileSync(path.join(branchDir, "projects.json"), "{}", "utf8");
   fs.writeFileSync(
     path.join(leafDir, "projects.json"),
-    JSON.stringify({ "leaf-app": { root: leafRepo, mode: "direct", sdks: ["git", "npm", "fs_read"] } }, null, 2),
+    JSON.stringify({ "leaf-app": { root: leafRepo, mode: "direct" } }, null, 2),
     "utf8"
   );
 
-  const rootServer = createBridgeServer({ bridgeRoot: rootDir, nodeId: "root", authMode: "bearer", authToken: "r-tok", joinToken: "r-join" });
-  await new Promise((r) => rootServer.listen(0, "127.0.0.1", r));
+  const rootServer = createBridgeServer({
+    bridgeRoot: rootDir,
+    nodeId: "root",
+    doroBin: fakeDoro,
+    authMode: "bearer",
+    authToken: "r-tok",
+    joinToken: "r-join"
+  });
+  await listenOn(rootServer);
   const rootPort = rootServer.address().port;
   const rootUrl = `http://127.0.0.1:${rootPort}`;
 
   const branchServer = createBridgeServer({
     bridgeRoot: branchDir,
     nodeId: "branch",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "b-tok",
     joinToken: "b-join",
     upstream: { enabled: true, url: `ws://127.0.0.1:${rootPort}/ws/tree`, token: "r-join" }
   });
-  await new Promise((r) => branchServer.listen(0, "127.0.0.1", r));
+  await listenOn(branchServer);
   const branchPort = branchServer.address().port;
 
   const leafCandidates = [];
   const leafServer = createBridgeServer({
     bridgeRoot: leafDir,
     nodeId: "leaf",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "l-tok",
     joinToken: "l-join",
     directCandidates: leafCandidates,
     upstream: { enabled: true, url: `ws://127.0.0.1:${branchPort}/ws/tree`, token: "b-join" }
   });
-  await new Promise((r) => leafServer.listen(0, "127.0.0.1", r));
+  await listenOn(leafServer);
   const leafPort = leafServer.address().port;
   leafCandidates.push(`ws://127.0.0.1:${leafPort}/ws/direct`);
 
@@ -967,12 +400,17 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
     });
     assert.equal(propagated, true);
 
-    const snap = (await rpc(rootUrl, "r-tok", "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "branch/leaf/leaf-app" }
-    })).body.result.structuredContent;
-    const large = snap.files.find((f) => f.path === "large.txt");
-    assert.ok(large && large.bytes > 10000);
+    const bigCall = (
+      await rpc(rootUrl, "r-tok", "tools/call", {
+        name: "run_code",
+        arguments: {
+          project: "branch/leaf/leaf-app",
+          code: 'return { payload: "AstraGeminiLine-0123456789\\n".repeat(600) };'
+        }
+      })
+    ).body.result.structuredContent;
+    assert.equal(bigCall.ok, true, bigCall.error);
+    assert.ok(bigCall.result.payload.length > 10000);
 
     const status = rootServer.tree.getTreeStatus();
     assert.equal(status.directTunnels.length, 1);
@@ -980,23 +418,22 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
     assert.equal(status.directStats.relayCalls, 0);
 
     await t.test("direct queue timeout never replays a write through the relay", async () => {
-      const probe = path.join(leafDir, "sdks", "projects", "leaf-app");
-      fs.mkdirSync(probe, { recursive: true });
-      fs.writeFileSync(path.join(probe, "npm.mjs"),
-        `import fs from "node:fs";
-        import { setTimeout as delay } from "node:timers/promises";
-        export function createSdk() {
-          return {
-            async hold() { fs.writeFileSync("busy", ""); await delay(5500); },
-            write() { fs.writeFileSync("replayed", ""); }
-          };
-        }`);
       const busy = rpc(`http://127.0.0.1:${leafPort}`, "l-tok", "tools/call", {
-        name: "exec_verify", arguments: { project: "leaf-app", script: "await sdk.npm.hold()" }
+        name: "run_code",
+        arguments: {
+          project: "leaf-app",
+          code: 'fs.writeFileSync(path.join(cwd, "busy"), ""); await delay(5500); return "done";'
+        }
       });
       assert.ok(await waitUntil(() => fs.existsSync(path.join(leafRepo, "busy"))));
       const controller = new AbortController();
-      const write = { name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: "await sdk.npm.write()" } };
+      const write = {
+        name: "run_code",
+        arguments: {
+          project: "branch/leaf/leaf-app",
+          code: 'fs.writeFileSync(path.join(cwd, "replayed"), ""); return "replayed";'
+        }
+      };
       const reply = await rpc(rootUrl, "r-tok", "tools/call", write);
       const cancelled = rpc(rootUrl, "r-tok", "tools/call", write, controller.signal);
       assert.ok(await waitUntil(() => rootServer.tree.getTreeStatus().directStats.directCalls === 3));
@@ -1004,12 +441,13 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
       await assert.rejects(cancelled, { name: "AbortError" });
       assert.equal((await busy).body.result.isError, false);
       const drained = await rpc(rootUrl, "r-tok", "tools/call", {
-        name: "list_sdks", arguments: { project: "branch/leaf/leaf-app" }
+        name: "run_code",
+        arguments: { project: "branch/leaf/leaf-app", code: 'return "drained";' }
       });
       assert.equal(drained.body.result.isError, false);
       assert.equal(fs.existsSync(path.join(leafRepo, "replayed")), false);
       assert.equal(reply.body.result.isError, true);
-      assert.match(reply.body.result.content[0].text, /timeout/i);
+      assert.match(reply.body.result.content[0].text, /timeout|timed out/i);
       const after = rootServer.tree.getTreeStatus();
       assert.equal(after.directStats.directCalls, 4);
       assert.equal(after.directStats.relayCalls, 0);
@@ -1017,17 +455,16 @@ test("Astra Gemini 3-tier Direct-First Tunnel Upgrade (>10KB WS gzip payload) + 
       assert.equal(after.directTunnels.length, 1);
     });
   } finally {
-    leafServer.close();
-    branchServer.close();
-    rootServer.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    await Promise.all([leafServer, branchServer, rootServer].map(closeServer));
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
 test("Astra Gemini 3-tier Automatic Relay Fallback and queued write cancellation after HTTP disconnect", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-fallback-"));
   const leafRepo = path.join(tmpBase, "leaf-repo");
-  initTempGitRepo(leafRepo, { largeFile: true });
+  initTempProjectDir(leafRepo);
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
 
   const rootDir = makeTempBridgeRoot(tmpBase, "root");
   const branchDir = makeTempBridgeRoot(tmpBase, "branch");
@@ -1037,43 +474,46 @@ test("Astra Gemini 3-tier Automatic Relay Fallback and queued write cancellation
   fs.writeFileSync(path.join(branchDir, "projects.json"), "{}", "utf8");
   fs.writeFileSync(
     path.join(leafDir, "projects.json"),
-    JSON.stringify({ "leaf-app": { root: leafRepo, mode: "direct", sdks: ["fs_read"] } }, null, 2),
+    JSON.stringify({ "leaf-app": { root: leafRepo, mode: "direct" } }, null, 2),
     "utf8"
   );
 
   const rootServer = createBridgeServer({
     bridgeRoot: rootDir,
     nodeId: "root",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "r-tok",
     joinToken: "r-join",
     directTimeoutMs: 400
   });
-  await new Promise((r) => rootServer.listen(0, "127.0.0.1", r));
+  await listenOn(rootServer);
   const rootPort = rootServer.address().port;
   const rootUrl = `http://127.0.0.1:${rootPort}`;
 
   const branchServer = createBridgeServer({
     bridgeRoot: branchDir,
     nodeId: "branch",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "b-tok",
     joinToken: "b-join",
     upstream: { enabled: true, url: `ws://127.0.0.1:${rootPort}/ws/tree`, token: "r-join" }
   });
-  await new Promise((r) => branchServer.listen(0, "127.0.0.1", r));
+  await listenOn(branchServer);
   const branchPort = branchServer.address().port;
 
   const leafServer = createBridgeServer({
     bridgeRoot: leafDir,
     nodeId: "leaf",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "l-tok",
     joinToken: "l-join",
     directCandidates: ["ws://127.0.0.1:1/ws/direct"],
     upstream: { enabled: true, url: `ws://127.0.0.1:${branchPort}/ws/tree`, token: "b-join" }
   });
-  await new Promise((r) => leafServer.listen(0, "127.0.0.1", r));
+  await listenOn(leafServer);
 
   try {
     const propagated = await waitUntil(async () => {
@@ -1082,59 +522,65 @@ test("Astra Gemini 3-tier Automatic Relay Fallback and queued write cancellation
     });
     assert.equal(propagated, true);
 
-    const snap = (await rpc(rootUrl, "r-tok", "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "branch/leaf/leaf-app" }
-    })).body.result.structuredContent;
-    assert.ok(snap.files.some((f) => f.path === "large.txt"));
+    const first = (
+      await rpc(rootUrl, "r-tok", "tools/call", {
+        name: "run_code",
+        arguments: { project: "branch/leaf/leaf-app", code: 'return { ok: true, file: fs.existsSync(path.join(cwd, "app.js")) };' }
+      })
+    ).body.result.structuredContent;
+    assert.equal(first.ok, true);
+    assert.equal(first.result.file, true);
 
     const status = rootServer.tree.getTreeStatus();
     assert.equal(status.directTunnels.length, 0);
     assert.equal(status.directStats.directFallbacks, 1);
     assert.equal(status.directStats.relayCalls, 1);
 
-    const probe = path.join(leafDir, "sdks", "projects", "leaf-app");
-    fs.mkdirSync(probe, { recursive: true });
-    fs.writeFileSync(path.join(probe, "fs_read.mjs"), `
-      import fs from "node:fs";
-      import { setTimeout as delay } from "node:timers/promises";
-      export function createSdk() {
-        return {
-          async hold() {
-            fs.writeFileSync("busy", "");
-            while (!fs.existsSync("release")) await delay(10);
-          },
-          write(value) { fs.appendFileSync("effects", value); }
-        };
-      }`);
     const leafUrl = `http://127.0.0.1:${leafServer.address().port}`;
     const busy = rpc(leafUrl, "l-tok", "tools/call", {
-      name: "exec_verify", arguments: { project: "leaf-app", script: "await sdk.fs_read.hold()", timeoutMs: 8000 }
+      name: "run_code",
+      arguments: {
+        project: "leaf-app",
+        code: 'fs.writeFileSync(path.join(cwd, "busy"), ""); while (!fs.existsSync(path.join(cwd, "release"))) await delay(10); return "released";',
+        timeout_ms: 8000
+      }
     });
     try {
       assert.ok(await waitUntil(() => fs.existsSync(path.join(leafRepo, "busy"))));
       const controller = new AbortController();
-      const request = rpc(rootUrl, "r-tok", "tools/call", {
-        name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: 'await sdk.fs_read.write("cancelled")' }
-      }, controller.signal);
+      const request = rpc(
+        rootUrl,
+        "r-tok",
+        "tools/call",
+        {
+          name: "run_code",
+          arguments: {
+            project: "branch/leaf/leaf-app",
+            code: 'fs.appendFileSync(path.join(cwd, "effects"), "cancelled"); return "cancelled";'
+          }
+        },
+        controller.signal
+      );
       assert.ok(await waitUntil(() => branchServer.tree.getTreeStatus().directStats.relayCalls === 2));
       controller.abort();
       await assert.rejects(request, { name: "AbortError" });
-      await new Promise(resolve => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 150));
     } finally {
       fs.writeFileSync(path.join(leafRepo, "release"), "");
       assert.equal((await busy).body.result.isError, false);
     }
     const next = await rpc(rootUrl, "r-tok", "tools/call", {
-      name: "exec_verify", arguments: { project: "branch/leaf/leaf-app", script: 'await sdk.fs_read.write("next")' }
+      name: "run_code",
+      arguments: {
+        project: "branch/leaf/leaf-app",
+        code: 'fs.appendFileSync(path.join(cwd, "effects"), "next"); return "next";'
+      }
     });
     assert.equal(next.body.result.isError, false);
     assert.equal(fs.readFileSync(path.join(leafRepo, "effects"), "utf8"), "next");
   } finally {
-    leafServer.close();
-    branchServer.close();
-    rootServer.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    await Promise.all([leafServer, branchServer, rootServer].map(closeServer));
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
@@ -1150,7 +596,7 @@ test("Astra Gemini token split: join token vs client token isolation", async () 
     authToken: "client-tok",
     joinToken: "join-tok"
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  await listenOn(server);
   const { port } = server.address();
 
   try {
@@ -1173,7 +619,7 @@ test("Astra Gemini token split: join token vs client token isolation", async () 
     });
     ws.close(1000);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -1181,39 +627,41 @@ test("Astra Gemini token split: join token vs client token isolation", async () 
 test("Astra Gemini nodeId TOFU binding: hijack rejected, admin reset allows re-bind", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-tofu-"));
   const kidRepo = path.join(tmpBase, "kid-repo");
-  initTempGitRepo(kidRepo);
+  initTempProjectDir(kidRepo);
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
   const parentDir = makeTempBridgeRoot(tmpBase, "parent");
   const childDir = makeTempBridgeRoot(tmpBase, "child");
   fs.writeFileSync(path.join(parentDir, "projects.json"), "{}", "utf8");
   fs.writeFileSync(
     path.join(childDir, "projects.json"),
-    JSON.stringify({ "kid-app": { root: kidRepo, mode: "direct", sdks: ["git"] } }),
+    JSON.stringify({ "kid-app": { root: kidRepo, mode: "direct" } }),
     "utf8"
   );
 
   const parent = createBridgeServer({
     bridgeRoot: parentDir,
     nodeId: "parent",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "p-tok",
     joinToken: "p-join"
   });
-  await new Promise((r) => parent.listen(0, "127.0.0.1", r));
+  await listenOn(parent);
   const parentPort = parent.address().port;
   const parentUrl = `http://127.0.0.1:${parentPort}`;
 
   const child = createBridgeServer({
     bridgeRoot: childDir,
     nodeId: "kid",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "k-tok",
     joinToken: "k-join",
     upstream: { enabled: true, url: `ws://127.0.0.1:${parentPort}/ws/tree`, token: "p-join" }
   });
-  await new Promise((r) => child.listen(0, "127.0.0.1", r));
+  await listenOn(child);
 
-  const kidOnline = () =>
-    (parent.tree.getTreeStatus().children || []).some((c) => c.nodeId === "kid" && c.online);
+  const kidOnline = () => (parent.tree.getTreeStatus().children || []).some((c) => c.nodeId === "kid" && c.online);
 
   try {
     assert.equal(await waitUntil(kidOnline), true);
@@ -1228,11 +676,14 @@ test("Astra Gemini nodeId TOFU binding: hijack rejected, admin reset allows re-b
     assert.equal(closeCode, 1008);
     assert.equal(kidOnline(), true);
 
-    const snap = (await rpc(parentUrl, "p-tok", "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "kid/kid-app" }
-    })).body.result.structuredContent;
-    assert.ok(snap.files.some((f) => f.path === "app.js"));
+    const runRes = (
+      await rpc(parentUrl, "p-tok", "tools/call", {
+        name: "run_code",
+        arguments: { project: "kid/kid-app", code: 'return fs.existsSync(path.join(cwd, "app.js"));' }
+      })
+    ).body.result.structuredContent;
+    assert.equal(runRes.ok, true);
+    assert.equal(runRes.result, true);
 
     const del = await fetch(`${parentUrl}/api/tree/children/kid`, {
       method: "DELETE",
@@ -1241,9 +692,8 @@ test("Astra Gemini nodeId TOFU binding: hijack rejected, admin reset allows re-b
     assert.equal(del.ok, true);
     assert.equal(await waitUntil(kidOnline, 6000), true);
   } finally {
-    child.close();
-    parent.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    await Promise.all([child, parent].map(closeServer));
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
@@ -1259,7 +709,7 @@ test("Astra Gemini MCP auth: Bearer works, unauthenticated /mcp advertises resou
     authToken: "client-tok",
     joinToken: "join-tok"
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  await listenOn(server);
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
 
@@ -1297,12 +747,12 @@ test("Astra Gemini MCP auth: Bearer works, unauthenticated /mcp advertises resou
     assert.equal(ok.status, 200);
     assert.equal((await ok.json()).result.serverInfo.name, "astra-gemini");
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-test("Gemini schema & protocol hygiene: version negotiation, instructions, explicit object schemas, array structuredContent omission", async () => {
+test("Gemini schema & protocol hygiene: version echo, instructions, 2-tool explicit schemas, array structuredContent omission", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-gemini-schema-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
@@ -1322,12 +772,13 @@ test("Gemini schema & protocol hygiene: version negotiation, instructions, expli
     assert.equal(init.body.result.protocolVersion, "2025-06-18");
     assert.equal(init.body.result.serverInfo.name, "astra-gemini");
     assert.match(init.body.result.instructions, /list_projects/);
-    assert.match(init.body.result.instructions, /apply_patch/);
+    assert.match(init.body.result.instructions, /run_code/);
 
-    const initFallback = await rpc(base, "schema-tok", "initialize", { protocolVersion: "1999-01-01" });
-    assert.equal(initFallback.body.result.protocolVersion, "2025-03-26");
-    const initLegacy = await rpc(base, "schema-tok", "initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(initLegacy.body.result.protocolVersion, "2025-03-26");
+    const initDefault = await rpc(base, "schema-tok", "initialize", {});
+    assert.equal(initDefault.body.result.protocolVersion, "2025-11-25");
+
+    const initFuture = await rpc(base, "schema-tok", "initialize", { protocolVersion: "2026-09-01" });
+    assert.equal(initFuture.body.result.protocolVersion, "2026-09-01");
 
     const postMcp = (payload, extraHeaders = {}) =>
       fetch(`${base}/mcp`, {
@@ -1335,43 +786,26 @@ test("Gemini schema & protocol hygiene: version negotiation, instructions, expli
         headers: { "Content-Type": "application/json", Authorization: "Bearer schema-tok", ...extraHeaders },
         body: JSON.stringify(payload)
       });
-    const badVersion = await postMcp(
+
+    // LocalMCP transport never rejects newer MCP-Protocol-Version headers
+    const futureHeader = await postMcp(
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
-      { "MCP-Protocol-Version": "1999-01-01" }
+      { "MCP-Protocol-Version": "2026-09-01" }
     );
-    assert.equal(badVersion.status, 400);
-    const badVersionBody = await badVersion.json();
-    assert.equal(badVersionBody.error.code, -32600);
-    assert.match(badVersionBody.error.message, /Unsupported MCP-Protocol-Version: 1999-01-01/);
-
-    const goodVersion = await postMcp(
-      { jsonrpc: "2.0", id: 3, method: "tools/list" },
-      { "MCP-Protocol-Version": "2025-06-18" }
-    );
-    assert.equal(goodVersion.status, 200);
-    assert.equal((await goodVersion.json()).result.tools.length, 5);
-
-    const badNotifVersion = await postMcp(
-      { jsonrpc: "2.0", method: "notifications/initialized" },
-      { "MCP-Protocol-Version": "1999-01-01" }
-    );
-    assert.equal(badNotifVersion.status, 400);
-    assert.equal((await badNotifVersion.json()).error.code, -32600);
-
-    const initBadHeader = await postMcp(
-      { jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: "2025-06-18" } },
-      { "MCP-Protocol-Version": "1999-01-01" }
-    );
-    assert.equal(initBadHeader.status, 200);
-    assert.equal((await initBadHeader.json()).result.protocolVersion, "2025-06-18");
+    assert.equal(futureHeader.status, 200);
+    assert.equal((await futureHeader.json()).result.tools.length, 2);
 
     const listed = await rpc(base, "schema-tok", "tools/list");
     assert.equal(listed.status, 200);
     const tools = listed.body.result.tools || [];
-    assert.equal(tools.length, 5);
-    const execVerify = tools.find((tool) => tool.name === "exec_verify");
-    assert.equal(execVerify.annotations.destructiveHint, true);
-    assert.equal(execVerify.annotations.openWorldHint, true);
+    assert.deepEqual(
+      tools.map((tool) => tool.name),
+      ["list_projects", "run_code"]
+    );
+    const runCode = tools.find((tool) => tool.name === "run_code");
+    assert.equal(runCode.annotations.destructiveHint, true);
+    assert.equal(runCode.annotations.openWorldHint, true);
+
     const problems = [];
     const walk = (node, at) => {
       if (Array.isArray(node)) {
@@ -1395,106 +829,16 @@ test("Gemini schema & protocol hygiene: version negotiation, instructions, expli
     assert.equal(Object.prototype.hasOwnProperty.call(projects.body.result, "structuredContent"), false);
     assert.equal(Array.isArray(JSON.parse(projects.body.result.content[0].text)), true);
 
-    const notif = await fetch(`${base}/mcp`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer schema-tok" },
-      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
-    });
+    const notif = await postMcp({ jsonrpc: "2.0", method: "notifications/initialized" });
     assert.equal(notif.status, 202);
-    assert.equal(notif.headers.get("content-length"), "0");
     assert.equal(await notif.text(), "");
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-test("Gemini dual-format hashes: array/JSON-string knownHashes and expectedHashes optimistic locks", async () => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-dualhash-"));
-  const repo = path.join(tmpBase, "repo");
-  const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
-  initTempGitRepo(repo);
-
-  const projectsConfig = path.join(bridgeState, "projects.json");
-  fs.writeFileSync(projectsConfig, JSON.stringify({ demo: { root: repo, mode: "direct", sdks: ["git"] } }), "utf8");
-
-  const server = createBridgeServer({
-    bridgeRoot: bridgeState,
-    projectsConfigPath: projectsConfig,
-    nodeId: "dual",
-    authMode: "bearer",
-    authToken: "dual-tok"
-  });
-  await listenOn(server);
-  const base = `http://127.0.0.1:${server.address().port}`;
-
-  try {
-    const snap0 = (await rpc(base, "dual-tok", "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "demo", includeContent: false }
-    })).body.result.structuredContent;
-    const entries = snap0.files.map((f) => ({ path: f.path, hash: f.sha256 }));
-    entries.push({ path: "ghost/removed.js", hash: "0".repeat(64) });
-
-    for (const knownHashes of [entries, JSON.stringify(entries)]) {
-      const snap = (await rpc(base, "dual-tok", "tools/call", {
-        name: "pull_snapshot",
-        arguments: { project: "demo", includeContent: false, knownHashes }
-      })).body.result.structuredContent;
-      assert.equal(snap.changedCount, 0);
-      assert.equal(snap.unchangedCount, snap0.fileCount);
-      assert.deepEqual(snap.deleted, ["ghost/removed.js"]);
-    }
-
-    const appSha = entries.find((e) => e.path === "app.js").hash;
-    const createPatch = "--- /dev/null\n+++ b/new.js\n@@ -0,0 +1 @@\n+export const created = 1;\n";
-    const lockEntries = [
-      { path: "new.js", exists: false },
-      { path: "app.js", hash: appSha }
-    ];
-    for (const expectedHashes of [lockEntries, JSON.stringify(lockEntries)]) {
-      const okLock = (await rpc(base, "dual-tok", "tools/call", {
-        name: "apply_patch",
-        arguments: { project: "demo", patch: createPatch, expectedHashes, dryRun: true }
-      })).body.result.structuredContent;
-      assert.equal(okLock.ok, true, okLock.error);
-      assert.equal(okLock.dryRun, true);
-    }
-
-    const badHash = (await rpc(base, "dual-tok", "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch: createPatch, expectedHashes: [{ path: "app.js", hash: "0".repeat(64) }], dryRun: true }
-    })).body.result.structuredContent;
-    assert.equal(badHash.ok, false);
-    assert.match(badHash.error, /Optimistic lock failed/i);
-
-    const badExists = (await rpc(base, "dual-tok", "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch: createPatch, expectedHashes: [{ path: "app.js", exists: false }], dryRun: true }
-    })).body.result.structuredContent;
-    assert.equal(badExists.ok, false);
-    assert.match(badExists.error, /not to exist/i);
-
-    const missingHash = (await rpc(base, "dual-tok", "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch: createPatch, expectedHashes: [{ path: "app.js" }], dryRun: true }
-    })).body.result;
-    assert.equal(missingHash.isError, true);
-    assert.match(missingHash.content[0].text, /hash is required/);
-
-    const invalidJson = (await rpc(base, "dual-tok", "tools/call", {
-      name: "apply_patch",
-      arguments: { project: "demo", patch: createPatch, expectedHashes: "{not json", dryRun: true }
-    })).body.result;
-    assert.equal(invalidJson.isError, true);
-    assert.match(invalidJson.content[0].text, /not valid JSON/);
-  } finally {
-    server.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
-test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable switch and rotation isolation", async () => {
+test("Capability URL /mcp/<secret>: no-header access, CORS *, method hygiene, disable switch and rotation isolation", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-capurl-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
@@ -1530,6 +874,7 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
 
     const ok = await postCap(initialSecret);
     assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("access-control-allow-origin"), "*");
     assert.equal((await ok.json()).result.serverInfo.name, "astra-gemini");
 
     const wrong = await postCap("c".repeat(64));
@@ -1539,44 +884,18 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
 
     const opt = await fetch(`${base}/mcp/${initialSecret}`, { method: "OPTIONS" });
     assert.equal(opt.status, 204);
-    assert.equal(opt.headers.get("allow"), "GET, HEAD, POST, OPTIONS");
-    assert.equal(opt.headers.get("access-control-allow-methods"), opt.headers.get("allow"));
-    assert.equal(opt.headers.get("access-control-allow-origin"), null);
-    assert.match(opt.headers.get("vary") || "", /Origin/);
+    assert.equal(opt.headers.get("allow"), "GET, HEAD, POST, DELETE, OPTIONS");
+    assert.equal(opt.headers.get("access-control-allow-origin"), "*");
 
-    const optGemini = await fetch(`${base}/mcp/${initialSecret}`, {
-      method: "OPTIONS",
-      headers: { Origin: "https://gemini.google.com" }
-    });
-    assert.equal(optGemini.status, 204);
-    assert.equal(optGemini.headers.get("access-control-allow-origin"), "https://gemini.google.com");
-    assert.match(optGemini.headers.get("vary") || "", /Origin/);
+    // LocalMCP transport allows arbitrary Origin with CORS * (never 403s browser/proxy MCP clients)
+    const anyOrigin = await postCap(initialSecret, initPayload, { Origin: "https://client.example.com" });
+    assert.equal(anyOrigin.status, 200);
+    assert.equal(anyOrigin.headers.get("access-control-allow-origin"), "*");
+    await anyOrigin.text();
 
-    const evilOrigin = await postCap(initialSecret, initPayload, { Origin: "https://evil.example.com" });
-    assert.equal(evilOrigin.status, 403);
-    assert.equal(evilOrigin.headers.get("access-control-allow-origin"), null);
-    await evilOrigin.text();
-
-    const publicOrigin = await postCap(initialSecret, initPayload, { Origin: "https://astra.example.com" });
-    assert.equal(publicOrigin.status, 200);
-    assert.equal(publicOrigin.headers.get("access-control-allow-origin"), "https://astra.example.com");
-    await publicOrigin.text();
-
-    const wrongEvil = await postCap("c".repeat(64), initPayload, { Origin: "https://evil.example.com" });
-    assert.equal(wrongEvil.status, 404);
-    await wrongEvil.text();
-
-    const bearerEvil = await fetch(`${base}/mcp`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer client-tok",
-        Origin: "https://evil.example.com"
-      },
-      body: JSON.stringify(initPayload)
-    });
-    assert.equal(bearerEvil.status, 403);
-    await bearerEvil.text();
+    const wrongOrigin = await postCap("c".repeat(64), initPayload, { Origin: "https://client.example.com" });
+    assert.equal(wrongOrigin.status, 404);
+    await wrongOrigin.text();
 
     const get = await fetch(`${base}/mcp/${initialSecret}`);
     assert.equal(get.status, 200);
@@ -1588,7 +907,6 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
 
     const notif = await postCap(initialSecret, { jsonrpc: "2.0", method: "notifications/initialized" });
     assert.equal(notif.status, 202);
-    assert.equal(notif.headers.get("content-length"), "0");
     assert.equal(await notif.text(), "");
 
     const off = await adminPost(base, "/api/settings", { mcpPathEnabled: false }, "client-tok");
@@ -1608,12 +926,12 @@ test("Capability URL /mcp/<secret>: no-header access, method hygiene, disable sw
     assert.equal((await postCap(newSecret)).status, 200);
     assert.equal((await rpc(base, "client-tok", "tools/list")).status, 200);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-test("MCP Origin allowlist entries and Gemini URL token encoding edge cases", async () => {
+test("MCP secret-key query/header auth and Gemini URL token encoding edge cases", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-mcpedge-"));
   const initPayload = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } };
   const makeBridge = (name) => {
@@ -1630,26 +948,37 @@ test("MCP Origin allowlist entries and Gemini URL token encoding edge cases", as
 
   try {
     {
-      const bridgeState = makeBridge("custom-origin");
+      const bridgeState = makeBridge("query-secret");
+      const capSecret = "q".repeat(64);
       const server = createBridgeServer({
         bridgeRoot: bridgeState,
-        nodeId: "custom",
+        nodeId: "qsec",
         authMode: "bearer",
         authToken: "custom-tok",
-        mcpAllowedOrigins: ["https://inspector.example/"]
+        mcpPathToken: capSecret
       });
       await listenOn(server);
       const base = `http://127.0.0.1:${server.address().port}`;
       try {
-        const res = await postInit(`${base}/mcp`, {
-          Authorization: "Bearer custom-tok",
-          Origin: "https://inspector.example"
-        });
-        assert.equal(res.status, 200);
-        assert.equal(res.headers.get("access-control-allow-origin"), "https://inspector.example");
-        assert.equal((await res.json()).result.serverInfo.name, "astra-gemini");
+        // Long-lived Bearer authToken must not be accepted in URL query strings.
+        const authViaQuery = await postInit(`${base}/mcp?secret-key=custom-tok`);
+        assert.equal(authViaQuery.status, 401);
+        await authViaQuery.text();
+
+        // Dedicated mcpPathToken works in ?secret-key=, while authToken works via x-secret-key header.
+        const capViaQuery = await postInit(`${base}/mcp?secret-key=${capSecret}`);
+        assert.equal(capViaQuery.status, 200);
+        assert.equal((await capViaQuery.json()).result.serverInfo.name, "astra-gemini");
+
+        const viaHeader = await postInit(`${base}/mcp`, { "x-secret-key": "custom-tok" });
+        assert.equal(viaHeader.status, 200);
+        assert.equal((await viaHeader.json()).result.serverInfo.name, "astra-gemini");
+
+        const badQuery = await postInit(`${base}/mcp?secret-key=wrong-tok`);
+        assert.equal(badQuery.status, 401);
+        await badQuery.text();
       } finally {
-        server.close();
+        await closeServer(server);
       }
     }
 
@@ -1672,7 +1001,7 @@ test("MCP Origin allowlist entries and Gemini URL token encoding edge cases", as
         assert.equal(res.status, 404);
         await res.text();
       } finally {
-        server.close();
+        await closeServer(server);
       }
     }
 
@@ -1695,7 +1024,7 @@ test("MCP Origin allowlist entries and Gemini URL token encoding edge cases", as
         for (let i = 0; i < 50; i++) {
           status = await fetch(base + "/api/status", { headers: { "X-Astra-Admin": "special-tok" } }).then((r) => r.json());
           if (status.publicGeminiMcpUrl) break;
-          await new Promise(resolve => setTimeout(resolve, 20));
+          await new Promise((resolve) => setTimeout(resolve, 20));
         }
         const encodedToken = encodeURIComponent(specialToken);
         assert.equal(status.publicGeminiMcpUrl, `https://special.example.com/mcp/${encodedToken}`);
@@ -1703,7 +1032,7 @@ test("MCP Origin allowlist entries and Gemini URL token encoding edge cases", as
         assert.equal(res.status, 200);
         assert.equal((await res.json()).result.serverInfo.name, "astra-gemini");
       } finally {
-        server.close();
+        await closeServer(server);
       }
     }
   } finally {
@@ -1740,7 +1069,6 @@ test("Astra Gemini public console: opt-in Host/Origin gating + admin lockout", a
     return { status: r.status, headers: r.headers, json: JSON.parse(r.body) };
   };
 
-  // 默认关闭：公网 Host + 转发头依旧 403
   const offServer = createBridgeServer({
     bridgeRoot: bridgeState,
     projectsConfigPath: projectsConfig,
@@ -1750,13 +1078,13 @@ test("Astra Gemini public console: opt-in Host/Origin gating + admin lockout", a
     publicUrl: pub,
     publicConsole: false
   });
-  await new Promise((r) => offServer.listen(0, "127.0.0.1", r));
+  await listenOn(offServer);
   const offPort = offServer.address().port;
   try {
     const res = await pubGet(offPort, "/api/status", { "x-astra-admin": token });
     assert.equal(res.status, 403);
   } finally {
-    offServer.close();
+    await closeServer(offServer);
   }
 
   const server = createBridgeServer({
@@ -1768,17 +1096,15 @@ test("Astra Gemini public console: opt-in Host/Origin gating + admin lockout", a
     publicUrl: pub,
     publicConsole: true
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  await listenOn(server);
   const { port } = server.address();
 
   try {
-    // 正确 Host + 无 Origin + 正确密钥 → 200
     const ok = await pubGetJson(port, "/api/status", { "x-astra-admin": token });
     assert.equal(ok.status, 200);
     assert.equal(ok.json.publicConsole, true);
     assert.equal(ok.json.publicMcpUrl, `${pub}/mcp`);
 
-    // Host 不对 / Origin 不匹配 / cross-site → 403
     const badHost = await raw(port, "/api/status", "GET", {
       host: "evil.example.com",
       "x-forwarded-for": "1.2.3.4",
@@ -1792,7 +1118,6 @@ test("Astra Gemini public console: opt-in Host/Origin gating + admin lockout", a
     const crossSite = await pubGet(port, "/api/status", { "sec-fetch-site": "cross-site", "x-astra-admin": token });
     assert.equal(crossSite.status, 403);
 
-    // /remote/* 公网一律拒绝
     const remote = await raw(port, "/remote/x/mcp", "POST", {
       host: pubHost,
       "x-forwarded-for": "1.2.3.4",
@@ -1800,15 +1125,12 @@ test("Astra Gemini public console: opt-in Host/Origin gating + admin lockout", a
     });
     assert.equal(remote.status, 403);
 
-    // 公网 /ui 附带安全头
     const ui = await pubGet(port, "/ui");
     assert.equal(ui.status, 200);
     assert.equal(ui.headers["x-frame-options"], "DENY");
     assert.equal(ui.headers["referrer-policy"], "no-referrer");
     assert.match(ui.headers["content-security-policy"], /frame-ancestors 'none'/);
 
-    // 锁定：缺密钥不计数（1），再 10 次错密钥（此时 >10 判据未达 → 正确密钥仍可用），
-    // 第 11 次错密钥后锁定，公网正确密钥 429，本机仍 200。
     const noKey = await pubGetJson(port, "/api/status");
     assert.equal(noKey.status, 401);
     for (let i = 0; i < 10; i++) {
@@ -1825,7 +1147,7 @@ test("Astra Gemini public console: opt-in Host/Origin gating + admin lockout", a
     const localOk = await raw(port, "/api/status", "GET", { "x-astra-admin": token });
     assert.equal(localOk.status, 200);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -1854,10 +1176,8 @@ test("docker settings-init: env seeds nodeId/upstream on first boot only, LAN fl
     assert.equal(s1.upstream.token, "up-tok");
     assert.equal(s1.advertiseLan, false);
     assert.equal(s1.p2p.upnp, false);
-    // ASTRA_PUBLIC_URL 不再写入 settings（服务端直接回退 env）
     assert.equal(s1.publicUrl, "");
 
-    // 二次启动：控制台修改过的设置不被 env 覆盖，容器约束仍强制
     const s2in = { ...s1, nodeId: "console-renamed", publicUrl: "https://console.example.com" };
     fs.writeFileSync(path.join(d, "settings.json"), JSON.stringify(s2in), "utf8");
     const r2 = runInit(d, {
@@ -1891,7 +1211,7 @@ test("Astra Gemini keepalive: parent sweeps dead children, child reconnects on s
     joinToken: "j",
     heartbeatIntervalMs: 200
   });
-  await new Promise((r) => parent.listen(0, "127.0.0.1", r));
+  await listenOn(parent);
   const parentPort = parent.address().port;
 
   const silentSockets = [];
@@ -1907,7 +1227,7 @@ test("Astra Gemini keepalive: parent sweeps dead children, child reconnects on s
     w.on("close", () => {});
     w.on("error", () => {});
   });
-  await new Promise((r) => silent.listen(0, "127.0.0.1", r));
+  await listenOn(silent);
   const silentPort = silent.address().port;
 
   const leaf = createBridgeServer({
@@ -1919,37 +1239,37 @@ test("Astra Gemini keepalive: parent sweeps dead children, child reconnects on s
     heartbeatIntervalMs: 200,
     upstream: { enabled: true, url: `ws://127.0.0.1:${silentPort}/ws/tree`, token: "x" }
   });
-  await new Promise((r) => leaf.listen(0, "127.0.0.1", r));
+  await listenOn(leaf);
 
   try {
     const ghost = await connectWebSocket(`ws://127.0.0.1:${parentPort}/ws/tree`, {
       headers: { Authorization: "Bearer j" }
     });
     ghost.sendJson({ type: "node/register", nodeId: "ghost", nodeSecret: "a".repeat(64), protocolVersion: PROTOCOL_VERSION, projects: [] });
-    const ghostOnline = () =>
-      (parent.tree.getTreeStatus().children || []).some((c) => c.nodeId === "ghost" && c.online);
+    const ghostOnline = () => (parent.tree.getTreeStatus().children || []).some((c) => c.nodeId === "ghost" && c.online);
     assert.equal(await waitUntil(ghostOnline), true);
 
     const ghostClosed = new Promise((resolve) => ghost.on("close", (code) => resolve(code)));
     assert.equal(await Promise.race([ghostClosed, new Promise((r) => setTimeout(() => r(0), 3000))]), 1006);
-    const ghostGone = () =>
-      (parent.tree.getTreeStatus().children || []).some((c) => c.nodeId === "ghost" && !c.online);
+    const ghostGone = () => (parent.tree.getTreeStatus().children || []).some((c) => c.nodeId === "ghost" && !c.online);
     assert.equal(await waitUntil(ghostGone), true);
 
     assert.equal(await waitUntil(() => silentSockets.length >= 2, 8000), true);
   } finally {
-    leaf.close();
+    await closeServer(leaf);
+    for (const w of silentSockets) w.terminate?.();
     silent.closeAllConnections?.();
-    silent.close();
-    parent.close();
+    await closeServer(silent);
+    await closeServer(parent);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-test("Astra Gemini relay timeout: relayed exec_verify uses tool timeout + hop grace", async () => {
+test("Astra Gemini relay timeout: relayed run_code uses timeout_ms + hop grace", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-relayto-"));
   const leafRepo = path.join(tmpBase, "leaf-repo");
-  initTempGitRepo(leafRepo);
+  initTempProjectDir(leafRepo);
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
 
   const rootDir = makeTempBridgeRoot(tmpBase, "root");
   const branchDir = makeTempBridgeRoot(tmpBase, "branch");
@@ -1959,43 +1279,46 @@ test("Astra Gemini relay timeout: relayed exec_verify uses tool timeout + hop gr
   fs.writeFileSync(path.join(branchDir, "projects.json"), "{}", "utf8");
   fs.writeFileSync(
     path.join(leafDir, "projects.json"),
-    JSON.stringify({ "leaf-app": { root: leafRepo, mode: "direct", sdks: ["git"] } }, null, 2),
+    JSON.stringify({ "leaf-app": { root: leafRepo, mode: "direct" } }, null, 2),
     "utf8"
   );
 
   const rootServer = createBridgeServer({
     bridgeRoot: rootDir,
     nodeId: "root",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "r-tok",
     joinToken: "r-join",
     relayBaseTimeoutMs: 500,
     directEnabled: false
   });
-  await new Promise((r) => rootServer.listen(0, "127.0.0.1", r));
+  await listenOn(rootServer);
   const rootPort = rootServer.address().port;
   const rootUrl = `http://127.0.0.1:${rootPort}`;
 
   const branchServer = createBridgeServer({
     bridgeRoot: branchDir,
     nodeId: "branch",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "b-tok",
     joinToken: "b-join",
     upstream: { enabled: true, url: `ws://127.0.0.1:${rootPort}/ws/tree`, token: "r-join" }
   });
-  await new Promise((r) => branchServer.listen(0, "127.0.0.1", r));
+  await listenOn(branchServer);
   const branchPort = branchServer.address().port;
 
   const leafServer = createBridgeServer({
     bridgeRoot: leafDir,
     nodeId: "leaf",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "l-tok",
     joinToken: "l-join",
     upstream: { enabled: true, url: `ws://127.0.0.1:${branchPort}/ws/tree`, token: "b-join" }
   });
-  await new Promise((r) => leafServer.listen(0, "127.0.0.1", r));
+  await listenOn(leafServer);
 
   try {
     const propagated = await waitUntil(async () => {
@@ -2004,24 +1327,25 @@ test("Astra Gemini relay timeout: relayed exec_verify uses tool timeout + hop gr
     });
     assert.equal(propagated, true);
 
-    const res = (await rpc(rootUrl, "r-tok", "tools/call", {
-      name: "exec_verify",
-      arguments: {
-        project: "branch/leaf/leaf-app",
-        timeoutMs: 5000,
-        script: `await new Promise((r) => setTimeout(r, 1500)); return "ok-slept";`
-      }
-    })).body.result.structuredContent;
+    const res = (
+      await rpc(rootUrl, "r-tok", "tools/call", {
+        name: "run_code",
+        arguments: {
+          project: "branch/leaf/leaf-app",
+          timeout_ms: 5000,
+          code: 'await delay(1500); return "ok-slept";'
+        }
+      })
+    ).body.result.structuredContent;
     assert.equal(res.ok, true, res.error);
     assert.equal(res.result, "ok-slept");
     assert.ok(rootServer.tree.getTreeStatus().directStats.relayCalls >= 1);
   } finally {
-    leafServer.close();
-    branchServer.close();
-    rootServer.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    await Promise.all([leafServer, branchServer, rootServer].map(closeServer));
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
 test("Astra Gemini protocol handshake: version mismatch closed 1008, no auto-reconnect", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-proto-"));
   const parentDir = makeTempBridgeRoot(tmpBase, "parent");
@@ -2030,24 +1354,29 @@ test("Astra Gemini protocol handshake: version mismatch closed 1008, no auto-rec
   fs.writeFileSync(path.join(childDir, "projects.json"), "{}", "utf8");
 
   const parent = createBridgeServer({
-    bridgeRoot: parentDir, nodeId: "root", authMode: "bearer", authToken: "pt", joinToken: "pj"
+    bridgeRoot: parentDir,
+    nodeId: "root",
+    authMode: "bearer",
+    authToken: "pt",
+    joinToken: "pj"
   });
-  await new Promise((r) => parent.listen(0, "127.0.0.1", r));
+  await listenOn(parent);
   const parentPort = parent.address().port;
   const parentUrl = `http://127.0.0.1:${parentPort}`;
 
   const child = createBridgeServer({
-    bridgeRoot: childDir, nodeId: "v99", authMode: "bearer", authToken: "ct", joinToken: "cj",
+    bridgeRoot: childDir,
+    nodeId: "v99",
+    authMode: "bearer",
+    authToken: "ct",
+    joinToken: "cj",
     protocolVersion: 99,
     upstream: { enabled: true, url: `ws://127.0.0.1:${parentPort}/ws/tree`, token: "pj" }
   });
-  await new Promise((r) => child.listen(0, "127.0.0.1", r));
+  await listenOn(child);
 
   try {
-    assert.equal(
-      await waitUntil(() => /mismatch/i.test(child.tree.getTreeStatus().upstream.lastError || ""), 5000),
-      true
-    );
+    assert.equal(await waitUntil(() => /mismatch/i.test(child.tree.getTreeStatus().upstream.lastError || ""), 5000), true);
     const up = child.tree.getTreeStatus().upstream;
     assert.equal(up.connected, false);
     assert.match(up.lastError, /protocol version mismatch: parent=1 child=99/);
@@ -2061,8 +1390,7 @@ test("Astra Gemini protocol handshake: version mismatch closed 1008, no auto-rec
     assert.ok(!(st.tree.children || []).some((c) => c.nodeId === "v99"));
     assert.equal(child.tree.getTreeStatus().upstream.connected, false);
   } finally {
-    child.close();
-    parent.close();
+    await Promise.all([child, parent].map(closeServer));
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -2070,21 +1398,28 @@ test("Astra Gemini protocol handshake: version mismatch closed 1008, no auto-rec
 test("Astra Gemini revert: any .. ref rejected and grant API gone", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-badref-"));
   const demoRepo = path.join(tmpBase, "demo-repo");
-  initTempGitRepo(demoRepo);
+  initTempProjectDir(demoRepo);
   const bridgeDir = makeTempBridgeRoot(tmpBase, "bridge");
-  fs.writeFileSync(path.join(bridgeDir, "projects.json"), JSON.stringify({ demo: { root: demoRepo, mode: "direct", sdks: ["git"] } }), "utf8");
+  fs.writeFileSync(path.join(bridgeDir, "projects.json"), JSON.stringify({ demo: { root: demoRepo, mode: "direct" } }), "utf8");
 
   const server = createBridgeServer({
-    bridgeRoot: bridgeDir, nodeId: "solo", authMode: "bearer", authToken: "t", joinToken: "j"
+    bridgeRoot: bridgeDir,
+    nodeId: "solo",
+    authMode: "bearer",
+    authToken: "t",
+    joinToken: "j"
   });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  await listenOn(server);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   try {
     for (const ref of ["../x", "a/../b", "..", "../../x/y"]) {
-      const res = (await rpc(baseUrl, "t", "tools/call", {
-        name: "pull_snapshot", arguments: { project: ref }
-      })).body;
+      const res = (
+        await rpc(baseUrl, "t", "tools/call", {
+          name: "run_code",
+          arguments: { project: ref, code: "return 1;" }
+        })
+      ).body;
       assert.equal(res.result.isError, true, ref);
       assert.match(res.result.content[0].text, /非法的项目路径/);
     }
@@ -2095,7 +1430,7 @@ test("Astra Gemini revert: any .. ref rejected and grant API gone", async () => 
     });
     assert.equal(grant.status, 404);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -2113,16 +1448,26 @@ test("Astra Gemini nodes.json migration: legacy string bindings upgraded on regi
   fs.writeFileSync(path.join(rootDir, "nodes.json"), JSON.stringify({ migkid: secretHash }), "utf8");
 
   const root = createBridgeServer({
-    bridgeRoot: rootDir, nodeId: "root", authMode: "bearer", authToken: "rt", joinToken: "rj", heartbeatIntervalMs: 200
+    bridgeRoot: rootDir,
+    nodeId: "root",
+    authMode: "bearer",
+    authToken: "rt",
+    joinToken: "rj",
+    heartbeatIntervalMs: 200
   });
-  await new Promise((r) => root.listen(0, "127.0.0.1", r));
+  await listenOn(root);
   const rootPort = root.address().port;
 
   const child = createBridgeServer({
-    bridgeRoot: childDir, nodeId: "migkid", authMode: "bearer", authToken: "ct", joinToken: "cj", heartbeatIntervalMs: 200,
+    bridgeRoot: childDir,
+    nodeId: "migkid",
+    authMode: "bearer",
+    authToken: "ct",
+    joinToken: "cj",
+    heartbeatIntervalMs: 200,
     upstream: { enabled: true, url: `ws://127.0.0.1:${rootPort}/ws/tree`, token: "rj" }
   });
-  await new Promise((r) => child.listen(0, "127.0.0.1", r));
+  await listenOn(child);
 
   try {
     const online = () => (root.tree.getTreeStatus().children || []).some((c) => c.nodeId === "migkid" && c.online);
@@ -2130,8 +1475,7 @@ test("Astra Gemini nodes.json migration: legacy string bindings upgraded on regi
     const bindings = JSON.parse(fs.readFileSync(path.join(rootDir, "nodes.json"), "utf8"));
     assert.deepEqual(bindings.migkid, { secretHash });
   } finally {
-    child.close();
-    root.close();
+    await Promise.all([child, root].map(closeServer));
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -2139,199 +1483,170 @@ test("Astra Gemini nodes.json migration: legacy string bindings upgraded on regi
 async function projectFixture(t, entries) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-projects-"));
   const bridgeRoot = makeTempBridgeRoot(tmp, "bridge");
+  const fakeDoro = createFakeDoroBin(path.join(tmp, "bin"), { dialect: "cap" });
   const file = path.join(bridgeRoot, "projects.json");
   const root = path.join(tmp, "repo");
-  initTempGitRepo(root);
+  initTempProjectDir(root);
   const initial = Object.fromEntries(Object.entries(entries).map(([id, entry]) => [id, { root, ...entry }]));
   fs.writeFileSync(file, JSON.stringify(initial));
   let server, url;
   async function restart() {
-    if (server) await new Promise(resolve => server.close(resolve));
-    server = createBridgeServer({ bridgeRoot, projectsConfigPath: file, authMode: "none" });
+    if (server) await closeServer(server);
+    server = createBridgeServer({ bridgeRoot, projectsConfigPath: file, doroBin: fakeDoro, authMode: "none" });
     await listenOn(server);
-    url = 'http://127.0.0.1:' + server.address().port;
+    url = "http://127.0.0.1:" + server.address().port;
   }
   t.after(async () => {
-    if (server) await new Promise(resolve => server.close(resolve));
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (server) await closeServer(server);
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
   });
   await restart();
   return {
-    file, root, initial, restart,
-    get tree() { return server.tree; },
-    status: () => fetch(url + "/api/status").then(res => res.json()),
+    file,
+    root,
+    initial,
+    restart,
+    get tree() {
+      return server.tree;
+    },
+    status: () => fetch(url + "/api/status").then((res) => res.json()),
     read: () => JSON.parse(fs.readFileSync(file, "utf8")),
-    save: body => fetch(url + "/api/projects", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-    }),
+    save: (body) =>
+      fetch(url + "/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }),
     call: async (name, args) => (await rpc(url, "", "tools/call", { name, arguments: args })).body.result
   };
 }
 
-test("legacy projects require review until permissions are explicit", async t => {
+test("legacy projects require review until mode is explicit and tolerate legacy sdks fields", async (t) => {
   const f = await projectFixture(t, {
-    missing: {}, partial: { mode: "direct" }, wildcard: { sdks: "*" },
-    granted: { mode: "direct", sdks: ["npm"], allowedScripts: ["test"] },
-    empty: { mode: "direct", sdks: [] }
+    missing: {},
+    legacyWildcard: { sdks: "*" },
+    granted: { mode: "direct", sdks: ["npm"], allowedScripts: ["test"] }
   });
-  await f.save({ project: "missing", intent: "update", description: "edited" });
-  await f.restart();
-  const { projects } = await f.status();
-  for (const project of ["missing", "partial", "wildcard"]) {
-    const row = projects.find(p => p.project === project);
+  const { projects: initialProjects } = await f.status();
+  for (const project of ["missing", "legacyWildcard"]) {
+    const row = initialProjects.find((p) => p.project === project);
     assert.equal(row.mode, "readonly");
     assert.equal(row.needsPermissionReview, true);
-    assert.deepEqual(row.sdks, ["fs_read"]);
-    assert.equal((await f.call("exec_verify", { project, script: "return 1" })).isError, true);
+    assert.equal((await f.call("run_code", { project, code: "return 1;" })).isError, true);
   }
-  assert.deepEqual(f.read().granted, f.initial.granted);
-  const script = 'return await sdk.npm.run("test")';
-  const run = await f.call("exec_verify", { project: "granted", script });
-  assert.equal(run.structuredContent.result.ok, true);
-  assert.match(run.structuredContent.result.tail, /ALL_TESTS_OK/);
-  assert.equal((await f.call("exec_verify", { project: "empty", script: "return 1" })).isError, true);
-  assert.equal((await f.save({ project: "wildcard", intent: "update", mode: "readonly", sdks: ["fs_read"] })).status, 200);
+  const runGranted = await f.call("run_code", { project: "granted", code: 'return "ok";' });
+  assert.equal(runGranted.isError, false);
+  assert.equal(runGranted.structuredContent.result, "ok");
+
+  assert.equal((await f.save({ project: "legacyWildcard", intent: "update", mode: "readonly" })).status, 200);
   await f.restart();
-  assert.ok(!(await f.status()).projects.find(p => p.project === "wildcard").needsPermissionReview);
+  const after = (await f.status()).projects.find((p) => p.project === "legacyWildcard");
+  assert.equal(after.mode, "readonly");
+  assert.equal(after.needsPermissionReview, undefined);
+  assert.equal(Object.hasOwn(f.read().legacyWildcard, "sdks"), false);
 });
 
 for (const forwarded of [false, true]) {
-  test("project grants apply on the next request via " + (forwarded ? "tree" : "local MCP"), async t => {
+  test("project mode grants apply on the next request via " + (forwarded ? "tree" : "local MCP"), async (t) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "astra-grants-"));
     const root = path.join(tmp, "repo");
-    initTempGitRepo(root);
-    const file = path.join(root, "app.js");
+    initTempProjectDir(root);
+    const fakeDoro = createFakeDoroBin(path.join(tmp, "bin"), { dialect: "cap" });
     const marker = path.join(root, "runs");
-    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node test.cjs", build: "node test.cjs" } }));
-    fs.writeFileSync(path.join(root, "test.cjs"), 'require("node:fs").appendFileSync("runs", "x")');
     const servers = [];
     t.after(async () => {
-      for (const server of servers.reverse()) await new Promise(resolve => server.close(resolve));
-      fs.rmSync(tmp, { recursive: true, force: true });
+      for (const server of servers.reverse()) await closeServer(server);
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
     });
     async function start(nodeId, upstream) {
       const bridgeRoot = makeTempBridgeRoot(tmp, nodeId);
       fs.writeFileSync(path.join(bridgeRoot, "projects.json"), "{}");
-      const server = createBridgeServer({ bridgeRoot, nodeId, authMode: "bearer", authToken: "client", joinToken: "join", upstream });
+      const server = createBridgeServer({
+        bridgeRoot,
+        nodeId,
+        doroBin: fakeDoro,
+        authMode: "bearer",
+        authToken: "client",
+        joinToken: "join",
+        upstream
+      });
       await listenOn(server);
       servers.push(server);
       return "http://127.0.0.1:" + server.address().port;
     }
-    const parent = forwarded && await start("parent");
-    const target = await start("leaf", parent ? { enabled: true, url: parent.replace("http:", "ws:") + "/ws/tree", token: "join" } : undefined);
+    const parent = forwarded && (await start("parent"));
+    const target = await start(
+      "leaf",
+      parent ? { enabled: true, url: parent.replace("http:", "ws:") + "/ws/tree", token: "join" } : undefined
+    );
     const project = forwarded ? "leaf/demo" : "demo";
-    const call = async (name, args = {}) => (await rpc(parent || target, "client", "tools/call", {
-      name, arguments: { project, ...args }
-    })).body.result;
+    const call = async (name, args = {}) =>
+      (await rpc(parent || target, "client", "tools/call", { name, arguments: { project, ...args } })).body.result;
     async function save(fields, intent = "update") {
       const res = await fetch(target + "/api/projects", {
-        method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
         body: JSON.stringify({ intent, project: "demo", ...fields })
       });
       assert.equal(res.status, 200);
     }
     await save({ root }, "create");
-    if (parent) assert.ok(await waitUntil(async () => {
-      const list = await rpc(parent, "client", "tools/call", { name: "list_projects", arguments: {} });
-      return JSON.parse(list.body.result.content[0].text).some(p => p.project === project && p.online);
-    }));
-    const patch = (a, b) => call("apply_patch", { patch: `--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-export const answer = ${a};\n+export const answer = ${b};\n` });
-    const run = script => call("exec_verify", { script });
-    const testScript = 'return await sdk.npm.run("test")';
-    const names = async () => (await call("list_sdks")).structuredContent.sdks.map(s => s.name);
-    async function checkReadonly(value) {
-      assert.equal((await patch(value, value + 1)).isError, true);
-      assert.equal((await run("return 1")).isError, true);
-      assert.equal((await run(testScript)).isError, true);
-      assert.equal(fs.readFileSync(file, "utf8"), "export const answer = " + value + ";\n");
-      assert.ok((await call("pull_snapshot")).structuredContent.files.some(f => f.path === "app.js"));
+    if (parent) {
+      assert.ok(
+        await waitUntil(async () => {
+          const list = await rpc(parent, "client", "tools/call", { name: "list_projects", arguments: {} });
+          return JSON.parse(list.body.result.content[0].text).some((p) => p.project === project && p.online);
+        })
+      );
     }
-    assert.deepEqual(await names(), ["fs_read"]);
-    await checkReadonly(41);
-    assert.ok(!fs.existsSync(marker));
-    await save({ mode: "direct", sdks: ["npm", "fs_read"], allowedScripts: ["test"] });
-    const applied = (await patch(41, 42)).structuredContent;
-    assert.equal(applied.ok, true);
-    const restore = () => fetch(target + "/api/backups/rollback", {
-      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
-      body: JSON.stringify({ project: "demo", backupId: applied.backupId })
-    });
-    assert.equal((await run(testScript)).structuredContent.result.ok, true);
-    assert.equal((await run('return await sdk.npm.run("build")')).structuredContent.result.ok, false);
-    await save({ mode: "readonly" });
-    await checkReadonly(42);
-    assert.equal((await restore()).status, 400);
-    assert.equal(fs.readFileSync(file, "utf8"), "export const answer = 42;\n");
-    assert.equal(fs.readFileSync(marker, "utf8"), "x");
+
+    const runMarker = () => call("run_code", { code: 'fs.appendFileSync(path.join(cwd, "runs"), "x"); return "ran";' });
+
+    // Default newly created project is readonly
+    assert.equal((await runMarker()).isError, true);
+    assert.equal(fs.existsSync(marker), false);
+
+    // Promote to direct -> run_code executes immediately
     await save({ mode: "direct" });
-    assert.equal((await (await restore()).json()).ok, true);
-    assert.equal(fs.readFileSync(file, "utf8"), "export const answer = 41;\n");
-    assert.deepEqual(await names(), ["fs_read"]);
-    await save({ sdks: [] });
+    const ok = await runMarker();
+    assert.equal(ok.isError, false);
+    assert.equal(fs.readFileSync(marker, "utf8"), "x");
+
+    // Demote back to readonly -> run_code blocked and worker reset
+    await save({ mode: "readonly" });
+    assert.equal((await runMarker()).isError, true);
+    assert.equal(fs.readFileSync(marker, "utf8"), "x");
+
+    // Stale expectedPermissions rejected
     const stale = await fetch(target + "/api/projects", {
-      method: "POST", headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
-      body: JSON.stringify({ intent: "update", project: "demo", mode: "readonly", sdks: ["fs_read"],
-        expectedPermissions: { mode: "direct", sdks: ["fs_read"] } })
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Astra-Admin": "client" },
+      body: JSON.stringify({
+        intent: "update",
+        project: "demo",
+        mode: "direct",
+        expectedPermissions: { mode: "direct" }
+      })
     });
     assert.equal(stale.status, 400);
-    assert.equal((await run("return 1")).isError, true);
-    assert.deepEqual(await names(), []);
   });
 }
 
-test("project save preserves restrictions on description edit", async t => {
-  const f = await projectFixture(t, { demo: { mode: "readonly", deny: ["sample.py"], allowedScripts: ["lint"], sdks: ["git"] } });
-  const { root, mode, sdks } = f.initial.demo;
-  const res = await f.save({ project: "demo", root, mode, sdks, description: "edited" });
+test("project save preserves deny restrictions on description edit and clears deny on null", async (t) => {
+  const f = await projectFixture(t, { demo: { mode: "readonly", deny: ["sample.py"] } });
+  const res = await f.save({ project: "demo", description: "edited" });
   assert.equal(res.status, 200);
   await f.restart();
-  assert.deepEqual(f.read().demo, { ...f.initial.demo, description: "edited" });
-  const args = { project: "demo" };
-  const files = (await f.call("pull_snapshot", args)).structuredContent.files.map(file => file.path);
-  assert.ok(files.includes("app.js"));
-  assert.ok(!files.includes("sample.py"));
-  assert.deepEqual((await f.call("list_sdks", args)).structuredContent.sdks, []);
-  const project = getProject(f.file, "demo");
-  for (const createSdk of [createNpmSdk, createPnpmSdk]) {
-    assert.deepEqual(createSdk({ project }).listScripts().allowed, ["lint"]);
-  }
+  assert.deepEqual(f.read().demo, { root: f.root, mode: "readonly", deny: ["sample.py"], description: "edited" });
+  assert.deepEqual(getProject(f.file, "demo").deny, ["sample.py"]);
+
+  assert.equal((await f.save({ project: "demo", deny: null })).status, 200);
+  assert.equal(Object.hasOwn(f.read().demo, "deny"), false);
+  assert.deepEqual(getProject(f.file, "demo").deny, []);
 });
 
-test("project save patches successive aliases without materializing legacy defaults", async t => {
-  const f = await projectFixture(t, { old: { extension: 42 }, all: { sdks: "*" }, untouched: { sdks: [] } });
-  for (const project of ["old", "all"]) {
-    assert.equal((await f.save({ project, description: project })).status, 200);
-  }
-  assert.deepEqual(f.read(), {
-    old: { ...f.initial.old, description: "old" },
-    all: { ...f.initial.all, description: "all" },
-    untouched: f.initial.untouched
-  });
-});
-
-test("project save distinguishes empty grants from restoring script defaults", async t => {
-  const f = await projectFixture(t, {});
-  const project = "new";
-  assert.equal((await f.save({ project, root: f.root, mode: "direct", sdks: "*", deny: ["sample.py"], allowedScripts: ["test"] })).status, 200);
-  assert.equal(f.read().new.sdks, "*");
-  assert.equal((await f.save({ project, sdks: [], deny: [], allowedScripts: [] })).status, 200);
-  await f.restart();
-  assert.deepEqual((await f.call("list_sdks", { project })).structuredContent.sdks, []);
-  const files = (await f.call("pull_snapshot", { project })).structuredContent.files;
-  assert.ok(files.some(file => file.path === "sample.py"));
-  assert.ok(!files.some(file => file.path === ".env"));
-  for (const createSdk of [createNpmSdk, createPnpmSdk]) {
-    const sdk = createSdk({ project: getProject(f.file, project) });
-    assert.deepEqual(sdk.listScripts().available, {});
-    assert.equal(sdk.run("test").ok, false);
-  }
-  assert.equal((await f.save({ project, allowedScripts: null })).status, 200);
-  assert.ok(createNpmSdk({ project: getProject(f.file, project) }).listScripts().available.test);
-  assert.deepEqual(f.read().new.sdks, []);
-});
-
-test("project save rejects stale create and update intents before publishing", async t => {
-  const f = await projectFixture(t, { demo: { mode: "readonly", sdks: [], deny: ["sample.py"] } });
+test("project save rejects stale create and update intents before publishing", async (t) => {
+  const f = await projectFixture(t, { demo: { mode: "readonly", deny: ["sample.py"] } });
   const publish = t.mock.method(f.tree, "pushRegistrationToUpstream", () => {});
   const edit = { project: "demo", root: path.dirname(f.root), intent: "update" };
   fs.writeFileSync(f.file, "{}");
@@ -2349,8 +1664,8 @@ test("project save rejects stale create and update intents before publishing", a
   assert.deepEqual(f.read().demo, { ...saved.demo, root: edit.root });
 });
 
-test("project save follows a managed configuration symlink", async t => {
-  const f = await projectFixture(t, { demo: { sdks: [], deny: ["sample.py"] } });
+test("project save follows a managed configuration symlink", async (t) => {
+  const f = await projectFixture(t, { demo: { mode: "readonly", deny: ["sample.py"] } });
   const target = path.join(f.root, "managed.json");
   fs.renameSync(f.file, target);
   try {
@@ -2364,14 +1679,20 @@ test("project save follows a managed configuration symlink", async t => {
   assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")).demo, { ...f.initial.demo, description: "edited" });
 });
 
-test("project save rejects invalid input and failed replacements without publishing", async t => {
-  const f = await projectFixture(t, { demo: { sdks: [], description: "before" } });
+test("project save rejects invalid input and failed replacements without publishing", async (t) => {
+  const f = await projectFixture(t, { demo: { mode: "readonly", description: "before" } });
   const before = fs.readFileSync(f.file);
   const publish = t.mock.method(f.tree, "pushRegistrationToUpstream", () => {});
   for (const patch of [
-    { project: ["demo"] }, { project: "missing" }, { root: " " }, { root: false }, { mode: null },
-    { description: 0 }, { deny: [1] }, { deny: null }, { sdks: {} }, { sdks: null }, { sdks: [false] },
-    { allowedScripts: "*" }, { allowedScripts: [""] }
+    { project: ["demo"] },
+    { project: "missing" },
+    { root: " " },
+    { root: false },
+    { mode: null },
+    { mode: "invalid" },
+    { description: 0 },
+    { deny: [1] },
+    { deny: [""] }
   ]) {
     assert.equal((await f.save({ project: "demo", ...patch })).status, 400, JSON.stringify(patch));
   }
@@ -2387,16 +1708,12 @@ test("project save rejects invalid input and failed replacements without publish
   assert.equal(res.ok, false);
   assert.deepEqual(fs.readFileSync(f.file), before);
   assert.deepEqual(fs.readdirSync(dir), names);
-  assert.equal((await f.status()).projects.find(p => p.project === "demo").description, "before");
+  assert.equal((await f.status()).projects.find((p) => p.project === "demo").description, "before");
   assert.equal(publish.mock.callCount(), 0);
   assert.equal((await f.save({ project: "demo", description: "retry" })).status, 200);
   assert.equal(publish.mock.callCount(), 1);
   assert.equal(f.read().demo.description, "retry");
 });
-
-function listenOn(server) {
-  return new Promise((r) => server.listen(0, "127.0.0.1", r));
-}
 
 async function rpcRemote(baseUrl, target, token, method, params = {}) {
   const res = await fetch(`${baseUrl}/remote/${encodeURIComponent(target)}/mcp`, {
@@ -2413,18 +1730,18 @@ async function remoteStatus(node) {
   return fetch(`${baseUrl}/api/remote`, { headers }).then((r) => r.json());
 }
 
-async function startRemoteNode(tmpBase, name, {
-  rvUrl, rvToken, authToken, joinToken, candidates, windowMs = 800, demoRoot = null,
-  authMode = "bearer", channelIdleMs, channelPingMs, idleSweepMs
-}) {
+async function startRemoteNode(
+  tmpBase,
+  name,
+  { rvUrl, rvToken, authToken, joinToken, candidates, windowMs = 800, demoRoot = null, doroBin = "", authMode = "bearer", channelIdleMs, channelPingMs, idleSweepMs }
+) {
   const dir = makeTempBridgeRoot(tmpBase, name);
-  const projects = demoRoot
-    ? { demo: { root: demoRoot, mode: "direct", sdks: ["git", "fs_read"] } }
-    : {};
+  const projects = demoRoot ? { demo: { root: demoRoot, mode: "direct" } } : {};
   fs.writeFileSync(path.join(dir, "projects.json"), JSON.stringify(projects, null, 2), "utf8");
   const server = createBridgeServer({
     bridgeRoot: dir,
     nodeId: name,
+    doroBin,
     authMode,
     authToken,
     joinToken,
@@ -2520,7 +1837,7 @@ test("remote identity: ag1- address, self-signed X509 verify, mutual TLS 1.3 cha
     await assert.rejects(serverChannels[serverChannels.length - 1], /未提供证书/);
     tlsSock.destroy();
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -2584,20 +1901,32 @@ test("remote rendezvous: token gate, hello signature, welcome address", async ()
 
 test("remote direct: A proxies /remote/<addr>/mcp to B over P2P mutual TLS", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-direct-"));
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
   const rv = createRendezvousServer({ token: "rvt" });
   await listenOn(rv.server);
   const rvUrl = `ws://127.0.0.1:${rv.server.address().port}`;
   const rvHttp = `http://127.0.0.1:${rv.server.address().port}`;
 
   const bRepo = path.join(tmpBase, "b-repo");
-  initTempGitRepo(bRepo);
+  initTempProjectDir(bRepo);
   let aCands = [];
   let bCands = [];
   const A = await startRemoteNode(tmpBase, "nodeA", {
-    rvUrl, rvToken: "rvt", authToken: "tA", joinToken: "jA", candidates: () => aCands
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tA",
+    joinToken: "jA",
+    doroBin: fakeDoro,
+    candidates: () => aCands
   });
   const B = await startRemoteNode(tmpBase, "nodeB", {
-    rvUrl, rvToken: "rvt", authToken: "tB", joinToken: "jB", candidates: () => bCands, demoRoot: bRepo
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tB",
+    joinToken: "jB",
+    doroBin: fakeDoro,
+    candidates: () => bCands,
+    demoRoot: bRepo
   });
 
   try {
@@ -2610,15 +1939,15 @@ test("remote direct: A proxies /remote/<addr>/mcp to B over P2P mutual TLS", asy
     const list = await rpcRemote(A.baseUrl, statB.address, "tB", "tools/list");
     assert.equal(list.status, 200);
     const names = (list.body.result.tools || []).map((t) => t.name);
-    assert.ok(names.includes("pull_snapshot"));
+    assert.deepEqual(names, ["list_projects", "run_code"]);
 
-    const snap = await rpcRemote(A.baseUrl, statB.address, "tB", "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "demo" }
+    const run = await rpcRemote(A.baseUrl, statB.address, "tB", "tools/call", {
+      name: "run_code",
+      arguments: { project: "demo", code: 'return fs.readFileSync(path.join(cwd, "app.js"), "utf8");' }
     });
-    assert.equal(snap.status, 200);
-    assert.notEqual(snap.body.result.isError, true);
-    assert.match(JSON.stringify(snap.body.result), /app\.js/);
+    assert.equal(run.status, 200);
+    assert.notEqual(run.body.result.isError, true);
+    assert.match(JSON.stringify(run.body.result), /answer = 41/);
 
     const statA2 = await remoteStatus(A);
     assert.equal(statA2.channels.length >= 1, true);
@@ -2640,18 +1969,14 @@ test("remote direct: A proxies /remote/<addr>/mcp to B over P2P mutual TLS", asy
     const reverse = await rpcRemote(B.baseUrl, statA.address, "tA", "tools/list");
     assert.equal(reverse.status, 200);
     const statB2 = await remoteStatus(B);
-    assert.equal(
-      statB2.channels.filter((c) => c.direction === "out" && c.peer === statA.address).length,
-      1
-    );
+    assert.equal(statB2.channels.filter((c) => c.direction === "out" && c.peer === statA.address).length, 1);
 
     const bad = await rpcRemote(A.baseUrl, statB.address, "wrong-token", "tools/list");
     assert.equal(bad.status, 401);
   } finally {
-    A.server.close();
-    B.server.close();
+    await Promise.all([A.server, B.server].map(closeServer));
     rv.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
@@ -2664,13 +1989,24 @@ test("remote relay fallback: ciphertext-only bytes over rendezvous when direct f
   const rvHttp = `http://127.0.0.1:${rv.server.address().port}`;
 
   const bRepo = path.join(tmpBase, "b-repo");
-  initTempGitRepo(bRepo);
+  initTempProjectDir(bRepo);
   const dead = ["127.0.0.1:9"];
   const A = await startRemoteNode(tmpBase, "nodeA", {
-    rvUrl, rvToken: "rvt", authToken: "tA", joinToken: "jA", candidates: () => dead, windowMs: 600
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tA",
+    joinToken: "jA",
+    candidates: () => dead,
+    windowMs: 600
   });
   const B = await startRemoteNode(tmpBase, "nodeB", {
-    rvUrl, rvToken: "rvt", authToken: "relayTokB-7c9e2f41", joinToken: "jB", candidates: () => dead, windowMs: 600, demoRoot: bRepo
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "relayTokB-7c9e2f41",
+    joinToken: "jB",
+    candidates: () => dead,
+    windowMs: 600,
+    demoRoot: bRepo
   });
 
   try {
@@ -2694,8 +2030,7 @@ test("remote relay fallback: ciphertext-only bytes over rendezvous when direct f
     assert.equal(blob.includes("relayTokB-7c9e2f41"), false);
     assert.equal(blob.includes("tools/list"), false);
   } finally {
-    A.server.close();
-    B.server.close();
+    await Promise.all([A.server, B.server].map(closeServer));
     rv.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -2708,10 +2043,18 @@ test("remote aliases, unknown target 404, offline target 502", async () => {
   const rvUrl = `ws://127.0.0.1:${rv.server.address().port}`;
 
   const A = await startRemoteNode(tmpBase, "nodeA", {
-    rvUrl, rvToken: "rvt", authToken: "tA", joinToken: "jA", candidates: () => []
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tA",
+    joinToken: "jA",
+    candidates: () => []
   });
   const B = await startRemoteNode(tmpBase, "nodeB", {
-    rvUrl, rvToken: "rvt", authToken: "tB", joinToken: "jB", candidates: () => []
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tB",
+    joinToken: "jB",
+    candidates: () => []
   });
 
   try {
@@ -2736,8 +2079,7 @@ test("remote aliases, unknown target 404, offline target 502", async () => {
     assert.equal(offline.status, 502);
     assert.match(offline.body.error, /不在线/);
   } finally {
-    A.server.close();
-    B.server.close();
+    await Promise.all([A.server, B.server].map(closeServer));
     rv.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -2750,10 +2092,18 @@ test("remote remoteAllowFrom: B rejects A not on allowlist", async () => {
   const rvUrl = `ws://127.0.0.1:${rv.server.address().port}`;
 
   const A = await startRemoteNode(tmpBase, "nodeA", {
-    rvUrl, rvToken: "rvt", authToken: "tA", joinToken: "jA", candidates: () => []
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tA",
+    joinToken: "jA",
+    candidates: () => []
   });
   const B = await startRemoteNode(tmpBase, "nodeB", {
-    rvUrl, rvToken: "rvt", authToken: "tB", joinToken: "jB", candidates: () => []
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tB",
+    joinToken: "jB",
+    candidates: () => []
   });
 
   try {
@@ -2771,8 +2121,7 @@ test("remote remoteAllowFrom: B rejects A not on allowlist", async () => {
     assert.equal(res.status, 502);
     assert.match(res.body.error, /允许列表/);
   } finally {
-    A.server.close();
-    B.server.close();
+    await Promise.all([A.server, B.server].map(closeServer));
     rv.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -2781,7 +2130,11 @@ test("remote remoteAllowFrom: B rejects A not on allowlist", async () => {
 test("remote p2p preamble: garbage and unknown sid closed before TLS", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-pre-"));
   const B = await startRemoteNode(tmpBase, "nodeB", {
-    rvUrl: "", rvToken: "", authToken: "tB", joinToken: "jB", candidates: () => []
+    rvUrl: "",
+    rvToken: "",
+    authToken: "tB",
+    joinToken: "jB",
+    candidates: () => []
   });
   try {
     const statB = await remoteStatus(B);
@@ -2805,7 +2158,7 @@ test("remote p2p preamble: garbage and unknown sid closed before TLS", async () 
       assert.equal(closed, true, `socket not closed for ${JSON.stringify(payload)}`);
     }
   } finally {
-    B.server.close();
+    await closeServer(B.server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -2869,7 +2222,7 @@ test("upnp: fake IGD controlURL parsing, AddPortMapping fields, DeletePortMappin
     await mgr.stop();
     assert.equal(soapCalls.some((c) => c.action === "DeletePortMapping"), true);
   } finally {
-    igd.close();
+    await closeServer(igd);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -2880,10 +2233,18 @@ test("remote auth guard: authMode none node rejects remote channel requests with
   await listenOn(rv.server);
   const rvUrl = `ws://127.0.0.1:${rv.server.address().port}`;
   const A = await startRemoteNode(tmpBase, "nodeA", {
-    rvUrl, rvToken: "rvt", authToken: "tA", joinToken: "jA", candidates: () => []
+    rvUrl,
+    rvToken: "rvt",
+    authToken: "tA",
+    joinToken: "jA",
+    candidates: () => []
   });
   const B = await startRemoteNode(tmpBase, "nodeB", {
-    rvUrl, rvToken: "rvt", joinToken: "jB", candidates: () => [], authMode: "none"
+    rvUrl,
+    rvToken: "rvt",
+    joinToken: "jB",
+    candidates: () => [],
+    authMode: "none"
   });
   try {
     const statB = await remoteStatus(B);
@@ -2894,8 +2255,7 @@ test("remote auth guard: authMode none node rejects remote channel requests with
       assert.match(res.body.error, /未启用鉴权/);
     }
   } finally {
-    A.server.close();
-    B.server.close();
+    await Promise.all([A.server, B.server].map(closeServer));
     rv.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -2907,8 +2267,12 @@ test("remote idle: channel closes after channelIdleMs despite ping/pong traffic"
   await listenOn(rv.server);
   const rvUrl = `ws://127.0.0.1:${rv.server.address().port}`;
   const opts = {
-    rvUrl, rvToken: "rvt", candidates: () => [],
-    channelPingMs: 50, channelIdleMs: 400, idleSweepMs: 150
+    rvUrl,
+    rvToken: "rvt",
+    candidates: () => [],
+    channelPingMs: 50,
+    channelIdleMs: 400,
+    idleSweepMs: 150
   };
   const A = await startRemoteNode(tmpBase, "nodeA", { ...opts, authToken: "tA", joinToken: "jA" });
   const B = await startRemoteNode(tmpBase, "nodeB", { ...opts, authToken: "tB", joinToken: "jB" });
@@ -2921,8 +2285,7 @@ test("remote idle: channel closes after channelIdleMs despite ping/pong traffic"
     const closed = await waitUntil(async () => (await remoteStatus(A)).channels.length === 0, 5000);
     assert.equal(closed, true, "idle channel was not closed");
   } finally {
-    A.server.close();
-    B.server.close();
+    await Promise.all([A.server, B.server].map(closeServer));
     rv.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -3008,144 +2371,6 @@ test("rendezvous relay: duplicate role join and wrong key rejected with 403", as
   }
 });
 
-test("cargo SDK: whitelist rejection, package validation, missing manifest, real cargo check", (t) => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-cargo-"));
-  try {
-    const sdk = createCargoSdk({ bridgeRoot: tmpBase, project: { root: tmpBase, deny: [] } });
-    assert.equal(sdk.run("install").ok, false);
-    assert.equal(sdk.run("run").ok, false);
-    assert.equal(sdk.run("check").ok, false); // 无 Cargo.toml
-
-    fs.writeFileSync(
-      path.join(tmpBase, "Cargo.toml"),
-      '[package]\nname = "tiny"\nversion = "0.1.0"\nedition = "2021"\n',
-      "utf8"
-    );
-    fs.mkdirSync(path.join(tmpBase, "src"));
-    fs.writeFileSync(path.join(tmpBase, "src", "lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n", "utf8");
-
-    assert.equal(sdk.run("check", { package: "-x" }).ok, false);
-    assert.equal(sdk.run("check", { package: "a;b" }).ok, false);
-
-    const hasCargo = spawnSync("cargo", ["--version"], { encoding: "utf8" });
-    if (hasCargo.error || hasCargo.status !== 0) {
-      t.skip("cargo toolchain unavailable");
-      return;
-    }
-    const info = sdk.info();
-    assert.equal(info.ok, true);
-    assert.equal(info.hasManifest, true);
-    const res = sdk.run("check");
-    assert.equal(res.ok, true, res.error || res.tail);
-  } finally {
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
-test("go SDK: whitelist rejection, pkg/run validation, missing go.mod, real go vet", (t) => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-go-"));
-  try {
-    const sdk = createGoSdk({ bridgeRoot: tmpBase, project: { root: tmpBase, deny: [] } });
-    assert.equal(sdk.run("install").ok, false);
-    assert.equal(sdk.run("run").ok, false);
-    assert.equal(sdk.run("vet").ok, false); // 无 go.mod
-
-    fs.writeFileSync(path.join(tmpBase, "go.mod"), "module example.com/tiny\n\ngo 1.22\n", "utf8");
-    fs.writeFileSync(path.join(tmpBase, "main.go"), "package main\n\nfunc main() {}\n", "utf8");
-
-    assert.equal(sdk.run("vet", { pkg: "-x" }).ok, false);
-    assert.equal(sdk.run("vet", { pkg: "a;b" }).ok, false);
-    assert.equal(sdk.run("build", { run: "TestX" }).ok, false); // run 仅限 test
-    assert.equal(sdk.run("test", { run: "-x" }).ok, false);
-    assert.equal(sdk.run("test", { run: "a;b" }).ok, false);
-
-    const hasGo = spawnSync("go", ["version"], { encoding: "utf8" });
-    if (hasGo.error || hasGo.status !== 0) {
-      t.skip("go toolchain unavailable");
-      return;
-    }
-    const info = sdk.info();
-    assert.equal(info.ok, true);
-    assert.equal(info.module, "example.com/tiny");
-    const res = sdk.run("vet", { pkg: "./..." });
-    assert.equal(res.ok, true, res.error || res.tail);
-  } finally {
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
-test("npm SDK: manager auto-detect via packageManager field and lockfiles", () => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-pm-"));
-  try {
-    const pkg = { name: "demo", scripts: { test: "node -e 1" } };
-    const write = (obj) => fs.writeFileSync(path.join(tmpBase, "package.json"), JSON.stringify(obj), "utf8");
-    const make = () =>
-      createNpmSdk({ bridgeRoot: tmpBase, project: { root: tmpBase, deny: [], allowedScripts: ["test"] } });
-
-    write(pkg);
-    fs.writeFileSync(path.join(tmpBase, "yarn.lock"), "", "utf8");
-    assert.equal(make().listScripts().manager, "yarn");
-
-    write({ ...pkg, packageManager: "bun@1.1.0" });
-    assert.equal(make().listScripts().manager, "bun"); // packageManager 优先于 lockfile
-
-    fs.rmSync(path.join(tmpBase, "yarn.lock"));
-    assert.equal(make().listScripts().manager, "bun");
-
-    write(pkg);
-    assert.equal(make().listScripts().manager, "npm");
-  } finally {
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
-test("git SDK: diff hides denied files, show/blame enforce deny and validate args", () => {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-gitsdk-"));
-  try {
-    const repo = path.join(tmpBase, "repo");
-    fs.mkdirSync(repo, { recursive: true });
-    spawnSync("git", ["init"], { cwd: repo });
-    spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
-    spawnSync("git", ["config", "user.name", "Test User"], { cwd: repo });
-    fs.writeFileSync(path.join(repo, ".env"), "SECRET_KEY=topsecret\n", "utf8");
-    fs.writeFileSync(path.join(repo, "src.txt"), "line one\n", "utf8");
-    spawnSync("git", ["add", "."], { cwd: repo });
-    spawnSync("git", ["commit", "-m", "init"], { cwd: repo });
-    fs.writeFileSync(path.join(repo, ".env"), "SECRET_KEY=newsecret\n", "utf8");
-    fs.writeFileSync(path.join(repo, "src.txt"), "line one\nline two\n", "utf8");
-
-    const sdk = createGitSdk({ bridgeRoot: tmpBase, project: { root: repo, deny: [], mode: "direct" } });
-
-    const d = sdk.diff();
-    assert.equal(d.ok, true);
-    assert.ok(!d.diff.includes("newsecret"), "diff leaked denied .env content");
-    assert.ok(d.diff.includes("line two"));
-    assert.ok(d.hiddenCount >= 1);
-
-    const stat = sdk.diff({ statOnly: true });
-    assert.equal(stat.ok, true);
-    assert.ok(!stat.diff.includes(".env"), "stat diff leaked denied .env name");
-    assert.ok(stat.hiddenCount >= 1);
-
-    assert.equal(sdk.show("--output=x").ok, false);
-    assert.equal(sdk.show("HEAD", ".env").ok, false);
-    assert.equal(sdk.show("HEAD", "../outside").ok, false);
-    const sh = sdk.show("HEAD", "src.txt");
-    assert.equal(sh.ok, true);
-    assert.match(sh.content, /line one/);
-    const headStat = sdk.show("HEAD");
-    assert.equal(headStat.ok, true);
-    assert.match(headStat.stat, /src\.txt/);
-
-    const bl = sdk.blame("src.txt");
-    assert.equal(bl.ok, true);
-    assert.ok(Array.isArray(bl.lines) && bl.lines.length >= 1);
-    assert.equal(sdk.blame(".env").ok, false);
-  } finally {
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
 test("admin API key: /api/* requires X-Astra-Admin, /ui exempt, client-token fallback", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-adminkey-"));
   try {
@@ -3172,7 +2397,7 @@ test("admin API key: /api/* requires X-Astra-Admin, /ui exempt, client-token fal
       assert.equal(good.status, 200);
       assert.equal((await fetch(`${base}/ui`)).status, 200);
     } finally {
-      server.close();
+      await closeServer(server);
     }
 
     const bridge2 = makeTempBridgeRoot(tmpBase, "bridge2");
@@ -3190,7 +2415,7 @@ test("admin API key: /api/* requires X-Astra-Admin, /ui exempt, client-token fal
       });
       assert.equal(res.status, 200);
     } finally {
-      server2.close();
+      await closeServer(server2);
     }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -3236,27 +2461,17 @@ test("secret file ACLs: writeSecretFile + startup hardenSecretFiles restrict to 
       assertAclOwnerOnly(path.join(bridgeDir, "identity.json"));
       assertAclOwnerOnly(path.join(bridgeDir, "settings.json"));
     } finally {
-      server.close();
+      await closeServer(server);
     }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-async function adminPost(baseUrl, apiPath, body, adminKey) {
-  const res = await fetch(`${baseUrl}${apiPath}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Astra-Admin": adminKey },
-    body: JSON.stringify(body)
-  });
-  return { status: res.status, body: await res.json().catch(() => null) };
-}
-
 test("secrets rotate: client/join/admin rotation updates memory + file", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-rotate-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
-  // 模拟 entrypoint/tray：密钥来自 bridgeRoot 下的文件
   fs.writeFileSync(path.join(bridgeState, "token.txt"), "file-tok", "utf8");
   fs.writeFileSync(path.join(bridgeState, "join-token.txt"), "join-tok", "utf8");
   fs.writeFileSync(path.join(bridgeState, "admin-key.txt"), "admin-secret", "utf8");
@@ -3303,11 +2518,10 @@ test("secrets rotate: client/join/admin rotation updates memory + file", async (
     assert.equal(oldKey.status, 401);
     const newKey = await fetch(`${base}/api/status`, { headers: { "X-Astra-Admin": newAdmin } });
     assert.equal(newKey.status, 200);
-    // 密钥值不出现在日志里
     const st2 = await newKey.json();
     assert.equal(JSON.stringify(st2.logs).includes(newAdmin), false);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -3316,7 +2530,6 @@ test("secrets rotate: env-pinned secret -> 409 and rotatable=false", async () =>
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-pinned-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
-  // 没有任何密钥文件 → 值完全由 env 固定
   const server = createBridgeServer({
     bridgeRoot: bridgeState,
     nodeId: "pin",
@@ -3333,12 +2546,11 @@ test("secrets rotate: env-pinned secret -> 409 and rotatable=false", async () =>
     const st = await fetch(`${base}/api/status`, { headers: { "X-Astra-Admin": "pinned-tok" } }).then((r) => r.json());
     assert.deepEqual(st.rotatable, { client: false, join: false, admin: false, mcpPath: false });
 
-    // 文件存在但内容与当前值不一致（如手动改过文件）→ 仍视为 env 固定
     fs.writeFileSync(path.join(bridgeState, "token.txt"), "different-tok", "utf8");
     const res2 = await adminPost(base, "/api/secrets/rotate", { kind: "client" }, "pinned-tok");
     assert.equal(res2.status, 409);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -3359,7 +2571,6 @@ test("secrets rotate: admin fallback follows rotated client token", async () => 
   const base = `http://127.0.0.1:${server.address().port}`;
 
   try {
-    // 未设独立管理密钥 → 管理密钥回退为客户端 Token
     const before = await fetch(`${base}/api/status`, { headers: { "X-Astra-Admin": "fb-tok" } });
     assert.equal(before.status, 200);
     const rot = await adminPost(base, "/api/secrets/rotate", { kind: "client" }, "fb-tok");
@@ -3370,7 +2581,7 @@ test("secrets rotate: admin fallback follows rotated client token", async () => 
     const newAsAdmin = await fetch(`${base}/api/status`, { headers: { "X-Astra-Admin": newTok } });
     assert.equal(newAsAdmin.status, 200);
   } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -3385,7 +2596,6 @@ test("publicConsole via POST /api/settings toggles public-Host access to /ui", a
   const prevEnv = process.env.ASTRA_PUBLIC_CONSOLE;
   delete process.env.ASTRA_PUBLIC_CONSOLE;
 
-  // 不传 options.publicConsole：走 settings/env 回退路径
   const server = createBridgeServer({
     bridgeRoot: bridgeState,
     nodeId: "ps",
@@ -3423,7 +2633,7 @@ test("publicConsole via POST /api/settings toggles public-Host access to /ui", a
   } finally {
     if (prevEnv === undefined) delete process.env.ASTRA_PUBLIC_CONSOLE;
     else process.env.ASTRA_PUBLIC_CONSOLE = prevEnv;
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
@@ -3458,52 +2668,24 @@ test("settings.publicUrl takes precedence over ASTRA_PUBLIC_URL env", async () =
   } finally {
     if (prevEnv === undefined) delete process.env.ASTRA_PUBLIC_URL;
     else process.env.ASTRA_PUBLIC_URL = prevEnv;
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
 
-
-function rawHttpRequest(port, reqPath, { method = "POST", headers = {}, body = "" } = {}) {
-  return new Promise((resolve, reject) => {
-    const buf = Buffer.from(body, "utf8");
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: reqPath,
-        method,
-        headers: {
-          "Content-Length": buf.length,
-          ...headers
-        }
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
-          const rawBuf = Buffer.concat(chunks);
-          const enc = res.headers["content-encoding"] || "";
-          const text = enc === "gzip" ? zlib.gunzipSync(rawBuf).toString("utf8") : rawBuf.toString("utf8");
-          resolve({ status: res.statusCode, headers: res.headers, rawBytes: rawBuf.length, text });
-        });
-      }
-    );
-    req.on("error", reject);
-    if (buf.length > 0) req.write(buf);
-    req.end();
-  });
-}
-
-test("MCP Vary header merging: allowed Origin + gzip preserves both Accept-Encoding and Origin", async () => {
+test("MCP CORS * and gzip Vary header on large responses", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-vary-"));
+  const repo = path.join(tmpBase, "repo");
+  initTempProjectDir(repo);
+  const fakeDoro = createFakeDoroBin(path.join(tmpBase, "bin"), { dialect: "cap" });
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
-  fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(bridgeState, "projects.json"), JSON.stringify({ demo: { root: repo, mode: "direct" } }), "utf8");
   const secret = "d".repeat(64);
 
   const server = createBridgeServer({
     bridgeRoot: bridgeState,
     nodeId: "vary-node",
+    doroBin: fakeDoro,
     authMode: "bearer",
     authToken: "vary-tok",
     mcpPathToken: secret
@@ -3523,13 +2705,18 @@ test("MCP Vary header merging: allowed Origin + gzip preserves both Accept-Encod
           "Accept-Encoding": "gzip",
           ...authHeaders
         },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "run_code", arguments: { project: "demo", code: 'return "x".repeat(6000);' } }
+        })
       });
       assert.equal(gzRes.status, 200);
       assert.equal(gzRes.headers["content-encoding"], "gzip");
-      assert.equal(gzRes.headers["access-control-allow-origin"], "https://gemini.google.com");
-      assert.equal(gzRes.headers["vary"], "Accept-Encoding, Origin");
-      assert.equal(JSON.parse(gzRes.text).result.tools.length, 5);
+      assert.equal(gzRes.headers["access-control-allow-origin"], "*");
+      assert.equal(gzRes.headers["vary"], "Accept-Encoding");
+      assert.equal(JSON.parse(gzRes.text).result.structuredContent.ok, true);
 
       const smallRes = await rawHttpRequest(port, reqPath, {
         headers: {
@@ -3542,15 +2729,15 @@ test("MCP Vary header merging: allowed Origin + gzip preserves both Accept-Encod
       });
       assert.equal(smallRes.status, 200);
       assert.equal(smallRes.headers["content-encoding"], undefined);
-      assert.equal(smallRes.headers["vary"], "Origin");
+      assert.equal(smallRes.headers["access-control-allow-origin"], "*");
     }
   } finally {
-    server.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
+    await closeServer(server);
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
-test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications 202, Content-Type enforcement", async () => {
+test("MCP JSON-RPC 2.0 hygiene: invalid JSON -32700, notifications & client responses 202, Content-Type 415 enforcement", async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-rpc-hygiene-"));
   const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
   fs.writeFileSync(path.join(bridgeState, "projects.json"), "{}", "utf8");
@@ -3567,32 +2754,18 @@ test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications
   const { port } = server.address();
 
   try {
-    // (c) Top-level null, [], batch array, primitives, and methodless object return 400 + -32600
-    for (const rawBody of [
-      "null",
-      "[]",
-      JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]),
-      "123",
-      "true",
-      JSON.stringify("hello"),
-      "{}",
-      JSON.stringify({ jsonrpc: "2.0", id: 1 })
-    ]) {
-      const res = await rawHttpRequest(port, `/mcp/${secret}`, {
-        headers: { "Content-Type": "application/json" },
-        body: rawBody
-      });
-      assert.equal(res.status, 400, `expected 400 for body ${rawBody}`);
-      const parsed = JSON.parse(res.text);
-      assert.equal(parsed.jsonrpc, "2.0");
-      assert.equal(parsed.error.code, -32600, `expected -32600 for body ${rawBody}`);
-    }
+    // Malformed JSON returns 400 + -32700
+    const badJson = await rawHttpRequest(port, `/mcp/${secret}`, {
+      headers: { "Content-Type": "application/json" },
+      body: "{not valid json"
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal(JSON.parse(badJson.text).error.code, -32700);
 
-    // Notifications without "id" (and client responses without "method") return 202 empty body
+    // Notifications without "id" and client responses without "method" return 202
     for (const notifObj of [
       { jsonrpc: "2.0", method: "notifications/initialized" },
       { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 9 } },
-      { jsonrpc: "2.0", method: "custom/progress", params: {} },
       { jsonrpc: "2.0", id: 99, result: {} }
     ]) {
       const res = await rawHttpRequest(port, `/mcp/${secret}`, {
@@ -3600,11 +2773,10 @@ test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications
         body: JSON.stringify(notifObj)
       });
       assert.equal(res.status, 202);
-      assert.equal(res.headers["content-length"], "0");
       assert.equal(res.text, "");
     }
 
-    // Explicit "id": null is treated as a normal request, NOT a notification
+    // Explicit "id": null is treated as a normal request
     const nullIdPing = await rawHttpRequest(port, `/mcp/${secret}`, {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: null, method: "ping" })
@@ -3612,16 +2784,7 @@ test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications
     assert.equal(nullIdPing.status, 200);
     assert.deepEqual(JSON.parse(nullIdPing.text), { jsonrpc: "2.0", id: null, result: {} });
 
-    const nullIdUnknown = await rawHttpRequest(port, `/mcp/${secret}`, {
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: null, method: "notifications/initialized" })
-    });
-    assert.equal(nullIdUnknown.status, 200);
-    const nullIdUnknownJson = JSON.parse(nullIdUnknown.text);
-    assert.equal(nullIdUnknownJson.id, null);
-    assert.equal(nullIdUnknownJson.error.code, -32601);
-
-    // (d) Non-JSON or missing Content-Type is rejected on both /mcp and /mcp/<secret>
+    // Non-JSON or missing Content-Type is rejected with 415 on both /mcp and /mcp/<secret>
     const validBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
     for (const [reqPath, authHeaders] of [
       ["/mcp", { Authorization: "Bearer rpc-tok" }],
@@ -3637,8 +2800,7 @@ test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications
           body: validBody
         });
         assert.equal(badCt.status, 415);
-        assert.equal(badCt.headers["access-control-allow-origin"], "https://gemini.google.com");
-        assert.equal(JSON.parse(badCt.text).error.code, -32600);
+        assert.equal(badCt.headers["access-control-allow-origin"], "*");
       }
 
       const okCharset = await rawHttpRequest(port, reqPath, {
@@ -3648,7 +2810,7 @@ test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications
       assert.equal(okCharset.status, 200);
     }
 
-    // Wrong capability secret still returns 404 before Content-Type check; unauth /mcp returns 401 first
+    // Wrong capability secret returns 404 before Content-Type check; unauth /mcp returns 401 first
     const wrongCapPlain = await rawHttpRequest(port, `/mcp/${"f".repeat(64)}`, {
       headers: { "Content-Type": "text/plain" },
       body: validBody
@@ -3661,80 +2823,7 @@ test("MCP JSON-RPC 2.0 hygiene: non-object/batch -32600, hasOwn id notifications
     });
     assert.equal(unauthPlain.status, 401);
   } finally {
-    server.close();
-    fs.rmSync(tmpBase, { recursive: true, force: true });
-  }
-});
-
-test("expectedHashes strict fail-closed validation and multi-prefix ././ path normalization", async () => {
-  assert.equal(normalizeExpectedHashes(undefined), null);
-  assert.equal(normalizeExpectedHashes(null), null);
-  for (const invalid of ["", "   ", 123, 0, true, false, "123", "true", "null", '"str"', { "app.js": "" }, { "app.js": 123 }]) {
-    assert.throws(() => normalizeExpectedHashes(invalid), /Invalid expectedHashes/);
-  }
-
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "astra-lock-strict-"));
-  const repo = path.join(tmpBase, "repo");
-  const bridgeState = makeTempBridgeRoot(tmpBase, "bridge");
-  initTempGitRepo(repo);
-
-  const projectsConfig = path.join(bridgeState, "projects.json");
-  fs.writeFileSync(projectsConfig, JSON.stringify({ demo: { root: repo, mode: "direct", sdks: ["git"] } }), "utf8");
-
-  const server = createBridgeServer({
-    bridgeRoot: bridgeState,
-    projectsConfigPath: projectsConfig,
-    nodeId: "strict-lock",
-    authMode: "bearer",
-    authToken: "strict-tok"
-  });
-  await listenOn(server);
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const patch = "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-export const answer = 41;\n+export const answer = 99;\n";
-
-  try {
-    for (const badLock of ["", "   ", 123, true, "123", "null", { "app.js": "" }]) {
-      const res = (await rpc(base, "strict-tok", "tools/call", {
-        name: "apply_patch",
-        arguments: { project: "demo", patch, expectedHashes: badLock }
-      })).body.result;
-      assert.equal(res.isError, true, `expected isError for expectedHashes=${JSON.stringify(badLock)}`);
-      assert.match(res.content[0].text, /Invalid expectedHashes/);
-    }
-    // Verify file on disk was never modified when invalid expectedHashes rejected the patch
-    assert.equal(fs.readFileSync(path.join(repo, "app.js"), "utf8"), "export const answer = 41;\n");
-
-    // Multi-layer ././ prefix normalization in snapshot knownHashes and patch expectedHashes
-    const snap0 = (await rpc(base, "strict-tok", "tools/call", {
-      name: "pull_snapshot",
-      arguments: { project: "demo", paths: ["././app.js"], includeContent: false }
-    })).body.result.structuredContent;
-    assert.equal(snap0.files.length, 1);
-    const appSha = snap0.files[0].sha256;
-
-    const snapDedup = (await rpc(base, "strict-tok", "tools/call", {
-      name: "pull_snapshot",
-      arguments: {
-        project: "demo",
-        includeContent: false,
-        knownHashes: [{ path: "././app.js", hash: appSha }, { path: "././gone.js", hash: "0".repeat(64) }]
-      }
-    })).body.result.structuredContent;
-    assert.ok(snapDedup.unchangedPaths.includes("app.js"));
-    assert.deepEqual(snapDedup.deleted, ["gone.js"]);
-
-    const okMultiDot = (await rpc(base, "strict-tok", "tools/call", {
-      name: "apply_patch",
-      arguments: {
-        project: "demo",
-        patch,
-        expectedHashes: [{ path: "././app.js", hash: appSha }],
-        dryRun: true
-      }
-    })).body.result.structuredContent;
-    assert.equal(okMultiDot.ok, true, okMultiDot.error);
-  } finally {
-    server.close();
+    await closeServer(server);
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });

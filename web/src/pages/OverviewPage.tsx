@@ -3,9 +3,8 @@ import {
   ArrowUpToLine,
   ChevronRight,
   FolderCode,
-  History,
   Network,
-  Puzzle
+  Terminal
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/lib/status";
@@ -15,6 +14,7 @@ import { ConnInfo } from "@/components/ConnInfo";
 import { Skeleton } from "@/components/ui/skeleton";
 
 interface SummaryRow {
+  key: string;
   icon: ComponentType<{ className?: string }>;
   text: string;
   warn?: boolean;
@@ -34,7 +34,7 @@ export function OverviewPage({ go }: { go: (p: PageId) => void }) {
           ))}
         </div>
         <div className="flex flex-col gap-2 pt-5">
-          {[0, 1, 2, 3, 4, 5].map((i) => (
+          {[0, 1, 2, 3].map((i) => (
             <Skeleton key={i} className="h-8" />
           ))}
         </div>
@@ -45,8 +45,11 @@ export function OverviewPage({ go }: { go: (p: PageId) => void }) {
   const tree = status.tree || {};
   const children = tree.children || [];
   const online = children.filter((c) => c.online).length;
-  const sdks = status.sdks || [];
-  const enabled = sdks.filter((s) => s.enabled).length;
+  const probe = status.doro?.probe;
+  const workers = status.doro?.workers || [];
+  const doroText = probe?.available
+    ? `Doro 引擎 已就绪${probe.version ? `（${probe.version}）` : ""} · 活跃窗口 ${workers.length} 个`
+    : `Doro 引擎 未检测到${probe?.error ? `（${probe.error}）` : ""}`;
   const projects = status.projects || [];
   const missing = projects.filter((p) => p.exists === false).length;
   const up = tree.upstream || {};
@@ -54,15 +57,32 @@ export function OverviewPage({ go }: { go: (p: PageId) => void }) {
 
   const rows: SummaryRow[] = [
     {
+      key: "projects",
       icon: FolderCode,
       text: missing > 0 ? `本地项目 ${projects.length} 个，其中 ${missing} 个路径不存在` : `本地项目 ${projects.length} 个`,
       warn: missing > 0,
       page: "projects"
     },
-    { icon: Puzzle, text: `SDK 已启用 ${enabled}/${sdks.length}`, page: "sdks" },
-    { icon: Network, text: `子节点 在线 ${online}/${children.length}`, page: "tree" },
-    { icon: ArrowUpToLine, text: `上游 ${upText}`, warn: !!up.enabled && !up.connected, page: "tree" },
-    { icon: History, text: `备份首页 ${(status.backups || []).length} 份`, page: "backups" }
+    {
+      key: "doro",
+      icon: Terminal,
+      text: doroText,
+      warn: !probe?.available,
+      page: "doro"
+    },
+    {
+      key: "children",
+      icon: Network,
+      text: `子节点 在线 ${online}/${children.length}`,
+      page: "tree"
+    },
+    {
+      key: "upstream",
+      icon: ArrowUpToLine,
+      text: `上游 ${upText}`,
+      warn: !!up.enabled && !up.connected,
+      page: "tree"
+    }
   ];
 
   return (
@@ -74,7 +94,7 @@ export function OverviewPage({ go }: { go: (p: PageId) => void }) {
       <nav className="pt-2" aria-label="分区概览">
         {rows.map((r) => (
           <button
-            key={r.page}
+            key={r.key}
             onClick={() => go(r.page)}
             className="hover:text-foreground border-border flex w-full items-center gap-3 border-b py-3 text-left text-[13px] transition-colors last:border-b-0"
           >

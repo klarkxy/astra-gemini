@@ -2,7 +2,6 @@
   "demo": {
     "root": "/workspace/demo",
     "mode": "readonly",
-    "sdks": ["fs_read"],
     "description": "Docker demo project"
   }
 }

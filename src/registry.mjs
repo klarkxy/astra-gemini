@@ -14,11 +14,7 @@ export const DEFAULT_DENY_PATTERNS = [
   "**/*.pfx",
   "**/*secret*",
   "**/id_rsa*",
-  "**/id_ed25519*",
-  ".git/**",
-  "node_modules/**",
-  ".bridge-backup/**",
-  "**/.bridge-backup/**"
+  "**/id_ed25519*"
 ];
 
 function escapeRegex(str) {
@@ -99,19 +95,22 @@ export function resolveSafePath(rootDir, relPath) {
 }
 
 function validateProjects(cfg) {
-  const strings = list => Array.isArray(list) && list.every(item => typeof item === "string" && item.trim());
+  const strings = (list) => Array.isArray(list) && list.every((item) => typeof item === "string" && item.trim());
   if (!isRecord(cfg)) throw new Error("projects.json 必须是项目配置对象。");
   for (const [id, entry] of Object.entries(cfg)) {
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !isRecord(entry) ||
-        typeof entry.root !== "string" || !entry.root.trim() || entry.root.includes("\0") ||
-        ![undefined, "readonly", "direct"].includes(entry.mode) ||
-        (entry.description !== undefined && typeof entry.description !== "string") ||
-        (entry.deny !== undefined && !strings(entry.deny)) ||
-        (entry.allowedScripts !== undefined && !strings(entry.allowedScripts)) ||
-        (entry.sdks !== undefined && entry.sdks !== "*" &&
-          (!strings(entry.sdks) || entry.sdks.some(item => item.trim() === "*")))) {
+    if (
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(id) ||
+      !isRecord(entry) ||
+      typeof entry.root !== "string" ||
+      !entry.root.trim() ||
+      entry.root.includes("\0") ||
+      ![undefined, "readonly", "direct"].includes(entry.mode) ||
+      (entry.description !== undefined && typeof entry.description !== "string") ||
+      (entry.deny !== undefined && !strings(entry.deny))
+    ) {
       throw new Error("projects.json 项目配置无效。");
     }
+    // Legacy `sdks` and `allowedScripts` fields are tolerated on load for backward compatibility.
   }
 }
 
@@ -130,13 +129,11 @@ export function saveProjectsConfig(configPath, cfg) {
   return cfg;
 }
 
-export function projectPermissions({ mode, sdks }) {
-  const declared = sdks === "*" || Array.isArray(sdks);
-  if (mode === "direct" && declared) return { mode, sdks };
+export function projectPermissions({ mode } = {}) {
+  if (mode === "direct") return { mode: "direct" };
   return {
     mode: "readonly",
-    sdks: Array.isArray(sdks) && !sdks.includes("fs_read") ? [] : ["fs_read"],
-    ...(mode !== "readonly" || !declared ? { needsPermissionReview: true } : {})
+    ...(mode !== "readonly" ? { needsPermissionReview: true } : {})
   };
 }
 
@@ -156,15 +153,19 @@ export function upsertProject(configPath, projectId, entry) {
   }
   if (Object.hasOwn(entry, "expectedPermissions")) {
     const current = exists && projectPermissions(cfg[projectId]);
-    if (!current || !isDeepStrictEqual(entry.expectedPermissions, { mode: current.mode, sdks: current.sdks })) {
+    if (!current || !isDeepStrictEqual(entry.expectedPermissions, { mode: current.mode })) {
       throw new Error("项目权限已变更，请刷新并重新编辑。");
     }
   }
-  const project = exists ? { ...cfg[projectId] } : {
-    mode: "readonly",
-    sdks: ["fs_read"],
-    description: ""
-  };
+  const project = exists
+    ? { ...cfg[projectId] }
+    : {
+        mode: "readonly",
+        description: ""
+      };
+  delete project.sdks;
+  delete project.allowedScripts;
+
   if (Object.hasOwn(entry, "root")) {
     if (typeof entry.root !== "string") throw new Error("项目目录路径必须是字符串。");
     project.root = entry.root.trim();
@@ -172,42 +173,29 @@ export function upsertProject(configPath, projectId, entry) {
   if (typeof project.root !== "string" || !project.root.trim()) {
     throw new Error("请填写有效的本地项目目录路径。");
   }
-  const editingPermissions =
-    (Object.hasOwn(entry, "mode") && entry.mode !== project.mode) ||
-    (Object.hasOwn(entry, "sdks") && !isDeepStrictEqual(entry.sdks, project.sdks));
-  if (editingPermissions) {
-    const current = projectPermissions(project);
-    project.mode = current.mode;
-    project.sdks = current.sdks;
-  }
   if (Object.hasOwn(entry, "mode")) {
     if (!["readonly", "direct"].includes(entry.mode)) {
       throw new Error('权限模式只能是 "readonly" 或 "direct"。');
     }
     project.mode = entry.mode;
+  } else {
+    project.mode = projectPermissions(project).mode;
   }
   if (Object.hasOwn(entry, "description")) {
     if (typeof entry.description !== "string") throw new Error("项目描述必须是字符串。");
     project.description = entry.description.trim();
   }
-  for (const key of ["sdks", "deny", "allowedScripts"]) {
-    if (!Object.hasOwn(entry, key)) continue;
-    const value = entry[key];
-    if (key === "allowedScripts" && value === null) {
-      delete project.allowedScripts;
-    } else if (key === "sdks" && value === "*") {
-      project.sdks = "*";
+  if (Object.hasOwn(entry, "deny")) {
+    const value = entry.deny;
+    if (value === null) {
+      delete project.deny;
     } else {
       if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.trim())) {
-        throw new Error(key + " 必须是非空白字符串组成的数组。");
+        throw new Error("deny 必须是非空白字符串组成的数组。");
       }
-      if (key === "sdks" && value.some((item) => item.trim() === "*")) {
-        throw new Error('SDK 通配符 "*" 必须单独使用。');
-      }
-      project[key] = value;
+      project.deny = value.map((item) => item.trim());
     }
   }
-  if (editingPermissions) project.sdks = projectPermissions(project).sdks;
   saveProjectsConfig(configPath, { ...cfg, [projectId]: project });
   return { ...project, ...projectPermissions(project) };
 }
@@ -226,9 +214,8 @@ export function listProjects(configPath, { includeRoot = false } = {}) {
   const cfg = loadProjectsConfig(configPath);
   return Object.entries(cfg).map(([id, entry]) => ({
     project: id,
-    ...(includeRoot ? { root: entry.root || "" } : {}),
+    ...(includeRoot ? { root: entry.root || "", deny: Array.isArray(entry.deny) ? entry.deny : [] } : {}),
     ...projectPermissions(entry),
-    allowedScripts: Array.isArray(entry.allowedScripts) ? entry.allowedScripts : null,
     exists: Boolean(entry.root && fs.existsSync(entry.root)),
     description: entry.description || ""
   }));
@@ -256,7 +243,6 @@ export function getProject(configPath, projectId) {
     root: path.resolve(entry.root),
     ...projectPermissions(entry),
     deny: Array.isArray(entry.deny) ? entry.deny : [],
-    allowedScripts: Array.isArray(entry.allowedScripts) ? entry.allowedScripts : null,
     description: entry.description || ""
   };
 }

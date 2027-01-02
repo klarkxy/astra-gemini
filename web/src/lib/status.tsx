@@ -86,7 +86,7 @@ export function useStatus(): StatusCtx {
   return c;
 }
 
-const PAGES: PageId[] = ["overview", "connect", "sdks", "projects", "tree", "backups", "env"];
+const PAGES: PageId[] = ["overview", "connect", "doro", "projects", "tree", "env"];
 
 export function pageFromHash(hash: string): PageId {
   const h = hash.replace(/^#/, "");

@@ -1,10 +1,14 @@
 {
   "name": "astra-gemini",
   "version": "0.1.0",
-  "description": "Astra Gemini (星空双子座) — Ultra-lightweight microkernel MCP bridge with incremental hash sync, bundle/patch integrity, optimistic lock, gzip compression, hot-pluggable SDKs, and Direct-First WS tree mesh.",
+  "description": "Astra Gemini (星空双子座) — MCP bridge powered by doro mode (persistent JS execution window), official MCP SDK Streamable HTTP + OAuth 2.1, and Direct-First WS tree mesh.",
   "type": "module",
   "engines": {
     "node": ">=25.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "zod": "3.25.76"
   },
   "scripts": {
     "package:windows": "node scripts/package-windows.mjs",

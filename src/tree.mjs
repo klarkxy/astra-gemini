@@ -3,6 +3,7 @@ import os from "node:os";
 import { acceptWebSocketUpgrade, connectWebSocket } from "./ws.mjs";
 
 export const PROTOCOL_VERSION = 1;
+const MAX_RUN_CODE_TIMEOUT_MS = 600_000;
 
 class UnsentFrameError extends Error {}
 
@@ -19,6 +20,7 @@ export function createTreeManager({
   directTimeoutMs = 1500,
   directRetryCooldownMs = 60_000,
   relayBaseTimeoutMs = 60_000,
+  remoteQueueDeadlineMs = 4000,
   onLog = () => {}
 }) {
   const children = new Map();
@@ -106,7 +108,6 @@ export function createTreeManager({
     const allProjects = getAggregatedProjects({ includeRoot: false }).map((p) => ({
       project: p.project,
       mode: p.mode,
-      sdks: p.sdks,
       ...(p.needsPermissionReview ? { needsPermissionReview: true } : {}),
       exists: p.exists,
       online: p.online,
@@ -207,9 +208,10 @@ export function createTreeManager({
   }
 
   function executeRemote(tool, args, signal) {
-    // The queue detaches this deadline as soon as execution starts.
-    const deadline = AbortSignal.timeout(4000);
-    return executeLocalTool(tool, args, signal ? AbortSignal.any([signal, deadline]) : deadline);
+    // Bound only queue waiting time; once dequeued, execution uses only the caller's real signal.
+    const deadline = AbortSignal.timeout(remoteQueueDeadlineMs);
+    const queueSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    return executeLocalTool(tool, args, signal, queueSignal);
   }
 
   function handleDirectUpgrade(req, socket, head) {
@@ -486,9 +488,12 @@ export function createTreeManager({
       const leafProjectName = parts[parts.length - 1];
 
       const hopsRemaining = Math.max(0, parts.length - 2);
+      const rawRunTimeout = Number(args.timeout_ms ?? args.timeoutMs);
       const toolTimeout =
-        toolName === "exec_verify"
-          ? Math.max(1000, Math.min(Number(args.timeoutMs) || 30_000, 120_000))
+        toolName === "run_code"
+          ? (Number.isFinite(rawRunTimeout) && rawRunTimeout > 0
+            ? Math.max(1000, Math.min(rawRunTimeout, MAX_RUN_CODE_TIMEOUT_MS))
+            : Math.max(relayBaseTimeoutMs, 120_000))
           : relayBaseTimeoutMs;
       const callTimeoutMs = toolTimeout + 10_000 + 5_000 * hopsRemaining;
 

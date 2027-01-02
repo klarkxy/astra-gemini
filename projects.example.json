@@ -2,15 +2,12 @@
   "my-app": {
     "root": "C:\\path\\to\\my-app",
     "mode": "direct",
-    "sdks": ["git", "pnpm", "npm", "http", "fs_read"],
-    "allowedScripts": ["test", "lint", "build"],
     "deny": ["docs/private/**"],
-    "description": "可读写项目：允许 apply_patch 与 exec_verify"
+    "description": "可读写项目：允许通过 doro run_code 在受控工作区内执行脚本"
   },
   "reference-lib": {
     "root": "C:\\path\\to\\reference-lib",
     "mode": "readonly",
-    "sdks": ["fs_read"],
-    "description": "只读项目：拒绝 apply_patch，仅保留只读 SDK"
+    "description": "只读项目：拒绝 run_code 调用"
   }
 }
